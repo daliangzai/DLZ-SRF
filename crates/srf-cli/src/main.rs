@@ -357,6 +357,12 @@ fn serve(dict: &Path, idle_exit: u64, max_requests: u64) -> Result<()> {
         }
     };
 
+    let channel = Channel::create().context("创建共享内存失败（另一台引擎在跑？）")?;
+    // 登记 PID：TIP 用死活探针判断「通道还在、引擎没了」的残影状态。
+    // 必须放在读词库之前：读库要半秒，这期间头部若还挂着上一个（已退出的）
+    // 引擎 PID，TIP 每次按键都会误判「引擎已退出」而重复拉起进程。
+    channel.publish_engine_pid(std::process::id());
+
     let table = SyllableTable::new(&fuzzy_rules());
     let started = Instant::now();
     let mut lex = Lexicon::new();
@@ -375,7 +381,6 @@ fn serve(dict: &Path, idle_exit: u64, max_requests: u64) -> Result<()> {
         started.elapsed()
     );
 
-    let channel = Channel::create().context("创建共享内存失败（另一台引擎在跑？）")?;
     emit!("引擎就绪，等 TIP 请求（Ctrl+C 退出）");
 
     // 一次请求最多给这么多候选，够翻三页

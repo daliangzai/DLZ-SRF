@@ -21,6 +21,18 @@ fn installed_dir() -> Option<PathBuf> {
     (dict.is_file() && exe.is_file()).then_some(dir)
 }
 
+/// 测试用独立命名空间和短空闲退出。
+///
+/// 测试真的会拉起一个引擎进程。如果它用正式输入法的名字，跑完 `cargo test`
+/// 之后这个调试版引擎会继续占着单实例锁，正式输入法的引擎起不来，行为看起来
+/// 像「改了代码没生效」。换个名字，再让它 10 秒后自己退出。
+fn isolate() {
+    unsafe {
+        std::env::set_var("SRF_NS", r"Local\DLZSRF.v2.test");
+        std::env::set_var("SRF_IDLE_EXIT", "10");
+    }
+}
+
 #[test]
 fn 拉起引擎并拿到候选() {
     let Some(dir) = installed_dir() else {
@@ -28,6 +40,7 @@ fn 拉起引擎并拿到候选() {
         return;
     };
 
+    isolate();
     let handle = EngineHandle::new(dir);
     let started = Instant::now();
     let mut last = Vec::new();
@@ -57,6 +70,7 @@ fn 连续请求不复用旧结果() {
         eprintln!("跳过：没有装好的引擎");
         return;
     };
+    isolate();
     let handle = EngineHandle::new(dir);
     let src = handle.source();
 
@@ -82,6 +96,7 @@ fn 空输入不打扰引擎() {
     let Some(dir) = installed_dir() else {
         return;
     };
+    isolate();
     let handle = EngineHandle::new(dir);
     let src = handle.source();
     assert!(src.candidates("", 9).is_empty());

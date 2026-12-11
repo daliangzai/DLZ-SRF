@@ -4,23 +4,40 @@
 //! 协议是"写序号、发事件、等事件、比序号"：
 //!
 //! ```text
-//! TIP:   写 Request{seq=n} → request_seq = n → SetEvent(req) → 等 resp 事件
-//! 引擎:  Wait(req) → 读 request_seq → 算 → 写 Response{seq=n} → SetEvent(resp)
-//! TIP:   resp 事件到达 → response_seq == n ? 采用 : 丢弃（过期结果）
+//! TIP:   申请序号 n（原子自增）→ 写 Request{seq=n} → SetEvent(req) → 等 resp 事件
+//! 引擎:  Wait(req) → 读 Request → 算 → 写 Response{seq=n} → SetEvent(resp)
+//! TIP:   resp 事件到达 → response_seq == n ? 采用 : 继续等（别拿别人的结果）
 //! ```
 //!
+//! 序号必须在**共享区里**原子分配，不能各进程自己从 1 数起。曾经踩过这个坑：
+//! 每个宿主进程新建通道时 `seq` 都归零，第一次请求都是 1，而应答区里正躺着
+//! 上一轮的 `seq=1` 和还没消掉的信号灯——`wait_response` 一醒来就"序号对上了"，
+//! 直接读走旧数据，候选永远慢一个键。同一台机器上还可能有多个宿主（浏览器、
+//! 编辑器、终端）共用一个引擎，各自从 1 数起还会互相串答案。
+//!
 //! 为什么用事件而不是轮询：候选窗要在按键后几毫秒出现，1 ms 轮询一圈就吃掉 100% 的
-//! 单核，而 `WaitForSingleObject` 在这个量级上没有可测延迟。序号则解决"打得太快"：
-//! 引擎算第 3 个键时用户已经在打第 5 个，旧结果必须丢掉而不是覆盖新结果。
+//! 单核，而 `WaitForSingleObject` 在这个量级上没有可测延迟。
 //!
 //! 对象放在 `Local\` 命名空间下：只对本会话可见，多用户登录互不干扰，也不需要提权。
 
 use crate::{Request, Response};
 use std::io;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 /// 对象名前缀。版本号写进名字：结构布局改了就不会和旧进程串台。
-const NS: &str = r"Local\DLZSRF.v1";
+///
+/// v2：头部多了引擎 PID。旧版残留的共享内存会被任何还活着的宿主进程续命，
+/// 换名字才能让新 TIP 彻底不去碰那些「没有引擎的空壳」。
+const NS: &str = r"Local\DLZSRF.v2";
+
+/// 运行时命名空间。默认就是 [`NS`]，测试可以用 `SRF_NS` 换成另一个名字。
+///
+/// 为什么需要：`cargo test` 会真的拉起一个引擎进程（引擎链路自检），它会一直
+/// 占着单实例锁和共享内存。测试跑完这个调试版引擎还在后台，正式输入法的引擎
+/// 反而起不来，剩下的请求全被那个旧二进制应答——表现就是「代码明明改了，行为没变」。
+fn namespace() -> String {
+    std::env::var("SRF_NS").unwrap_or_else(|_| NS.to_string())
+}
 
 /// 头部偏移 0，请求 64，响应 256，整块 4 KiB。
 const HEADER_OFF: usize = 0;
@@ -42,6 +59,11 @@ struct Header {
     request_seq: AtomicU64,
     /// 引擎最近一次发布的序号。
     response_seq: AtomicU64,
+    /// 引擎进程 PID。0 表示旧版引擎没写。
+    ///
+    /// TIP 靠它判断「共享内存还在、但引擎已经退出」：内核对象会被任何一个
+    /// 还持有句柄的宿主进程续命，光 `OpenFileMapping` 成功并不能说明引擎活着。
+    engine_pid: AtomicU32,
 }
 
 /// 一端通道。持有映射视图和两个事件句柄，`Drop` 时全部关闭。
@@ -50,8 +72,6 @@ pub struct Channel {
     view: *mut u8,
     req_event: HANDLE,
     resp_event: HANDLE,
-    /// 本端发出的最后一个序号。
-    seq: AtomicU64,
 }
 
 // 句柄和视图跨线程使用是安全的：所有访问都通过原子字段和显式内存拷贝，
@@ -62,7 +82,7 @@ unsafe impl Sync for Channel {}
 impl Channel {
     /// 引擎侧：创建（或接管已存在的）命名对象。
     pub fn create() -> io::Result<Self> {
-        Self::create_in(NS)
+        Self::create_in(&namespace())
     }
 
     /// 指定命名空间创建。测试里每个用例用自己的名字，避免并行跑测试时互相踩。
@@ -94,7 +114,6 @@ impl Channel {
                 view: view as *mut u8,
                 req_event,
                 resp_event,
-                seq: AtomicU64::new(0),
             };
             // 首次创建时写魔数与版本；已存在时只校验
             let header = ch.header();
@@ -104,6 +123,7 @@ impl Channel {
                 (*header).request_seq = AtomicU64::new(0);
                 (*header).response_seq = AtomicU64::new(0);
                 (*header).handled_seq = AtomicU64::new(0);
+                (*header).engine_pid = AtomicU32::new(0);
             } else if (*header).version != VERSION {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
@@ -116,7 +136,7 @@ impl Channel {
 
     /// TIP 侧：连接已存在的命名对象。没有引擎在跑时返回 `NotFound`。
     pub fn connect() -> io::Result<Self> {
-        Self::connect_in(NS)
+        Self::connect_in(&namespace())
     }
 
     /// 指定命名空间连接。
@@ -140,7 +160,6 @@ impl Channel {
                 view: view as *mut u8,
                 req_event,
                 resp_event,
-                seq: AtomicU64::new(0),
             };
             let header = ch.header();
             if (*header).magic != MAGIC || (*header).version != VERSION {
@@ -157,6 +176,38 @@ impl Channel {
         unsafe { self.view.add(HEADER_OFF) as *mut Header }
     }
 
+    /// 引擎侧：登记自己的进程号，TIP 用它判断引擎是否还活着。
+    pub fn publish_engine_pid(&self, pid: u32) {
+        unsafe { (*self.header()).engine_pid.store(pid, Ordering::Release) };
+    }
+
+    /// 通道里登记的引擎 PID。0 表示对方没写（旧版引擎）。
+    pub fn engine_pid(&self) -> u32 {
+        unsafe { (*self.header()).engine_pid.load(Ordering::Acquire) }
+    }
+
+    /// 引擎是否还在运行。
+    ///
+    /// 命名共享内存会一直被「手里还握着句柄的宿主进程」续命，引擎退出后
+    /// `connect()` 照样成功。只有按 PID 去看那个进程还在不在，才能区分
+    /// 「引擎活着」和「只剩一块空壳」。
+    pub fn engine_alive(&self) -> bool {
+        let pid = self.engine_pid();
+        if pid == 0 {
+            // 旧版引擎不写 PID，只能按活着处理，免得每次按键都重复拉起
+            return true;
+        }
+        unsafe {
+            let handle = OpenProcess(PROCESS_SYNCHRONIZE, 0, pid);
+            if handle.is_null() {
+                return false;
+            }
+            let alive = WaitForSingleObject(handle, 0) != WAIT_OBJECT_0;
+            CloseHandle(handle);
+            alive
+        }
+    }
+
     fn request_ptr(&self) -> *mut Request {
         unsafe { self.view.add(REQUEST_OFF) as *mut Request }
     }
@@ -166,33 +217,51 @@ impl Channel {
     }
 
     /// TIP：提交一次请求并返回序号。调用方拿着序号去 `wait_response`。
+    ///
+    /// 序号在共享区里原子分配：多个宿主进程共用一个引擎时不会撞号，
+    /// 进程重启后也不会重放上一轮用过的号。
     pub fn submit(&self, request: &Request) -> u64 {
-        let seq = self.seq.fetch_add(1, Ordering::Relaxed) + 1;
-        let mut req = *request;
-        req.seq = seq;
         unsafe {
-            std::ptr::write(self.request_ptr(), req);
             let h = self.header();
-            (*h).request_seq.store(seq, Ordering::Release);
+            let seq = (*h).request_seq.fetch_add(1, Ordering::AcqRel) + 1;
+            let mut req = *request;
+            req.seq = seq;
+            // 先清掉上一轮可能还亮着的应答灯：auto-reset 事件只要没被本进程消费，
+            // 就会一直闪着，让下面的等待立刻返回并读到旧应答
+            ResetEvent(self.resp_event);
+            std::ptr::write(self.request_ptr(), req);
             SetEvent(self.req_event);
+            seq
         }
-        seq
     }
 
-    /// TIP：等引擎处理完。返回的响应序号与 `seq` 不等时丢弃（过期结果）。
+    /// TIP：等引擎处理完自己的那一号请求。
     ///
-    /// `timeout_ms` 建议 100 ms：超过这个时间说明引擎已经死了，UI 该退回"直接上字母"。
+    /// 醒来发现序号不是自己的（别的宿主刚问过），继续等——不能用别人的结果，
+    /// 那是另一个窗口的候选。`timeout_ms` 建议 100 ms：超过这个时间说明引擎已经死了，
+    /// UI 该退回"直接上字母"。
+    ///
+    /// 先看序号再等信号：多个宿主共用一个引擎时，别人 `submit` 里的 `ResetEvent`
+    /// 可能把已经为我点亮的信号清掉，只靠等事件会漏掉已经写好的应答。
     pub fn wait_response(&self, seq: u64, timeout_ms: u32) -> Option<Response> {
-        unsafe {
-            if WaitForSingleObject(self.resp_event, timeout_ms) != WAIT_OBJECT_0 {
-                return None;
+        let deadline =
+            std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms as u64);
+        loop {
+            unsafe {
+                let h = self.header();
+                if (*h).response_seq.load(Ordering::Acquire) == seq {
+                    return Some(std::ptr::read(self.response_ptr()));
+                }
+                let left = deadline.saturating_duration_since(std::time::Instant::now());
+                let left_ms = left.as_millis().min(u32::MAX as u128) as u32;
+                if WaitForSingleObject(self.resp_event, left_ms) != WAIT_OBJECT_0 {
+                    // 超时前最后确认一次：信号可能刚好被别的宿主吃掉
+                    if (*h).response_seq.load(Ordering::Acquire) == seq {
+                        return Some(std::ptr::read(self.response_ptr()));
+                    }
+                    return None;
+                }
             }
-            let h = self.header();
-            if (*h).response_seq.load(Ordering::Acquire) != seq {
-                return None;
-            }
-            let resp = std::ptr::read(self.response_ptr());
-            Some(resp)
         }
     }
 
@@ -202,13 +271,13 @@ impl Channel {
             if WaitForSingleObject(self.req_event, timeout_ms) != WAIT_OBJECT_0 {
                 return None;
             }
-            let h = self.header();
-            let seq = (*h).request_seq.load(Ordering::Acquire);
-            if seq == 0 {
+            let req: Request = std::ptr::read(self.request_ptr());
+            if req.seq == 0 {
                 return None;
             }
-            let req = std::ptr::read(self.request_ptr());
-            (*h).handled_seq.store(seq, Ordering::Release);
+            // 以请求体里的序号为准：共享区里的 request_seq 只用来分配新号，
+            // 而请求体才是这一次真正要算的东西
+            (*self.header()).handled_seq.store(req.seq, Ordering::Release);
             Some(req)
         }
     }
@@ -253,7 +322,7 @@ pub struct InstanceGuard {
 impl InstanceGuard {
     /// 尝试成为唯一实例。已有实例在跑时返回 `None`。
     pub fn try_acquire() -> Option<Self> {
-        let name = wide(&format!("{NS}.engine"));
+        let name = wide(&format!("{}.engine", namespace()));
         let mutex = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
         if mutex.is_null() {
             return None;
@@ -295,6 +364,8 @@ const INVALID_HANDLE_VALUE: HANDLE = -1isize as HANDLE;
 const PAGE_READWRITE: u32 = 0x04;
 const FILE_MAP_ALL_ACCESS: u32 = 0xF001F;
 const WAIT_OBJECT_0: u32 = 0;
+/// `OpenProcess` 的「同步等待」权限，只用来 `WaitForSingleObject(h, 0)` 探活。
+const PROCESS_SYNCHRONIZE: u32 = 0x0010_0000;
 /// `CreateMutexW` 报告「同名对象已存在」的错误码。
 const ERROR_ALREADY_EXISTS: u32 = 183;
 
@@ -325,9 +396,11 @@ unsafe extern "system" {
     ) -> HANDLE;
     fn OpenEventW(access: u32, inherit: i32, name: *const u16) -> HANDLE;
     fn SetEvent(event: HANDLE) -> i32;
+    fn ResetEvent(event: HANDLE) -> i32;
     fn WaitForSingleObject(handle: HANDLE, millis: u32) -> u32;
     fn CloseHandle(handle: HANDLE) -> i32;
     fn CreateMutexW(attributes: *const std::ffi::c_void, owner: i32, name: *const u16) -> HANDLE;
+    fn OpenProcess(access: u32, inherit: i32, pid: u32) -> HANDLE;
     fn GetLastError() -> u32;
 }
 
@@ -415,8 +488,60 @@ mod tests {
         engine.publish(&stale);
 
         assert!(
-            client.wait_response(seq, 1000).is_none(),
+            client.wait_response(seq, 200).is_none(),
             "序号不符必须丢弃，不能拿旧结果上屏"
+        );
+    }
+
+    #[test]
+    fn later_client_supersedes_the_earlier_one() {
+        let ns = ns("two_clients");
+        let engine = Channel::create_in(&ns).expect("创建映射");
+        let a = Channel::connect_in(&ns).expect("连接映射");
+        let b = Channel::connect_in(&ns).expect("连接映射");
+
+        let seq_a = a.submit(&sample_request(0));
+        let seq_b = b.submit(&sample_request(0));
+        assert_ne!(seq_a, seq_b, "序号必须在共享区里分配，不能各进程从 1 数起");
+
+        // 请求槽只有一个：连着提两个请求，引擎看到的是后一个（最新输入优先）
+        let req = engine.wait_request(1000).expect("应收到请求");
+        assert_eq!(req.seq, seq_b, "引擎应该算最新那次请求");
+        let mut resp = Response::empty(req.seq);
+        resp.count = 1;
+        resp.total = 1;
+        resp.candidates[0] = IpcCandidate::from_parts("B", 1.0, 0);
+        engine.publish(&resp);
+        // 再点一次应答灯，模拟引擎处理完第一批后循环回来看新请求
+        engine.publish(&resp);
+
+        assert_eq!(
+            b.wait_response(seq_b, 300).expect("B 应拿到答案").items()[0].text(),
+            "B"
+        );
+        assert!(
+            a.wait_response(seq_a, 50).is_none(),
+            "被后一个请求顶掉的客户端不能拿到别人的候选"
+        );
+    }
+
+    #[test]
+    fn sequence_survives_a_fresh_channel() {
+        let ns = ns("fresh_channel");
+        let engine = Channel::create_in(&ns).expect("创建映射");
+        let first = Channel::connect_in(&ns).expect("连接映射");
+        let seq1 = first.submit(&sample_request(0));
+        let req = engine.wait_request(1000).expect("应收到请求");
+        engine.publish(&Response::empty(req.seq));
+        drop(first);
+
+        // 重建通道（宿主进程重启 / 引擎重连）：新号必须比旧号大，
+        // 否则应答区里那条 seq=1 的旧记录会被当成本次结果
+        let second = Channel::connect_in(&ns).expect("连接映射");
+        let seq2 = second.submit(&sample_request(0));
+        assert!(
+            seq2 > seq1,
+            "新通道的序号必须接着共享区里的计数: {seq1} → {seq2}"
         );
     }
 

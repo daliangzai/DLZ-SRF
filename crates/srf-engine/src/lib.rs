@@ -192,6 +192,17 @@ impl Engine {
         }
         let mut out = self.search(&normalized, &lattice);
         if out.is_empty() && !lattice.complete {
+            // 尾部音节还没打完（`nih`、`chongx`）：候选退到最长完整前缀。
+            // 搜狗就是这个行为——候选跟着打全的部分走，组字里仍显示整串拼音。
+            // 不这么做的话，每敲到半个音节候选就塌成一个原始拼音，看着一直在闪。
+            let prefix = lattice.prefix_len.min(normalized.len());
+            if prefix > 0 && normalized.is_char_boundary(prefix) {
+                let head = &normalized[..prefix];
+                let head_lattice = self.table.split(head);
+                out = self.search(head, &head_lattice);
+            }
+        }
+        if out.is_empty() && !lattice.complete {
             // 打了一半还没成形：原样透传，让 UI 显示输入串
             out.push(Candidate {
                 text: input.to_string(),
@@ -418,12 +429,32 @@ mod tests {
     }
 
     #[test]
-    fn unknown_input_passes_through() {
+    fn trailing_letter_falls_back_to_prefix_candidates() {
         let e = build();
+        // 尾巴上的 q 切不出来：按最长完整前缀 `nihao` 给候选，
+        // 和搜狗一致（候选跟已打全的部分走，拼音串照旧显示完整输入）
         let c = e.candidates("nihaoq", 9);
-        assert!(!c.is_empty());
-        // 切不完整时原样透传
-        assert_eq!(c[0].text, "nihaoq");
+        assert_eq!(c[0].text, "你好", "{c:?}");
+    }
+
+    #[test]
+    fn half_typed_syllable_keeps_prefix_candidates() {
+        let e = build();
+        // `nih` 里的 h 还不是音节：候选应该是 `ni` 的候选，而不是塌成一个原始拼音
+        let c = e.candidates("nih", 9);
+        assert_ne!(c[0].text, "nih", "半截音节不该把候选塌成原始拼音: {c:?}");
+        assert!(
+            c.iter().any(|x| x.text == "你"),
+            "应保留 `ni` 的候选: {c:?}"
+        );
+    }
+
+    #[test]
+    fn real_garbage_still_passes_through() {
+        let e = build();
+        // 连一个完整音节都没有，才透传
+        let c = e.candidates("xyz", 9);
+        assert_eq!(c[0].text, "xyz");
     }
 
     #[test]

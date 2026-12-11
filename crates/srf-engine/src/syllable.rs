@@ -62,6 +62,12 @@ pub struct Lattice {
     pub len: usize,
     /// 整串能否切完。
     pub complete: bool,
+    /// 从 0 出发能走到的最远位置（不要求走到终点）。
+    ///
+    /// `complete == false` 时它就是「最后一个打全了的音节结束在哪」：
+    /// `nih` 给出 2（`ni`），`chongx` 给出 5（`chong`）。候选生成用它
+    /// 退到最长完整前缀，这样打到一半也不会没有候选。
+    pub prefix_len: usize,
 }
 
 impl Lattice {
@@ -171,6 +177,7 @@ impl SyllableTable {
                 edges: vec![Vec::new(); 1],
                 len: 0,
                 complete: false,
+                prefix_len: 0,
             };
         }
         let bytes = input.as_bytes();
@@ -189,6 +196,20 @@ impl SyllableTable {
                 }
             }
         }
+        // 从 0 出发的可达位置（不要求走到终点）：剪枝会删掉死路，
+        // 所以必须在剪枝前算，否则"打到一半"的位置信息就一起没了
+        let mut forward = vec![false; bytes.len() + 1];
+        forward[0] = true;
+        let mut prefix_len = 0;
+        for start in 0..bytes.len() {
+            if !forward[start] {
+                continue;
+            }
+            prefix_len = prefix_len.max(start);
+            for edge in &edges[start] {
+                forward[edge.end] = true;
+            }
+        }
         // 反向可达性剪枝：到不了终点的分支直接丢掉，评分器不用走死路。
         // 整串切不通时（输到一半）也照样剪，只保留能通向"当前位置之后"的分支。
         let mut reachable = vec![false; bytes.len() + 1];
@@ -199,10 +220,12 @@ impl SyllableTable {
         for list in edges.iter_mut() {
             list.retain(|e| reachable[e.end]);
         }
+        let complete = !bytes.is_empty() && reachable[0];
         Lattice {
             edges,
             len: bytes.len(),
-            complete: !bytes.is_empty() && reachable[0],
+            complete,
+            prefix_len: if complete { bytes.len() } else { prefix_len },
         }
     }
 }
