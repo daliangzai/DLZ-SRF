@@ -1,0 +1,12 @@
+[package]
+name = "srf-ipc"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+bytemuck.workspace = true
+parking_lot.workspace = true
+tracing.workspace = true
+uuid.workspace = true

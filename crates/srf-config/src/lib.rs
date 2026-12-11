@@ -1,0 +1,670 @@
+//! DLZ-SRF 配置模型。
+//!
+//! 设计原则：默认值等于用户当前搜狗 13.10 的实测状态，所以首次启动不需要调任何开关。
+//! 每一个可关闭的功能都在这里有一个字段，UI 直接反射这个结构。
+
+pub mod color;
+
+pub use color::{Color, Hotkey, Modifiers, Vk};
+
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+
+/// 候选窗背景渲染方式。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum BackdropMode {
+    /// 纯色填充，零 GPU 开销。低配/远程桌面用。
+    Solid,
+    /// 抓取候选窗背后的屏幕区域，GPU 高斯模糊。默认，开销 1–2 ms。
+    #[default]
+    Blur,
+    /// DWM 原生磨砂。开销最低，但在 build 26200 上可能被系统削弱。
+    Acrylic,
+    /// 位移采样折射（液态玻璃）。尚未实现，选它会自动降级到 blur。
+    Refraction,
+}
+
+impl BackdropMode {
+    /// 该模式是否消耗 GPU。只有 solid 完全不走合成管线。
+    pub const fn uses_gpu(self) -> bool {
+        !matches!(self, Self::Solid)
+    }
+
+    /// 未实现或不可用时实际生效的模式。
+    pub const fn effective(self, refraction_available: bool) -> Self {
+        match self {
+            Self::Refraction if !refraction_available => Self::Blur,
+            other => other,
+        }
+    }
+}
+
+/// 输入法工作模式。同一时间只有一种生效。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum EngineMode {
+    #[default]
+    Pinyin,
+    Wubi,
+}
+
+/// 云服务提供方。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum CloudProvider {
+    #[default]
+    None,
+    Sogou,
+    Local,
+}
+
+/// 一份主题配色。深色与浅色各一份，跟随系统时按注册表切换。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Theme {
+    /// 候选窗背景底色，alpha 决定透明度。
+    pub background: Color,
+    /// 候选文字颜色。留空则按背景亮度自动选黑或白。
+    pub foreground: Option<Color>,
+    /// 首个候选/选中项的高亮色。
+    pub accent: Color,
+    /// 拼音串（composition）颜色。
+    pub composition: Color,
+    /// 边框高光颜色，给玻璃质感用。
+    pub border: Color,
+}
+
+impl Theme {
+    pub fn dark() -> Self {
+        Self {
+            background: Color::rgba(28, 28, 30, 0.85),
+            foreground: None,
+            accent: Color::rgb(10, 132, 255),
+            composition: Color::rgba(235, 235, 245, 0.63),
+            border: Color::rgba(255, 255, 255, 0.15),
+        }
+    }
+
+    pub fn light() -> Self {
+        Self {
+            background: Color::rgba(250, 250, 252, 0.85),
+            foreground: None,
+            accent: Color::rgb(0, 122, 255),
+            composition: Color::rgba(60, 60, 67, 0.59),
+            border: Color::rgba(0, 0, 0, 0.11),
+        }
+    }
+
+    pub fn is_dark(&self) -> bool {
+        self.background.luminance() < 0.35
+    }
+}
+
+impl Default for Theme {
+    fn default() -> Self {
+        Self::dark()
+    }
+}
+
+/// 外观。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Appearance {
+    pub mode: BackdropMode,
+    /// 跟随系统深色/浅色模式实时切换主题。
+    pub follow_system_theme: bool,
+    /// 全局背景不透明度，乘到主题 background 的 alpha 上。1.0 = 完全按主题。
+    pub opacity: f32,
+    /// 高斯模糊半径（像素）。0 表示不模糊。
+    pub blur_radius: f32,
+    /// 模糊效果总开关。关掉后即使 mode = blur 也按 solid 渲染。
+    pub enable_blur: bool,
+    /// 液态玻璃折射效果开关。未实现时无效。
+    pub enable_refraction: bool,
+    pub corner_radius: f32,
+    pub font_family: String,
+    pub font_size: f32,
+    pub dark: Theme,
+    pub light: Theme,
+}
+
+impl Default for Appearance {
+    fn default() -> Self {
+        Self {
+            mode: BackdropMode::Blur,
+            follow_system_theme: true,
+            opacity: 1.0,
+            blur_radius: 24.0,
+            enable_blur: true,
+            enable_refraction: false,
+            corner_radius: 10.0,
+            font_family: "Microsoft YaHei UI".into(),
+            font_size: 18.0,
+            dark: Theme::dark(),
+            light: Theme::light(),
+        }
+    }
+}
+
+impl Appearance {
+    /// 当前应使用的主题。
+    pub fn theme(&self, system_dark: bool) -> &Theme {
+        let dark = if self.follow_system_theme {
+            system_dark
+        } else {
+            self.dark.is_dark()
+        };
+        if dark { &self.dark } else { &self.light }
+    }
+
+    /// 背景最终 alpha：主题 alpha × 全局不透明度。
+    pub fn background(&self, system_dark: bool) -> Color {
+        let mut bg = self.theme(system_dark).background;
+        bg.a = (bg.a * self.opacity).clamp(0.0, 1.0);
+        bg
+    }
+
+    /// 按开关决定实际渲染模式。
+    pub fn effective_mode(&self, refraction_available: bool) -> BackdropMode {
+        let mode = if self.enable_blur {
+            self.mode
+        } else {
+            BackdropMode::Solid
+        };
+        let mode = if self.enable_refraction {
+            mode
+        } else if mode == BackdropMode::Refraction {
+            BackdropMode::Blur
+        } else {
+            mode
+        };
+        mode.effective(refraction_available)
+    }
+}
+
+/// 引擎。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Engine {
+    pub mode: EngineMode,
+    /// 每页候选数。搜狗实测值 9。
+    pub page_size: usize,
+    /// 模糊音规则，`原=替` 形式。默认值来自本机 `MoHuYin.ini`。
+    pub fuzzy: Vec<String>,
+    pub enable_fuzzy: bool,
+    /// 智能纠错规则。默认值来自本机 `Correction.ini`。
+    pub correction: Vec<String>,
+    pub enable_correction: bool,
+    /// 词频学习（记录你选了哪个候选）。
+    pub enable_learning: bool,
+    /// 自动造词。
+    pub enable_auto_phrase: bool,
+    /// 中英混输：拼音串里夹英文时不出候选转换。
+    pub enable_mixed_en: bool,
+    /// 启用的双拼方案，空表示使用全拼。
+    pub shuangpin: Option<String>,
+}
+
+impl Default for Engine {
+    fn default() -> Self {
+        Self {
+            mode: EngineMode::Pinyin,
+            page_size: 9,
+            fuzzy: vec![
+                "zh=z".into(),
+                "ch=c".into(),
+                "sh=s".into(),
+                "ing=in".into(),
+                "ang=an".into(),
+                "eng=en".into(),
+            ],
+            enable_fuzzy: true,
+            correction: vec![
+                "gn=ng".into(),
+                "uen=un".into(),
+                "iou=iu".into(),
+                "uei=ui".into(),
+                "mg=ng".into(),
+            ],
+            enable_correction: true,
+            enable_learning: true,
+            enable_auto_phrase: true,
+            enable_mixed_en: true,
+            shuangpin: None,
+        }
+    }
+}
+
+impl Engine {
+    /// 解析模糊音规则为 `(展开, 压缩)` 对。格式错误的条目记日志后跳过，不阻塞启动。
+    pub fn fuzzy_pairs(&self) -> Vec<(String, String)> {
+        if !self.enable_fuzzy {
+            return Vec::new();
+        }
+        parse_pairs(&self.fuzzy, "fuzzy")
+    }
+
+    pub fn correction_pairs(&self) -> Vec<(String, String)> {
+        if !self.enable_correction {
+            return Vec::new();
+        }
+        parse_pairs(&self.correction, "correction")
+    }
+}
+
+fn parse_pairs(items: &[String], what: &str) -> Vec<(String, String)> {
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        match item.split_once('=') {
+            Some((a, b)) if !a.trim().is_empty() && !b.trim().is_empty() => {
+                out.push((a.trim().to_string(), b.trim().to_string()));
+            }
+            _ => tracing::warn!(rule = %item, kind = what, "规则格式应为 `a=b`，已跳过"),
+        }
+    }
+    out
+}
+
+/// 云服务。默认全关：用户的搜狗本来就是 `EnableCloudRequest=0`。
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct Cloud {
+    pub provider: CloudProvider,
+    /// 云拼音总开关。
+    pub pinyin: bool,
+    /// 云端下一词预测。
+    pub next_word: bool,
+    /// 单次查询超时（毫秒）。超过就只用本地候选。
+    pub timeout_ms: u32,
+    /// 本地模型的重复惩罚等参数留给 provider 自己。
+    pub local_model_path: Option<PathBuf>,
+}
+
+impl Cloud {
+    pub fn any_enabled(&self) -> bool {
+        self.provider != CloudProvider::None && (self.pinyin || self.next_word)
+    }
+}
+
+/// 词库。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Dict {
+    /// 细胞词库订阅开关。
+    pub cell_subscribe: bool,
+    /// 自动下载新细胞词库。
+    pub cell_auto_download: bool,
+    /// 自动生效。false 表示下载后需要手动点「启用」。
+    pub cell_auto_activate: bool,
+    /// 搜狗词库手动同步开关（不做静默更新）。
+    pub sync_from_sogou: bool,
+    /// 已安装词库目录。
+    pub dir: PathBuf,
+    /// 用户词库路径。
+    pub user_dir: PathBuf,
+}
+
+impl Default for Dict {
+    fn default() -> Self {
+        let home = dirs::data_local_dir().unwrap_or_else(|| PathBuf::from("."));
+        let root = home.join("DLZ-SRF");
+        Self {
+            cell_subscribe: false,
+            cell_auto_download: true,
+            cell_auto_activate: false,
+            sync_from_sogou: false,
+            dir: root.join("dict"),
+            user_dir: root.join("user"),
+        }
+    }
+}
+
+/// 排序。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Rank {
+    /// 时间感知：早晚用不同词频。
+    pub time_aware: bool,
+    /// 应用感知：按前台进程调排序策略。
+    pub app_aware: bool,
+    /// 长句模式：一次输入整句候选。
+    pub long_sentence: bool,
+    /// 本地小模型重排。只在句末触发。
+    pub local_rerank: bool,
+}
+
+impl Default for Rank {
+    fn default() -> Self {
+        Self {
+            time_aware: true,
+            app_aware: false,
+            long_sentence: true,
+            local_rerank: false,
+        }
+    }
+}
+
+/// 界面。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Ui {
+    /// 悬浮状态栏（中/英、全/半角）。
+    pub floating_status: bool,
+    /// 拼音串与候选分两个窗口显示。
+    pub split_composition: bool,
+    /// 候选窗横向/纵向。
+    pub horizontal: bool,
+    /// 显示页码。
+    pub show_page_hint: bool,
+    /// 候选槽插件目录。空表示不加载插件。
+    pub plugin_dir: Option<PathBuf>,
+}
+
+impl Default for Ui {
+    fn default() -> Self {
+        Self {
+            floating_status: true,
+            split_composition: false,
+            horizontal: true,
+            show_page_hint: true,
+            plugin_dir: None,
+        }
+    }
+}
+
+/// 本地统计。全部写本地，不上报。
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct Stats {
+    pub enabled: bool,
+    /// 记录打字速度。
+    pub speed: bool,
+    /// 记录每日字数。
+    pub daily_count: bool,
+}
+
+/// 热键。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Hotkeys {
+    /// 游戏/反作弊环境的兜底输入面板。
+    pub paste_panel: Hotkey,
+    pub paste_panel_enabled: bool,
+    /// 中英文切换。
+    pub toggle_language: Hotkey,
+    /// 候选翻页。
+    pub page_prev: Hotkey,
+    pub page_next: Hotkey,
+}
+
+impl Default for Hotkeys {
+    fn default() -> Self {
+        Self {
+            paste_panel: Hotkey::default(),
+            paste_panel_enabled: true,
+            toggle_language: Hotkey {
+                modifiers: Modifiers::SHIFT,
+                key: Vk(0x20),
+            },
+            page_prev: Hotkey {
+                modifiers: Modifiers::NONE,
+                key: Vk(0xBD),
+            },
+            page_next: Hotkey {
+                modifiers: Modifiers::NONE,
+                key: Vk(0xBB),
+            },
+        }
+    }
+}
+
+/// 应用级。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct App {
+    pub autostart: bool,
+    /// 日志级别，直接喂给 `RUST_LOG`。
+    pub log_level: String,
+    /// 拒绝注入的进程名，如游戏与密码框。空表示不加限制。
+    pub blocklist: Vec<String>,
+}
+
+impl Default for App {
+    fn default() -> Self {
+        Self {
+            autostart: false,
+            log_level: "info".into(),
+            blocklist: Vec::new(),
+        }
+    }
+}
+
+/// 根配置。
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct Settings {
+    #[serde(default)]
+    pub app: App,
+    #[serde(default)]
+    pub appearance: Appearance,
+    #[serde(default)]
+    pub engine: Engine,
+    #[serde(default)]
+    pub cloud: Cloud,
+    #[serde(default)]
+    pub dict: Dict,
+    #[serde(default)]
+    pub rank: Rank,
+    #[serde(default)]
+    pub ui: Ui,
+    #[serde(default)]
+    pub stats: Stats,
+    #[serde(default)]
+    pub hotkeys: Hotkeys,
+}
+
+/// 配置读取错误。
+#[derive(Debug, thiserror::Error)]
+pub enum ConfigError {
+    #[error("读配置失败 {path}: {source}")]
+    Read {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("解析配置失败 {path}: {source}")]
+    Parse {
+        path: PathBuf,
+        #[source]
+        source: toml::de::Error,
+    },
+    #[error("写配置失败 {path}: {source}")]
+    Write {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("序列化配置失败: {0}")]
+    Serialize(#[from] toml::ser::Error),
+}
+
+impl Settings {
+    /// 默认配置路径：`%LOCALAPPDATA%\DLZ-SRF\config.toml`。
+    pub fn default_path() -> PathBuf {
+        dirs::data_local_dir()
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join("DLZ-SRF")
+            .join("config.toml")
+    }
+
+    /// 读取配置；文件不存在时写入一份默认配置并返回它。
+    ///
+    /// 写默认配置是有意的：用户第一次打开设置界面就能看到所有可调项，而不是面对空文件。
+    pub fn load_or_create(path: &Path) -> Result<Self, ConfigError> {
+        if !path.exists() {
+            let settings = Self::default();
+            settings.save(path)?;
+            return Ok(settings);
+        }
+        let text = std::fs::read_to_string(path).map_err(|source| ConfigError::Read {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        toml::from_str(&text).map_err(|source| ConfigError::Parse {
+            path: path.to_path_buf(),
+            source,
+        })
+    }
+
+    /// 原子写入：先写临时文件再 rename，避免崩溃时留下半个配置。
+    pub fn save(&self, path: &Path) -> Result<(), ConfigError> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|source| ConfigError::Write {
+                path: parent.to_path_buf(),
+                source,
+            })?;
+        }
+        let text = toml::to_string_pretty(self)?;
+        let tmp = path.with_extension("toml.tmp");
+        std::fs::write(&tmp, text).map_err(|source| ConfigError::Write {
+            path: tmp.clone(),
+            source,
+        })?;
+        std::fs::rename(&tmp, path).map_err(|source| ConfigError::Write {
+            path: path.to_path_buf(),
+            source,
+        })
+    }
+
+    /// 启动时校验，把"看起来能配但实际会出问题"的组合纠正掉。
+    pub fn sanitize(&mut self) {
+        self.engine.page_size = self.engine.page_size.clamp(1, 20);
+        self.appearance.opacity = self.appearance.opacity.clamp(0.0, 1.0);
+        self.appearance.blur_radius = self.appearance.blur_radius.clamp(0.0, 80.0);
+        self.appearance.font_size = self.appearance.font_size.clamp(10.0, 48.0);
+        self.appearance.corner_radius = self.appearance.corner_radius.clamp(0.0, 28.0);
+        if self.cloud.provider == CloudProvider::None {
+            self.cloud.pinyin = false;
+            self.cloud.next_word = false;
+        }
+        if !self.dict.cell_subscribe {
+            self.dict.cell_auto_download = false;
+            self.dict.cell_auto_activate = false;
+        }
+        if !self.appearance.enable_blur && self.appearance.mode != BackdropMode::Solid {
+            tracing::info!("模糊已关闭，渲染模式降级为 solid");
+            self.appearance.mode = BackdropMode::Solid;
+        }
+        // 全局热键不能是裸键，否则会把正常打字吃掉。这里纠正比让注册失败更友好。
+        if self.hotkeys.paste_panel_enabled && !self.hotkeys.paste_panel.is_plausible_global() {
+            tracing::warn!(
+                hotkey = %self.hotkeys.paste_panel,
+                "粘贴面板热键缺修饰键，已重置为默认值"
+            );
+            self.hotkeys.paste_panel = Hotkey::default();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn defaults_mirror_sogou_state() {
+        let s = Settings::default();
+        assert_eq!(s.engine.page_size, 9, "搜狗 env.ini 的 PageSize=9");
+        assert!(s.engine.enable_learning, "LearnFreq=1");
+        assert!(s.engine.enable_fuzzy, "本机启用了 6 条模糊音");
+        assert_eq!(s.engine.fuzzy.len(), 6);
+        assert!(!s.cloud.pinyin, "EnableCloudRequest=0");
+        assert!(!s.cloud.next_word);
+        assert_eq!(s.cloud.provider, CloudProvider::None);
+        assert!(!s.dict.cell_subscribe, "UseCellDict=0");
+        assert!(!s.app.autostart);
+    }
+
+    #[test]
+    fn roundtrip_toml() {
+        let mut s = Settings::default();
+        s.appearance.opacity = 0.72;
+        s.hotkeys.paste_panel = "Ctrl+Shift+F9".parse().unwrap();
+        let text = toml::to_string_pretty(&s).unwrap();
+        let back: Settings = toml::from_str(&text).unwrap();
+        assert!((back.appearance.opacity - 0.72).abs() < 1e-6);
+        assert_eq!(back.hotkeys.paste_panel.to_string(), "Ctrl+Shift+F9");
+        assert_eq!(back.engine.fuzzy, s.engine.fuzzy);
+    }
+
+    #[test]
+    fn missing_fields_fall_back_to_defaults() {
+        // 老版本配置里没有新字段时不能启动失败。
+        let text = "[engine]\npage_size = 5\n";
+        let s: Settings = toml::from_str(text).unwrap();
+        assert_eq!(s.engine.page_size, 5);
+        assert!(s.appearance.enable_blur, "缺省字段应取默认值");
+        assert_eq!(s.ui.horizontal, true);
+    }
+
+    #[test]
+    fn sanitize_clamps_bad_values() {
+        let mut s = Settings::default();
+        s.engine.page_size = 999;
+        s.appearance.opacity = 5.0;
+        s.cloud.provider = CloudProvider::None;
+        s.cloud.pinyin = true;
+        s.sanitize();
+        assert_eq!(s.engine.page_size, 20);
+        assert!((s.appearance.opacity - 1.0).abs() < 1e-6);
+        assert!(!s.cloud.pinyin, "provider=None 时云拼音必须关闭");
+    }
+
+    #[test]
+    fn blur_off_forces_solid() {
+        let mut s = Settings::default();
+        s.appearance.enable_blur = false;
+        s.sanitize();
+        assert_eq!(s.appearance.mode, BackdropMode::Solid);
+    }
+
+    #[test]
+    fn theme_follows_system() {
+        let s = Settings::default();
+        let dark = s.appearance.background(true);
+        let light = s.appearance.background(false);
+        assert!(dark.luminance() < light.luminance());
+    }
+
+    #[test]
+    fn refraction_degrades_when_unavailable() {
+        let mut s = Settings::default();
+        s.appearance.mode = BackdropMode::Refraction;
+        s.appearance.enable_refraction = true;
+        assert_eq!(
+            s.appearance.effective_mode(false),
+            BackdropMode::Blur,
+            "液态玻璃未实现时必须降级"
+        );
+        assert_eq!(s.appearance.effective_mode(true), BackdropMode::Refraction);
+        s.appearance.enable_refraction = false;
+        assert_eq!(
+            s.appearance.effective_mode(true),
+            BackdropMode::Blur,
+            "开关关掉就该降级"
+        );
+    }
+
+    #[test]
+    fn save_and_load() {
+        let dir = std::env::temp_dir().join(format!("srf-cfg-{}", std::process::id()));
+        let path = dir.join("config.toml");
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut s = Settings::default();
+        s.engine.page_size = 7;
+        s.save(&path).unwrap();
+        let back = Settings::load_or_create(&path).unwrap();
+        assert_eq!(back.engine.page_size, 7);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+

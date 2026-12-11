@@ -1,0 +1,13 @@
+[package]
+name = "srf-tip"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+srf-config.workspace = true
+srf-ipc.workspace = true

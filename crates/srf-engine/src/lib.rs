@@ -1,0 +1,458 @@
+//! 候选生成：波束搜索（beam search）走音节网格。
+//!
+//! 为什么是波束而不是教科书式 Viterbi：中文输入的候选要的是"前 9 个合理的切法"，
+//! 不是"唯一最优切法"。Viterbi 只能给一条路径，要拿多条就得跑多次或做 k-best，
+//! 复杂度反而更高。波束在所有位置上保留 top-K 部分解，一次扫完就得到排好序的前 N 个。
+//!
+//! 每步打分：
+//!
+//! ```text
+//! score = ln(词权重) + 二元模型加成 + 用户学习加成 + 用户搭配加成
+//! ```
+
+pub mod import;
+pub mod learning;
+pub mod lexicon;
+pub mod syllable;
+
+use crate::learning::Learning;
+use crate::lexicon::{Bigram, Lexicon};
+use crate::syllable::{Lattice, Syl, SyllableTable};
+use srf_config::Engine as EngineConfig;
+
+/// 候选来源，UI 用它区分显示样式。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CandidateKind {
+    /// 多词拼成的整句。
+    Phrase,
+    /// 单次词库命中的词。
+    Word,
+    /// 用户词库里的词。
+    User,
+    /// 英文（原样透传）。
+    English,
+    /// 标点。
+    Punct,
+    /// 云端返回。
+    Cloud,
+    /// 插件候选槽。
+    Plugin,
+}
+
+impl CandidateKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Phrase => "phrase",
+            Self::Word => "word",
+            Self::User => "user",
+            Self::English => "english",
+            Self::Punct => "punct",
+            Self::Cloud => "cloud",
+            Self::Plugin => "plugin",
+        }
+    }
+}
+
+/// 一个候选。
+#[derive(Debug, Clone)]
+pub struct Candidate {
+    pub text: String,
+    pub score: f32,
+    pub kind: CandidateKind,
+}
+
+/// 每个位置保留的部分解数量。8 足够覆盖"前 9 个候选"，再多就是浪费。
+const BEAM_WIDTH: usize = 8;
+/// 单个起点的音节序列展开上限，防止极端输入（`a`×20）炸开。
+const MAX_SPANS: usize = 96;
+/// 一个词最多跨几个音节。与导入器默认的 `max_syllables` 对齐，否则长词导进来也永远用不上。
+const MAX_WORD_SYLLABLES: usize = 12;
+
+#[derive(Debug, Clone)]
+struct State {
+    score: f32,
+    words: Vec<u32>,
+    last: u32,
+}
+
+const NO_PREV: u32 = u32::MAX;
+
+/// 引擎。持有音节表、词库、二元模型、学习层。
+pub struct Engine {
+    table: SyllableTable,
+    lexicon: Lexicon,
+    bigram: Bigram,
+    learning: Learning,
+    config: EngineConfig,
+}
+
+impl Engine {
+    pub fn new(
+        table: SyllableTable,
+        lexicon: Lexicon,
+        bigram: Bigram,
+        learning: Learning,
+        config: EngineConfig,
+    ) -> Self {
+        Self {
+            table,
+            lexicon,
+            bigram,
+            learning,
+            config,
+        }
+    }
+
+    pub fn config(&self) -> &EngineConfig {
+        &self.config
+    }
+
+    pub fn config_mut(&mut self) -> &mut EngineConfig {
+        &mut self.config
+    }
+
+    pub fn table(&self) -> &SyllableTable {
+        &self.table
+    }
+
+    pub fn lexicon(&self) -> &Lexicon {
+        &self.lexicon
+    }
+
+    pub fn lexicon_mut(&mut self) -> &mut Lexicon {
+        &mut self.lexicon
+    }
+
+    pub fn bigram_mut(&mut self) -> &mut Bigram {
+        &mut self.bigram
+    }
+
+    pub fn learning(&self) -> &Learning {
+        &self.learning
+    }
+
+    pub fn learning_mut(&mut self) -> &mut Learning {
+        &mut self.learning
+    }
+
+    /// 记录一次上屏。`previous` 是上一句最后一个词。
+    pub fn observe(&mut self, chosen: &str, previous: Option<&str>) {
+        if self.config.enable_learning {
+            self.learning.observe(chosen, previous);
+        }
+    }
+
+    /// 生成候选。
+    ///
+    /// `input` 是纯小写字母串。`limit` 是要几个候选。
+    pub fn candidates(&self, input: &str, limit: usize) -> Vec<Candidate> {
+        if input.is_empty() || limit == 0 {
+            return Vec::new();
+        }
+        let normalized = input.to_ascii_lowercase();
+        let lattice = self.table.split(&normalized);
+        if lattice.is_empty() {
+            return vec![Candidate {
+                text: input.to_string(),
+                score: 0.0,
+                kind: CandidateKind::English,
+            }];
+        }
+        let mut out = self.search(&normalized, &lattice);
+        if out.is_empty() && !lattice.complete {
+            // 打了一半还没成形：原样透传，让 UI 显示输入串
+            out.push(Candidate {
+                text: input.to_string(),
+                score: 0.0,
+                kind: CandidateKind::English,
+            });
+        }
+        out.truncate(limit);
+        out
+    }
+
+    fn search(&self, input: &str, lattice: &Lattice) -> Vec<Candidate> {
+        let n = lattice.len;
+        let ln_total = self.lexicon.ln_total_weight();
+        // 每个位置的可行音节序列只算一次：波束里 8 个状态共用同一份枚举结果，
+        // 否则同一个位置要重复展开 8 遍，词典大了就是纯浪费。
+        let spans_at: Vec<Vec<Span>> = (0..n).map(|pos| self.spans(lattice, pos)).collect();
+        let mut beams: Vec<Vec<State>> = vec![Vec::new(); n + 1];
+        beams[0].push(State {
+            score: 0.0,
+            words: Vec::new(),
+            last: NO_PREV,
+        });
+
+        for pos in 0..n {
+            if beams[pos].is_empty() {
+                continue;
+            }
+            // 借出本位置的解；push 到后面位置不影响它
+            let mut incoming = std::mem::take(&mut beams[pos]);
+            incoming.sort_by(|a, b| b.score.total_cmp(&a.score));
+            incoming.truncate(BEAM_WIDTH);
+
+            for state in &incoming {
+                for span in &spans_at[pos] {
+                    for &id in &span.ids {
+                        let word = self.lexicon.word(id);
+                        let mut score = state.score + ln_prob(word.weight, ln_total);
+                        if state.last != NO_PREV {
+                            score += self.bigram.score(state.last, id);
+                            score += self
+                                .learning
+                                .pair_boost(&self.lexicon.word(state.last).text, &word.text);
+                        }
+                        score += self.learning.boost(&word.text);
+
+                        let mut words = state.words.clone();
+                        words.push(id);
+                        beams[span.end].push(State {
+                            score,
+                            words,
+                            last: id,
+                        });
+                    }
+                }
+            }
+            // 部分解用完就丢；`pos` 只会被处理一次，不需要回填
+            drop(incoming);
+        }
+
+        let mut finals = std::mem::take(&mut beams[n]);
+        finals.sort_by(|a, b| b.score.total_cmp(&a.score));
+
+        let mut out: Vec<Candidate> = Vec::with_capacity(finals.len().min(64));
+        let mut seen = std::collections::HashSet::new();
+        for state in finals {
+            let text: String = state
+                .words
+                .iter()
+                .map(|&id| self.lexicon.word(id).text.as_str())
+                .collect();
+            if text.is_empty() || !seen.insert(text.clone()) {
+                continue;
+            }
+            let kind = if state.words.len() > 1 {
+                CandidateKind::Phrase
+            } else if self.lexicon.word(state.words[0]).user {
+                CandidateKind::User
+            } else {
+                CandidateKind::Word
+            };
+            out.push(Candidate {
+                text,
+                score: state.score,
+                kind,
+            });
+            if out.len() >= 64 {
+                break;
+            }
+        }
+
+        // 单音节输入额外补上"按权重排的单字"，波束里可能被整句路径挤掉
+        if out.len() < 8 {
+            out.extend(self.single_syllable_extras(input, lattice));
+        }
+        out
+    }
+
+    /// 单音节时把该音节下的高频字补进候选尾部。
+    fn single_syllable_extras(&self, _input: &str, lattice: &Lattice) -> Vec<Candidate> {
+        let Some(edge) = lattice.edges.first().and_then(|e| e.first()) else {
+            return Vec::new();
+        };
+        if edge.end != lattice.len {
+            return Vec::new();
+        }
+        let ln_total = self.lexicon.ln_total_weight();
+        let score_of = |id: u32| {
+            let w = self.lexicon.word(id);
+            ln_prob(w.weight, ln_total) + self.learning.boost(&w.text)
+        };
+        let mut ids = self.lexicon.by_syls(&[edge.syl]).to_vec();
+        ids.sort_by(|&a, &b| score_of(b).total_cmp(&score_of(a)));
+        ids.iter()
+            .take(16)
+            .map(|&id| {
+                let w = self.lexicon.word(id);
+                Candidate {
+                    text: w.text.clone(),
+                    score: ln_prob(w.weight, ln_total),
+                    kind: if w.user {
+                        CandidateKind::User
+                    } else {
+                        CandidateKind::Word
+                    },
+                }
+            })
+            .collect()
+    }
+
+    /// 从 `pos` 出发，枚举所有能连成词条的音节序列。
+    fn spans(&self, lattice: &Lattice, pos: usize) -> Vec<Span> {
+        let mut out = Vec::new();
+        let mut stack: Vec<(usize, Vec<Syl>)> = vec![(pos, Vec::new())];
+        while let Some((at, syls)) = stack.pop() {
+            if out.len() >= MAX_SPANS || syls.len() >= MAX_WORD_SYLLABLES {
+                continue;
+            }
+            for edge in &lattice.edges[at] {
+                let mut next_syls = syls.clone();
+                next_syls.push(edge.syl);
+                let ids = self.lexicon.by_syls(&next_syls);
+                if !ids.is_empty() {
+                    out.push(Span {
+                        end: edge.end,
+                        ids: ids.to_vec(),
+                    });
+                }
+                if edge.end < lattice.len {
+                    stack.push((edge.end, next_syls));
+                }
+            }
+        }
+        out
+    }
+}
+
+struct Span {
+    end: usize,
+    ids: Vec<u32>,
+}
+
+/// 权重取对数概率。权重 1.0 且总量 1.0 → 0；权重 0 或负数按最低分处理，不让它变成 NaN。
+fn ln_prob(w: f32, ln_total: f32) -> f32 {
+    if w <= 0.0 {
+        return -30.0;
+    }
+    w.ln() - ln_total
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use srf_config::Engine as EngineConfig;
+
+    fn build() -> Engine {
+        let mut cfg = EngineConfig::default();
+        cfg.enable_fuzzy = false;
+        let table = SyllableTable::new(&[]);
+        let mut lex = Lexicon::new();
+        lex.insert("你", &["ni"], 500.0, &table);
+        lex.insert("尼", &["ni"], 50.0, &table);
+        lex.insert("好", &["hao"], 600.0, &table);
+        lex.insert("耗", &["hao"], 30.0, &table);
+        lex.insert("你好", &["ni", "hao"], 1200.0, &table);
+        lex.insert("大家好", &["da", "jia", "hao"], 800.0, &table);
+        lex.insert("大", &["da"], 400.0, &table);
+        lex.insert("家", &["jia"], 300.0, &table);
+        Engine::new(table, lex, Bigram::new(), Learning::new(), cfg)
+    }
+
+    #[test]
+    fn prefers_whole_word() {
+        let e = build();
+        let c = e.candidates("nihao", 9);
+        assert_eq!(c[0].text, "你好", "整词权重最高应排第一: {c:?}");
+        assert_eq!(c[0].kind, CandidateKind::Word);
+        // 单字组合也应出现在候选里
+        assert!(c.iter().any(|x| x.text == "你" || x.text == "好" || x.text == "你耗"));
+    }
+
+    #[test]
+    fn phrase_when_no_whole_word() {
+        let e = build();
+        let c = e.candidates("dajiahao", 9);
+        assert_eq!(c[0].text, "大家好", "整词命中应排第一: {c:?}");
+        let phrase = e.candidates("dajia", 9);
+        assert!(phrase.iter().any(|x| x.text == "大家" || x.text == "大你"));
+    }
+
+    #[test]
+    fn single_syllable_returns_chars_by_weight() {
+        let e = build();
+        let c = e.candidates("ni", 9);
+        assert_eq!(c[0].text, "你");
+        assert!(c.iter().any(|x| x.text == "尼"));
+        let texts: Vec<_> = c.iter().map(|x| x.text.as_str()).collect();
+        let pos_ya = texts.iter().position(|t| *t == "尼");
+        let pos_ni = texts.iter().position(|t| *t == "你");
+        assert!(pos_ni < pos_ya, "权重高的字应在前: {texts:?}");
+    }
+
+    #[test]
+    fn unknown_input_passes_through() {
+        let e = build();
+        let c = e.candidates("nihaoq", 9);
+        assert!(!c.is_empty());
+        // 切不完整时原样透传
+        assert_eq!(c[0].text, "nihaoq");
+    }
+
+    #[test]
+    fn empty_input_has_no_candidates() {
+        let e = build();
+        assert!(e.candidates("", 9).is_empty());
+        assert!(e.candidates("ni", 0).is_empty());
+    }
+
+    #[test]
+    fn learning_promotes_previously_chosen() {
+        let mut e = build();
+        // 尼 权重远低于 你，先学 20 次
+        for _ in 0..20 {
+            e.observe("尼", None);
+        }
+        let c = e.candidates("ni", 9);
+        assert_eq!(c[0].text, "尼", "学习后应反超: {c:?}");
+    }
+
+    #[test]
+    fn bigram_breaks_ties() {
+        let table = SyllableTable::new(&[]);
+        let mut lex = Lexicon::new();
+        lex.insert("是", &["shi"], 100.0, &table);
+        lex.insert("事", &["shi"], 100.0, &table);
+        lex.insert("们", &["men"], 100.0, &table);
+        lex.insert("我", &["wo"], 100.0, &table);
+
+        let mut big = Bigram::new();
+        // 我 → 事 更强。真实数据里 bigram 权重是"对数概率增量"，1.0 已经是很强的偏好。
+        let id_of = |lex: &Lexicon, text: &str| -> u32 {
+            (0..lex.len() as u32)
+                .find(|&i| lex.word(i).text == text)
+                .expect("测试词应已插入")
+        };
+        let wo_id = id_of(&lex, "我");
+        let shi_shi = id_of(&lex, "事");
+        big.insert(wo_id, shi_shi, 1.0);
+
+        let e = Engine::new(table, lex, big, Learning::new(), EngineConfig::default());
+        let c = e.candidates("woshi", 9);
+        assert_eq!(c[0].text, "我事", "bigram 应把 事 推上来: {c:?}");
+    }
+
+    #[test]
+    fn candidate_kind_marks_user_words() {
+        let table = SyllableTable::new(&[]);
+        let mut lex = Lexicon::new();
+        lex.insert("暗号", &["an", "hao"], 10.0, &table);
+        lex.mark_user(0);
+        let e = Engine::new(table, lex, Bigram::new(), Learning::new(), EngineConfig::default());
+        let c = e.candidates("anhao", 9);
+        assert_eq!(c[0].kind, CandidateKind::User);
+    }
+
+    #[test]
+    fn result_is_deterministic() {
+        let e = build();
+        let a = e.candidates("nihao", 9);
+        let b = e.candidates("nihao", 9);
+        assert_eq!(
+            a.iter().map(|c| &c.text).collect::<Vec<_>>(),
+            b.iter().map(|c| &c.text).collect::<Vec<_>>()
+        );
+    }
+}

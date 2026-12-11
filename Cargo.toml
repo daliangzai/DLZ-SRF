@@ -1,0 +1,56 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/srf-config",
+    "crates/srf-data",
+    "crates/srf-engine",
+    "crates/srf-ipc",
+    "crates/srf-ui",
+    "crates/srf-tip",
+    "crates/srf-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.93"
+license = "MIT"
+authors = ["daliangzai"]
+
+[workspace.dependencies]
+srf-config = { path = "crates/srf-config" }
+srf-data = { path = "crates/srf-data" }
+srf-engine = { path = "crates/srf-engine" }
+srf-ipc = { path = "crates/srf-ipc" }
+
+anyhow = "1.0.105"
+thiserror = "2.0.21"
+serde = { version = "1.0.230", features = ["derive"] }
+toml = "1.2.3"
+parking_lot = "0.12"
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+smallvec = { version = "1.16.6", features = ["union"] }
+fst = "0.4.7"
+memmap2 = "0.9.12"
+bytemuck = { version = "1.25.2", features = ["derive"] }
+once_cell = "1.21.4"
+dirs = "7.0.0"
+uuid = { version = "1.29.3", features = ["v4"] }
+clap = { version = "4.6.10", features = ["derive"] }
+serde_json = "1.0.157"
+regex = "1.13.2"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+
+[profile.release-tip]
+inherits = "release"
+panic = "unwind"
+
+[profile.dev]
+opt-level = 1
+debug = 1

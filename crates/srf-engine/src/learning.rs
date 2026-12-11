@@ -1,0 +1,238 @@
+//! 用户学习层：记录你选了哪个候选、上一句之后接什么。
+//!
+//! 存的是**词的文本**而不是词条 id。这样重建词库（导入新版公开词表、重新校准搜狗数据）
+//! 之后学习记录依然有效——id 会变，文本不会。
+//!
+//! 落盘格式是纯文本，一行一条，方便你直接看、直接删：
+//!
+//! ```text
+//! # srf-learning v1
+//! w	你好	42          # 词 你好 被选过 42 次
+//! p	你好	世界	7      # 你好 之后选 世界 7 次
+//! ```
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
+/// 学习数据。
+#[derive(Debug, Clone, Default)]
+pub struct Learning {
+    /// 词文本 → 被选中次数。
+    words: HashMap<String, u32>,
+    /// (前一个词, 当前词) → 连续次数。
+    pairs: HashMap<(String, String), u32>,
+    dirty: bool,
+}
+
+/// 单个词的学习分上限。超过之后不再增加，避免用了五年的词永远压在第一。
+const MAX_BOOST: f32 = 8.0;
+
+impl Learning {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn word_count(&self) -> usize {
+        self.words.len()
+    }
+
+    pub fn pair_count(&self) -> usize {
+        self.pairs.len()
+    }
+
+    /// 记录一次上屏。
+    pub fn observe(&mut self, chosen: &str, previous: Option<&str>) {
+        if chosen.is_empty() {
+            return;
+        }
+        *self.words.entry(chosen.to_string()).or_insert(0) += 1;
+        if let Some(prev) = previous.filter(|p| !p.is_empty() && *p != chosen) {
+            *self
+                .pairs
+                .entry((prev.to_string(), chosen.to_string()))
+                .or_insert(0) += 1;
+        }
+        self.dirty = true;
+    }
+
+    /// 词的加分。对数曲线：第 1 次和第 2 次的差距大，第 100 次和第 101 次几乎没差别。
+    pub fn boost(&self, word: &str) -> f32 {
+        let n = self.words.get(word).copied().unwrap_or(0);
+        if n == 0 {
+            return 0.0;
+        }
+        (1.0 + n as f32).ln().min(MAX_BOOST)
+    }
+
+    /// 搭配加分：`prev` 之后出现过 `cur`。
+    pub fn pair_boost(&self, prev: &str, cur: &str) -> f32 {
+        let n = self
+            .pairs
+            .get(&(prev.to_string(), cur.to_string()))
+            .copied()
+            .unwrap_or(0);
+        if n == 0 {
+            return 0.0;
+        }
+        (1.0 + n as f32).ln().min(MAX_BOOST)
+    }
+
+    pub fn is_dirty(&self) -> bool {
+        self.dirty
+    }
+
+    pub fn clear(&mut self) {
+        self.words.clear();
+        self.pairs.clear();
+        self.dirty = true;
+    }
+
+    /// 忘记一个词（用户删词）。
+    pub fn forget(&mut self, word: &str) {
+        if self.words.remove(word).is_some() {
+            self.dirty = true;
+        }
+        let before = self.pairs.len();
+        self.pairs
+            .retain(|(a, b), _| a != word && b != word);
+        if self.pairs.len() != before {
+            self.dirty = true;
+        }
+    }
+
+    pub fn load(path: &Path) -> std::io::Result<Self> {
+        let text = match std::fs::read_to_string(path) {
+            Ok(t) => t,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::new()),
+            Err(e) => return Err(e),
+        };
+        Ok(Self::parse(&text))
+    }
+
+    pub fn parse(text: &str) -> Self {
+        let mut out = Self::new();
+        for raw in text.lines() {
+            let line = raw.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let parts: Vec<&str> = line.split('\t').collect();
+            match parts.as_slice() {
+                ["w", word, count] => {
+                    if let Ok(n) = count.trim().parse() {
+                        out.words.insert((*word).to_string(), n);
+                    }
+                }
+                ["p", a, b, count] => {
+                    if let Ok(n) = count.trim().parse() {
+                        out.pairs.insert(((*a).to_string(), (*b).to_string()), n);
+                    }
+                }
+                _ => {}
+            }
+        }
+        out
+    }
+
+    pub fn to_text(&self) -> String {
+        let mut s = String::from("# srf-learning v1\n");
+        // 排序保证输出确定，git diff 干净
+        let mut words: Vec<_> = self.words.iter().collect();
+        words.sort_by(|a, b| b.1.cmp(a.1).then_with(|| a.0.cmp(b.0)));
+        for (w, n) in words {
+            s.push_str(&format!("w\t{w}\t{n}\n"));
+        }
+        let mut pairs: Vec<_> = self.pairs.iter().collect();
+        pairs.sort_by(|a, b| b.1.cmp(a.1).then_with(|| a.0.cmp(b.0)));
+        for ((a, b), n) in pairs {
+            s.push_str(&format!("p\t{a}\t{b}\t{n}\n"));
+        }
+        s
+    }
+
+    /// 原子保存。先写 `.tmp` 再改名，断电不会留下半个文件。
+    pub fn save(&mut self, path: &Path) -> std::io::Result<()> {
+        if !self.dirty && path.exists() {
+            return Ok(());
+        }
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let tmp = tmp_path(path);
+        std::fs::write(&tmp, self.to_text())?;
+        std::fs::rename(&tmp, path)?;
+        self.dirty = false;
+        Ok(())
+    }
+}
+
+fn tmp_path(path: &Path) -> PathBuf {
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(".tmp");
+    path.with_file_name(name)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn boost_grows_with_use_and_saturates() {
+        let mut l = Learning::new();
+        assert_eq!(l.boost("你好"), 0.0, "没选过不加分");
+        l.observe("你好", None);
+        let one = l.boost("你好");
+        assert!(one > 0.0);
+        for _ in 0..1000 {
+            l.observe("你好", None);
+        }
+        let many = l.boost("你好");
+        assert!(many > one);
+        assert!(many <= MAX_BOOST, "加分必须有上限，实际 {many}");
+    }
+
+    #[test]
+    fn pair_boost_recorded() {
+        let mut l = Learning::new();
+        l.observe("你好", Some("说"));
+        assert!(l.pair_boost("说", "你好") > 0.0);
+        assert_eq!(l.pair_boost("你好", "说"), 0.0, "方向不能反");
+    }
+
+    #[test]
+    fn roundtrip_text() {
+        let mut l = Learning::new();
+        l.observe("你好", None);
+        l.observe("世界", Some("你好"));
+        let text = l.to_text();
+        let back = Learning::parse(&text);
+        assert_eq!(back.boost("你好"), l.boost("你好"));
+        assert_eq!(back.pair_boost("你好", "世界"), l.pair_boost("你好", "世界"));
+    }
+
+    #[test]
+    fn save_load_atomic() {
+        let dir = std::env::temp_dir().join(format!("srf-learn-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("learning.txt");
+        let mut l = Learning::new();
+        l.observe("测试", None);
+        l.save(&path).unwrap();
+        assert!(path.exists());
+        assert!(!tmp_path(&path).exists(), "临时文件应已改名");
+        let back = Learning::load(&path).unwrap();
+        assert_eq!(back.word_count(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn forget_removes_word_and_its_pairs() {
+        let mut l = Learning::new();
+        l.observe("坏词", Some("前"));
+        l.observe("好词", None);
+        l.forget("坏词");
+        assert_eq!(l.boost("坏词"), 0.0);
+        assert_eq!(l.pair_boost("前", "坏词"), 0.0);
+        assert!(l.boost("好词") > 0.0);
+    }
+}

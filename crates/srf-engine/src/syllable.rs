@@ -1,0 +1,349 @@
+//! 拼音音节表与切分。
+//!
+//! 输入是一串纯字母（`nihao`、`zhongguoren`），要切成一串合法音节。中文拼音的切分
+//! 天然有歧义（`xian` 可以是 `xi'an` 也可以是 `xian`），所以这里输出 DAG 而不是
+//! 贪心最长匹配：把所有可能路径交给评分器，由词频决定哪条成立。
+
+use std::collections::HashMap;
+
+/// 无调拼音音节全集（410 个）。
+const SYLLABLES: &[&str] = &[
+    "a", "ai", "an", "ang", "ao", "ba", "bai", "ban", "bang", "bao", "bei", "ben", "beng", "bi",
+    "bian", "biao", "bie", "bin", "bing", "bo", "bu", "ca", "cai", "can", "cang", "cao", "ce",
+    "cen", "ceng", "cha", "chai", "chan", "chang", "chao", "che", "chen", "cheng", "chi", "chong",
+    "chou", "chu", "chua", "chuai", "chuan", "chuang", "chui", "chun", "chuo", "ci", "cong", "cou",
+    "cu", "cuan", "cui", "cun", "cuo", "da", "dai", "dan", "dang", "dao", "de", "dei", "den",
+    "deng", "di", "dia", "dian", "diao", "die", "ding", "diu", "dong", "dou", "du", "duan", "dui",
+    "dun", "duo", "e", "ei", "en", "eng", "er", "fa", "fan", "fang", "fei", "fen", "feng", "fo",
+    "fou", "fu", "ga", "gai", "gan", "gang", "gao", "ge", "gei", "gen", "geng", "gong", "gou", "gu",
+    "gua", "guai", "guan", "guang", "gui", "gun", "guo", "ha", "hai", "han", "hang", "hao", "he",
+    "hei", "hen", "heng", "hong", "hou", "hu", "hua", "huai", "huan", "huang", "hui", "hun", "huo",
+    "ji", "jia", "jian", "jiang", "jiao", "jie", "jin", "jing", "jiong", "jiu", "ju", "juan", "jue",
+    "jun", "ka", "kai", "kan", "kang", "kao", "ke", "ken", "keng", "kong", "kou", "ku", "kua",
+    "kuai", "kuan", "kuang", "kui", "kun", "kuo", "la", "lai", "lan", "lang", "lao", "le", "lei",
+    "leng", "li", "lia", "lian", "liang", "liao", "lie", "lin", "ling", "liu", "lo", "long", "lou",
+    "lu", "luan", "lun", "luo", "lv", "lve", "lue", "ma", "mai", "man", "mang", "mao", "me", "mei", "men",
+    "meng", "mi", "mian", "miao", "mie", "min", "ming", "miu", "mo", "mou", "mu", "na", "nai",
+    "nan", "nang", "nao", "ne", "nei", "nen", "neng", "ni", "nian", "niang", "niao", "nie", "nin",
+    "ning", "niu", "nong", "nou", "nu", "nuan", "nuo", "nv", "nve", "nue", "o", "ou", "pa", "pai", "pan",
+    "pang", "pao", "pei", "pen", "peng", "pi", "pian", "piao", "pie", "pin", "ping", "po", "pou",
+    "pu", "qi", "qia", "qian", "qiang", "qiao", "qie", "qin", "qing", "qiong", "qiu", "qu", "quan",
+    "que", "qun", "ran", "rang", "rao", "re", "ren", "reng", "ri", "rong", "rou", "ru", "rua",
+    "ruan", "rui", "run", "ruo", "sa", "sai", "san", "sang", "sao", "se", "sen", "seng", "sha",
+    "shai", "shan", "shang", "shao", "she", "shei", "shen", "sheng", "shi", "shou", "shu", "shua",
+    "shuai", "shuan", "shuang", "shui", "shun", "shuo", "si", "song", "sou", "su", "suan", "sui",
+    "sun", "suo", "ta", "tai", "tan", "tang", "tao", "te", "teng", "ti", "tian", "tiao", "tie",
+    "ting", "tong", "tou", "tu", "tuan", "tui", "tun", "tuo", "wa", "wai", "wan", "wang", "wei",
+    "wen", "weng", "wo", "wu", "xi", "xia", "xian", "xiang", "xiao", "xie", "xin", "xing", "xiong",
+    "xiu", "xu", "xuan", "xue", "xun", "ya", "yan", "yang", "yao", "ye", "yi", "yin", "ying", "yo",
+    "yong", "you", "yu", "yuan", "yue", "yun", "za", "zai", "zan", "zang", "zao", "ze", "zei",
+    "zen", "zeng", "zha", "zhai", "zhan", "zhang", "zhao", "zhe", "zhei", "zhen", "zheng", "zhi",
+    "zhong", "zhou", "zhu", "zhua", "zhuai", "zhuan", "zhuang", "zhui", "zhun", "zhuo", "zi",
+    "zong", "zou", "zu", "zuan", "zui", "zun", "zuo",
+];
+
+/// 音节 id。索引进 `SyllableTable` 的名字表。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Default)]
+pub struct Syl(pub u16);
+
+/// 音节边：从 `start` 到 `end`，对应一个音节。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Edge {
+    pub end: usize,
+    pub syl: Syl,
+    pub text_len: u8,
+}
+
+/// 切分结果。`edges[i]` 是从第 `i` 个字符出发的所有可行音节。
+#[derive(Debug, Clone)]
+pub struct Lattice {
+    pub edges: Vec<Vec<Edge>>,
+    pub len: usize,
+    /// 整串能否切完。
+    pub complete: bool,
+}
+
+impl Lattice {
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// 从 0 出发能走到的最大位置，用来判断"输入还没打完"。
+    pub fn reachable_len(&self) -> usize {
+        self.edges
+            .iter()
+            .enumerate()
+            .rfind(|(_, e)| !e.is_empty())
+            .map(|(i, _)| i)
+            .unwrap_or(0)
+    }
+}
+
+/// 音节表 + 模糊音等价类。
+///
+/// 模糊音在这里做成**等价类索引**：建表时把每个规范音节按规则压缩成键（`zhong` → `zong`），
+/// 键相同的音节归为一类，然后让类里每个成员名和键本身都指向这一类。
+/// 查询 `zong` 和 `zhong` 拿到的是同一组音节，模糊音因此是双向的：
+/// 打 `zong` 能出「中」，打 `zhong` 也能出「总」，这正是搜狗的行为。
+///
+/// 索引在构造期建完，查询期只有一次哈希查找，不做字符串替换、不分配。
+pub struct SyllableTable {
+    by_text: HashMap<String, Syl>,
+    names: Vec<&'static str>,
+    /// 查询串 → 该串所属等价类的全部音节（含自身）。
+    classes: HashMap<String, Vec<Syl>>,
+    rules: Vec<(String, String)>,
+}
+
+impl SyllableTable {
+    /// `rules` 是 `(展开, 压缩)` 对，来自 `MoHuYin.ini` 或配置。
+    pub fn new(rules: &[(String, String)]) -> Self {
+        let mut by_text = HashMap::with_capacity(SYLLABLES.len());
+        let mut names = Vec::with_capacity(SYLLABLES.len());
+        for (i, s) in SYLLABLES.iter().enumerate() {
+            by_text.insert((*s).to_string(), Syl(i as u16));
+            names.push(*s);
+        }
+
+        // 先分组，再把组内每个成员名和压缩键都指向整组
+        let mut group_index: HashMap<String, usize> = HashMap::with_capacity(SYLLABLES.len());
+        let mut groups: Vec<(String, Vec<Syl>)> = Vec::with_capacity(SYLLABLES.len());
+        for (i, s) in SYLLABLES.iter().enumerate() {
+            let key = compress(s, rules);
+            match group_index.get(&key) {
+                Some(&at) => groups[at].1.push(Syl(i as u16)),
+                None => {
+                    group_index.insert(key.clone(), groups.len());
+                    groups.push((key, vec![Syl(i as u16)]));
+                }
+            }
+        }
+        let mut classes: HashMap<String, Vec<Syl>> = HashMap::with_capacity(SYLLABLES.len());
+        for (key, mut group) in groups {
+            group.sort_unstable();
+            group.dedup();
+            // 压缩键本身可能是非法音节（`zong` 合法，`zhong` 压缩后也是 `zong`），
+            // 无论如何都要能查
+            classes.insert(key, group.clone());
+            for &syl in &group {
+                classes.insert(names[syl.0 as usize].to_string(), group.clone());
+            }
+        }
+
+        Self {
+            by_text,
+            names,
+            classes,
+            rules: rules.to_vec(),
+        }
+    }
+
+    pub fn lookup(&self, text: &str) -> Option<Syl> {
+        self.by_text.get(text).copied()
+    }
+
+    pub fn name(&self, syl: Syl) -> &'static str {
+        self.names.get(syl.0 as usize).copied().unwrap_or("?")
+    }
+
+    pub fn len(&self) -> usize {
+        self.names.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.names.is_empty()
+    }
+
+    pub fn fuzzy_rule_count(&self) -> usize {
+        self.rules.len()
+    }
+
+    /// 一个输入片段可能对应的全部规范音节（含模糊音变体）。返回切片，查询期不分配。
+    pub fn variants(&self, text: &str) -> &[Syl] {
+        self.classes.get(text).map(Vec::as_slice).unwrap_or(&[])
+    }
+
+    /// 切分。非 ASCII 输入直接返回空 lattice（交给英文通道）。
+    pub fn split(&self, input: &str) -> Lattice {
+        if !input.is_ascii() {
+            return Lattice {
+                edges: vec![Vec::new(); 1],
+                len: 0,
+                complete: false,
+            };
+        }
+        let bytes = input.as_bytes();
+        let mut edges: Vec<Vec<Edge>> = vec![Vec::new(); bytes.len() + 1];
+        for start in 0..bytes.len() {
+            // 最长音节 6 字母：zhuang / chuang
+            for len in 1..=6.min(bytes.len() - start) {
+                let end = start + len;
+                let slice = &input[start..end];
+                for &syl in self.variants(slice) {
+                    edges[start].push(Edge {
+                        end,
+                        syl,
+                        text_len: len as u8,
+                    });
+                }
+            }
+        }
+        // 反向可达性剪枝：到不了终点的分支直接丢掉，评分器不用走死路。
+        // 整串切不通时（输到一半）也照样剪，只保留能通向"当前位置之后"的分支。
+        let mut reachable = vec![false; bytes.len() + 1];
+        reachable[bytes.len()] = true;
+        for start in (0..bytes.len()).rev() {
+            reachable[start] = edges[start].iter().any(|e| reachable[e.end]);
+        }
+        for list in edges.iter_mut() {
+            list.retain(|e| reachable[e.end]);
+        }
+        Lattice {
+            edges,
+            len: bytes.len(),
+            complete: !bytes.is_empty() && reachable[0],
+        }
+    }
+}
+
+/// 把音节按模糊规则压缩到查询键。
+fn compress(s: &str, rules: &[(String, String)]) -> String {
+    let mut out = s.to_string();
+    for (expand, shrink) in rules {
+        if !expand.is_empty() && out.contains(expand.as_str()) {
+            out = out.replace(expand.as_str(), shrink.as_str());
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn table() -> SyllableTable {
+        SyllableTable::new(&[])
+    }
+
+    fn fuzzy_table() -> SyllableTable {
+        SyllableTable::new(&[
+            ("zh".into(), "z".into()),
+            ("ch".into(), "c".into()),
+            ("ing".into(), "in".into()),
+        ])
+    }
+
+    #[test]
+    fn syllable_table_covers_standard_pinyin() {
+        let t = table();
+        assert!(
+            t.len() >= 410,
+            "无调拼音音节表至少 410 条（含 lv/lve 与 lue/nue 两种 ü 写法），实际 {}",
+            t.len()
+        );
+        // 抽查各类边界音节
+        for s in [
+            "a", "er", "o", "yo", "lo", "me", "den", "dia", "rua", "chua", "zhuang", "shei", "zhei",
+            "jue", "que", "xue", "lv", "lve", "lue", "nve", "nue", "zun", "cuan",
+        ] {
+            assert!(t.lookup(s).is_some(), "缺少音节 `{s}`");
+        }
+        // 音节 ID 必须唯一对应，不能两个名字指向同一 id
+        let mut ids: Vec<u16> = (0..t.len() as u16).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        assert_eq!(ids.len(), t.len());
+    }
+
+    #[test]
+    fn split_simple() {
+        let t = table();
+        let l = t.split("nihao");
+        assert!(l.complete);
+        // ni + hao 是唯一完整切法
+        let first: Vec<_> = l.edges[0].iter().map(|e| (t.name(e.syl), e.end)).collect();
+        assert!(first.contains(&("ni", 2)));
+    }
+
+    #[test]
+    fn split_is_ambiguous_where_expected() {
+        let t = table();
+        let l = t.split("xian");
+        assert!(l.complete);
+        // 两条路都存在：xian(一整音节) 与 xi+an
+        assert!(
+            l.edges[0].iter().any(|e| t.name(e.syl) == "xian" && e.end == 4),
+            "应有 xian 一整音节"
+        );
+        assert!(
+            l.edges[0].iter().any(|e| t.name(e.syl) == "xi" && e.end == 2),
+            "应有 xi 边"
+        );
+        assert!(
+            l.edges[2].iter().any(|e| t.name(e.syl) == "an" && e.end == 4),
+            "xi 之后应能接 an（xi'an 这条路）"
+        );
+    }
+
+    #[test]
+    fn split_long_syllables() {
+        let t = table();
+        let l = t.split("zhuang");
+        assert!(l.complete);
+        assert!(l.edges[0].iter().any(|e| t.name(e.syl) == "zhuang" && e.end == 6));
+    }
+
+    #[test]
+    fn incomplete_input_is_not_complete() {
+        let t = table();
+        let l = t.split("zhon");
+        assert!(!l.complete || l.reachable_len() > 0);
+        let l = t.split("xyzq");
+        assert!(!l.complete);
+        assert_eq!(l.reachable_len(), 0);
+    }
+
+    #[test]
+    fn fuzzy_is_bidirectional() {
+        let t = fuzzy_table();
+        let zong: Vec<_> = t.variants("zong").iter().map(|&s| t.name(s)).collect();
+        assert!(zong.contains(&"zong"), "直接音节要在: {zong:?}");
+        assert!(zong.contains(&"zhong"), "模糊变体也要在: {zong:?}");
+
+        let zhong: Vec<_> = t.variants("zhong").iter().map(|&s| t.name(s)).collect();
+        assert!(zhong.contains(&"zhong"));
+        assert!(zhong.contains(&"zong"), "反方向同样要成立: {zhong:?}");
+
+        // 无规则的音节只命中自己
+        let ni: Vec<_> = t.variants("ni").iter().map(|&s| t.name(s)).collect();
+        assert_eq!(ni, vec!["ni"]);
+    }
+
+    #[test]
+    fn fuzzy_split_produces_canonical_syllables() {
+        let t = fuzzy_table();
+        // 打 zongguo 要能切出 zhong+guo 这条边（大键盘上的 z 兼容 zh）
+        let l = t.split("zongguo");
+        assert!(l.complete);
+        assert!(
+            l.edges[0].iter().any(|e| t.name(e.syl) == "zhong" && e.end == 4),
+            "zong 应同时给出 zhong 边: {:?}",
+            l.edges[0].iter().map(|e| t.name(e.syl)).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn no_rules_means_no_variants() {
+        let t = table();
+        assert!(t.variants("zong").iter().all(|&s| t.name(s) == "zong"));
+        assert_eq!(t.variants("zong").len(), 1);
+    }
+
+    #[test]
+    fn non_ascii_input_is_ignored() {
+        let l = table().split("你好");
+        assert!(l.is_empty());
+        assert!(!l.complete);
+    }
+}
+

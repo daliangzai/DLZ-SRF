@@ -2,14 +2,18 @@
 /target
 **/*.rs.bk
 
-# IDE（.idea 由 RustRover 生成，不入库）
+# IDE（.idea 是 RustRover 生成，不入库）
 .idea/
 *.iml
 
-# 本地词典快照：来自本机安装的搜狗输入法，体积大且不应分发
+# 本机词库快照：可以复刻安装目录里的搜狗输入法，但作品本身不应分发
 /data/fixtures/
 
-# 构建与签名产物
+# 上游词典与生成的词库：体积大且可复现，用 scripts/build-lexicon.ps1 生成
+/data/lexicon-src/
+/data/lexicon.txt
+
+# 构建标签与产物
 /out/
 /dist/
 *.pdb
@@ -17,6 +21,6 @@
 *.exp
 *.ilk
 
-# 本地配置与日志
+# 运行日志
 *.log
 /crates/*/local.toml

@@ -1,0 +1,256 @@
+//! `srf`：命令行工具。构建词库、试打、看统计。
+//!
+//! 这个二进制是整条链路的"离线半边"：词库在这里生成和检查，引擎库被这里直接调用。
+//! 输入法的在线半边（TSF TIP + 引擎进程 + 候选窗）不依赖它，但调排序、验词库、
+//! 做回归对比都靠它，所以先把它跑通。
+
+use anyhow::{Context, Result};
+use clap::{Parser, Subcommand};
+use srf_config::Settings;
+use srf_engine::Engine;
+use srf_engine::import::{ImportOptions, convert};
+use srf_engine::learning::Learning;
+use srf_engine::lexicon::{Bigram, Lexicon};
+use srf_engine::syllable::SyllableTable;
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+#[derive(Parser)]
+#[command(name = "srf", version, about = "DLZ-SRF 输入法工具链")]
+struct Cli {
+    /// 日志级别（off/error/warn/info/debug/trace）
+    #[arg(long, global = true, default_value = "warn")]
+    log: String,
+
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// 词库操作
+    Dict {
+        #[command(subcommand)]
+        action: DictAction,
+    },
+    /// 试打一个拼音串，打印候选
+    Type {
+        /// 拼音串，可带空格分词（`ni hao`）
+        input: String,
+        /// 词库文件
+        #[arg(long, default_value = "data/lexicon.txt")]
+        dict: PathBuf,
+        /// 候选个数
+        #[arg(long, default_value_t = 9)]
+        limit: usize,
+        /// 启用模糊音（与配置默认值一致：zh=z 等 6 条）
+        #[arg(long)]
+        fuzzy: bool,
+        /// 每个候选后面打印分数与来源
+        #[arg(long)]
+        verbose: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum DictAction {
+    /// 把 Rime 词典（*.dict.yaml）转成 KVD 文本
+    Import {
+        /// 输入文件，可给多个（base 出词、8105 出字）
+        #[arg(required = true)]
+        files: Vec<PathBuf>,
+        /// 输出 KVD 路径
+        #[arg(long, short, default_value = "data/lexicon.txt")]
+        out: PathBuf,
+        /// 单条权重上限；rime-ice 里的玩梗权重会被截到这里
+        #[arg(long, default_value_t = 3_000_000.0)]
+        max_weight: f32,
+        /// 低于此权重丢弃
+        #[arg(long, default_value_t = 0.0)]
+        min_weight: f32,
+        /// 一个词最多几个音节
+        #[arg(long, default_value_t = 12)]
+        max_syllables: usize,
+        /// 丢掉含字母/数字的词条
+        #[arg(long)]
+        drop_non_cjk: bool,
+    },
+    /// 打印词库结构统计
+    Stats {
+        #[arg(long, default_value = "data/lexicon.txt")]
+        dict: PathBuf,
+    },
+}
+
+fn main() -> Result<()> {
+    let cli = Cli::parse();
+    init_logging(&cli.log);
+
+    match cli.command {
+        Command::Dict { action } => match action {
+            DictAction::Import {
+                files,
+                out,
+                max_weight,
+                min_weight,
+                max_syllables,
+                drop_non_cjk,
+            } => import_dict(&files, &out, max_weight, min_weight, max_syllables, !drop_non_cjk),
+            DictAction::Stats { dict } => dict_stats(&dict),
+        },
+        Command::Type {
+            input,
+            dict,
+            limit,
+            fuzzy,
+            verbose,
+        } => type_input(&input, &dict, limit, fuzzy, verbose),
+    }
+}
+
+fn init_logging(level: &str) {
+    use tracing_subscriber::{EnvFilter, fmt};
+    let filter = EnvFilter::try_new(level).unwrap_or_else(|_| EnvFilter::new("warn"));
+    let _ = fmt().with_env_filter(filter).with_target(false).try_init();
+}
+
+fn import_dict(
+    files: &[PathBuf],
+    out: &Path,
+    max_weight: f32,
+    min_weight: f32,
+    max_syllables: usize,
+    keep_non_cjk: bool,
+) -> Result<()> {
+    let table = SyllableTable::new(&fuzzy_rules());
+
+    let mut sources = Vec::with_capacity(files.len());
+    for path in files {
+        let text = std::fs::read_to_string(path)
+            .with_context(|| format!("读取 {} 失败", path.display()))?;
+        println!("读入 {} ({:.1} MB)", path.display(), text.len() as f64 / 1e6);
+        sources.push(text);
+    }
+
+    let opts = ImportOptions {
+        max_weight,
+        min_weight,
+        max_syllables,
+        keep_non_cjk,
+    };
+    let started = Instant::now();
+    let refs: Vec<&str> = sources.iter().map(String::as_str).collect();
+    let (kvd, stats) = convert(&refs, &table, &opts);
+
+    if let Some(parent) = out.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(out, &kvd).with_context(|| format!("写入 {} 失败", out.display()))?;
+
+    println!("写入 {} ({:.1} MB, {:.0?})", out.display(), kvd.len() as f64 / 1e6, started.elapsed());
+    println!(
+        "行 {lines} → 解析 {entries} → 合并 {merged} → 保留 {kept}",
+        lines = stats.lines,
+        entries = stats.entries,
+        merged = stats.merged,
+        kept = stats.kept
+    );
+    println!(
+        "丢弃：音节非法 {s} / 过长 {l} / 含非汉字 {c} / 权重过低 {w}；别名映射 {a}；权重截断 {k}",
+        s = stats.dropped_syllable,
+        l = stats.dropped_long,
+        c = stats.dropped_chars,
+        w = stats.dropped_weight,
+        a = stats.aliased,
+        k = stats.clamped
+    );
+    Ok(())
+}
+
+fn dict_stats(dict: &Path) -> Result<()> {
+    let table = SyllableTable::new(&fuzzy_rules());
+    let started = Instant::now();
+    let mut lex = Lexicon::new();
+    let (added, skipped) = lex
+        .load_file(dict, &table)
+        .with_context(|| format!("读取词库 {} 失败", dict.display()))?;
+    let load_time = started.elapsed();
+
+    println!("词条 {added}（跳过 {skipped}），耗时 {load_time:.0?}");
+    println!("音节表 {} 音", table.len());
+    println!("权重总和 {:.0}", lex.total_weight());
+
+    // 按词长分布看看词库的形状
+    let mut by_len = std::collections::BTreeMap::new();
+    for i in 0..lex.len() as u32 {
+        *by_len.entry(lex.word(i).syls.len()).or_insert(0usize) += 1;
+    }
+    let dist: Vec<String> = by_len.iter().map(|(k, v)| format!("{k}音 {v}")).collect();
+    println!("词长分布：{}", dist.join("，"));
+    Ok(())
+}
+
+fn type_input(input: &str, dict: &Path, limit: usize, fuzzy: bool, verbose: bool) -> Result<()> {
+    let rules = if fuzzy { fuzzy_rules() } else { Vec::new() };
+    let table = SyllableTable::new(&rules);
+
+    let started = Instant::now();
+    let mut lex = Lexicon::new();
+    let (added, _) = lex
+        .load_file(dict, &table)
+        .with_context(|| format!("读取词库 {} 失败", dict.display()))?;
+    let load_time = started.elapsed();
+    if verbose {
+        eprintln!("词库 {added} 条，加载 {load_time:.0?}");
+    }
+
+    let engine = Engine::new(
+        table,
+        lex,
+        Bigram::new(),
+        Learning::new(),
+        Settings::default().engine,
+    );
+
+    // 允许用空格手动分词：`ni hao` → `nihao`
+    let normalized: String = input.chars().filter(|c| !c.is_whitespace()).collect();
+
+    let started = Instant::now();
+    let candidates = engine.candidates(&normalized, limit);
+    let held = started.elapsed();
+
+    if candidates.is_empty() {
+        println!("（无候选）");
+        return Ok(());
+    }
+    for (i, c) in candidates.iter().enumerate() {
+        if verbose {
+            println!(
+                "{:>2}. {:<12} {:<8} {:+.3}",
+                i + 1,
+                c.text,
+                c.kind.as_str(),
+                c.score
+            );
+        } else {
+            println!("{:>2}. {}", i + 1, c.text);
+        }
+    }
+    if verbose {
+        eprintln!("{} 个候选，{:.3} ms", candidates.len(), held.as_secs_f64() * 1e3);
+    }
+    Ok(())
+}
+
+/// 配置默认值里的模糊音规则，`"zh=z"` → `("zh", "z")`。
+fn fuzzy_rules() -> Vec<(String, String)> {
+    Settings::default()
+        .engine
+        .fuzzy
+        .iter()
+        .filter_map(|s| {
+            let (a, b) = s.split_once('=')?;
+            Some((a.trim().to_string(), b.trim().to_string()))
+        })
+        .collect()
+}

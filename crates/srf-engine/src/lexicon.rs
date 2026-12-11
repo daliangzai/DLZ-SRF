@@ -1,0 +1,302 @@
+//! 词库：音节序列 → 词条。
+//!
+//! 存储的是"自建 KVD"文本格式，不是搜狗的二进制。原因在评估里说过：搜狗系统词库是私有
+//! 熵编码，逐版本漂移；而真正决定手感的是几万个高频词加各自的权重，这些可以用公开词表
+//! 重建，再用个人词库校准。所以引擎只认自己的格式，搜狗数据在导入阶段被转成这个格式。
+//!
+//! ```text
+//! # srf-lexicon v1
+//! 你好	ni hao	1200
+//! 中国	zhong guo	980
+//! ```
+//!
+//! 三列：词、空格分开的音节、权重。权重是整数，越大越靠前。
+
+use crate::syllable::{Syl, SyllableTable};
+use std::collections::HashMap;
+use std::path::Path;
+
+/// 一个词条。
+#[derive(Debug, Clone)]
+pub struct Word {
+    pub text: String,
+    /// 音节序列。长度即"词跨几个音节"。
+    pub syls: Vec<Syl>,
+    /// 权重，取对数前的原始分。
+    pub weight: f32,
+    /// 该词是否来自用户层（用于 UI 标记）。
+    pub user: bool,
+}
+
+/// 简拼索引键：每个音节的首字母，例如 `nihao` → `"nh"`。
+type InitialKey = String;
+
+#[derive(Debug, Clone, Default)]
+pub struct Lexicon {
+    words: Vec<Word>,
+    /// `Vec<Syl>` → 词条下标。用 `Vec<u16>` 直接做 HashMap 键，比打包成 u64 省事。
+    by_syllables: HashMap<Vec<Syl>, Vec<u32>>,
+    /// 简拼 → 词条下标。
+    by_initials: HashMap<InitialKey, Vec<u32>>,
+    /// 全部词条权重之和，用于把权重换算成概率。
+    total_weight: f64,
+}
+
+impl Lexicon {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn len(&self) -> usize {
+        self.words.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.words.is_empty()
+    }
+
+    pub fn word(&self, id: u32) -> &Word {
+        &self.words[id as usize]
+    }
+
+    /// 按音节序列精确查词。
+    pub fn by_syls(&self, syls: &[Syl]) -> &[u32] {
+        self.by_syllables
+            .get(syls)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
+    /// 简拼查词（`nh` → 你好、女孩）。
+    pub fn by_initials(&self, initials: &str) -> &[u32] {
+        self.by_initials
+            .get(initials)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
+    /// 加一个词。音节必须是音节表里的合法音节，否则丢弃并计数。
+    pub fn insert(&mut self, text: &str, syllables: &[&str], weight: f32, table: &SyllableTable) -> bool {
+        if text.is_empty() || syllables.is_empty() {
+            return false;
+        }
+        let mut syls = Vec::with_capacity(syllables.len());
+        for s in syllables {
+            match table.lookup(s) {
+                Some(syl) => syls.push(syl),
+                None => {
+                    tracing::trace!(syllable = s, word = text, "非法音节，词条已跳过");
+                    return false;
+                }
+            }
+        }
+        let id = self.words.len() as u32;
+        let initials: String = syllables
+            .iter()
+            .filter_map(|s| s.chars().next())
+            .collect();
+
+        self.by_syllables.entry(syls.clone()).or_default().push(id);
+        // 单字不建简拼索引：一个字母对应几百个字，查了也没意义
+        if syllables.len() > 1 {
+            self.by_initials.entry(initials).or_default().push(id);
+        }
+        self.total_weight += weight.max(0.0) as f64;
+        self.words.push(Word {
+            text: text.to_string(),
+            syls,
+            weight,
+            user: false,
+        });
+        true
+    }
+
+    /// 全部权重之和。
+    ///
+    /// 这个数字是把"权重"变成"概率"的关键。没有它，两个字的分数相加必然大于一个词的分数，
+    /// 于是 `你` + `好` 永远压过 `你好`。除以总量后 `ln(p)` 是负数，切得越碎总分越低，
+    /// 整词自然胜出——这也是真实语言模型的行为。
+    pub fn total_weight(&self) -> f64 {
+        self.total_weight
+    }
+
+    /// `ln(总权重)`，引擎每次打分用。
+    pub fn ln_total_weight(&self) -> f32 {
+        (self.total_weight.max(1.0)).ln() as f32
+    }
+
+    /// 标记录入的词来自用户层。导入个人词库时用。
+    pub fn mark_user(&mut self, id: u32) {
+        if let Some(w) = self.words.get_mut(id as usize) {
+            w.user = true;
+        }
+    }
+
+    /// 解析 KVD 文本。返回 `(词条数, 丢弃行数)`。
+    pub fn load_str(&mut self, text: &str, table: &SyllableTable) -> (usize, usize) {
+        let mut added = 0;
+        let mut skipped = 0;
+        for raw in text.lines() {
+            let line = raw.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let mut parts = line.split('\t');
+            let (Some(word), Some(syllables), weight) =
+                (parts.next(), parts.next(), parts.next())
+            else {
+                skipped += 1;
+                continue;
+            };
+            let weight: f32 = weight
+                .and_then(|w| w.trim().parse().ok())
+                .unwrap_or(1.0);
+            let syllables: Vec<&str> = syllables.split_whitespace().collect();
+            if self.insert(word.trim(), &syllables, weight, table) {
+                added += 1;
+            } else {
+                skipped += 1;
+            }
+        }
+        (added, skipped)
+    }
+
+    pub fn load_file(&mut self, path: &Path, table: &SyllableTable) -> std::io::Result<(usize, usize)> {
+        let text = std::fs::read_to_string(path)?;
+        Ok(self.load_str(&text, table))
+    }
+}
+
+/// 二元模型：词 A 之后接词 B 的对数概率。
+///
+/// 用 `HashMap<(u32,u32), f32>` 而不是矩阵：中文高频 bigram 只占词对空间极小一部分，
+/// 稀疏存储省几十倍内存。搜狗的 `sgim_gd_bigram.bin` 有 10.7 MB，转成这张表后大约
+/// 20 万条有效对。
+#[derive(Debug, Clone, Default)]
+pub struct Bigram {
+    table: HashMap<(u32, u32), f32>,
+}
+
+impl Bigram {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn len(&self) -> usize {
+        self.table.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.table.is_empty()
+    }
+
+    pub fn insert(&mut self, a: u32, b: u32, weight: f32) {
+        self.table.insert((a, b), weight);
+    }
+
+    /// 查 A→B 的加成。缺省返回 0，表示"没有额外倾向"。
+    pub fn score(&self, a: u32, b: u32) -> f32 {
+        self.table.get(&(a, b)).copied().unwrap_or(0.0)
+    }
+
+    /// 文本格式：`词A<TAB>词B<TAB>权重`，靠词表把文本映射成 id。
+    pub fn load_str(&mut self, text: &str, id_of: impl Fn(&str) -> Option<u32>) -> (usize, usize) {
+        let mut added = 0;
+        let mut skipped = 0;
+        for raw in text.lines() {
+            let line = raw.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let mut parts = line.split('\t');
+            let (Some(a), Some(b), Some(w)) = (parts.next(), parts.next(), parts.next()) else {
+                skipped += 1;
+                continue;
+            };
+            let (Some(ia), Some(ib)) = (id_of(a.trim()), id_of(b.trim())) else {
+                skipped += 1;
+                continue;
+            };
+            let w: f32 = w.trim().parse().unwrap_or(0.0);
+            self.insert(ia, ib, w);
+            added += 1;
+        }
+        (added, skipped)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn table() -> SyllableTable {
+        SyllableTable::new(&[])
+    }
+
+    #[test]
+    fn insert_and_lookup() {
+        let t = table();
+        let mut lex = Lexicon::new();
+        assert!(lex.insert("你好", &["ni", "hao"], 100.0, &t));
+        assert_eq!(lex.len(), 1);
+        let ni = t.lookup("ni").unwrap();
+        let hao = t.lookup("hao").unwrap();
+        let ids = lex.by_syls(&[ni, hao]);
+        assert_eq!(ids.len(), 1);
+        assert_eq!(lex.word(ids[0]).text, "你好");
+        // 简拼
+        assert_eq!(lex.by_initials("nh"), ids);
+    }
+
+    #[test]
+    fn rejects_illegal_syllables() {
+        let t = table();
+        let mut lex = Lexicon::new();
+        assert!(!lex.insert("怪词", &["guai", "xyz"], 1.0, &t));
+        assert!(lex.is_empty());
+    }
+
+    #[test]
+    fn parses_kvd_text() {
+        let t = table();
+        let mut lex = Lexicon::new();
+        let text = "# srf-lexicon v1\n你好\tni hao\t1200\n中国\tzhong guo\t980\n坏行\n坏词\tqq qq\t1\n";
+        let (added, skipped) = lex.load_str(text, &t);
+        assert_eq!(added, 2);
+        assert_eq!(skipped, 2);
+        assert_eq!(lex.word(lex.by_initials("zg")[0]).text, "中国");
+    }
+
+    #[test]
+    fn single_char_has_no_initials_entry() {
+        let t = table();
+        let mut lex = Lexicon::new();
+        lex.insert("是", &["shi"], 10.0, &t);
+        assert!(lex.by_initials("s").is_empty(), "单字不建简拼索引");
+        assert!(!lex.by_syls(&[t.lookup("shi").unwrap()]).is_empty());
+    }
+
+    #[test]
+    fn bigram_lookup_defaults_to_zero() {
+        let mut b = Bigram::new();
+        b.insert(1, 2, 5.0);
+        assert_eq!(b.score(1, 2), 5.0);
+        assert_eq!(b.score(2, 1), 0.0, "未见过的词对不加分");
+    }
+
+    #[test]
+    fn bigram_loads_by_word_text() {
+        let t = table();
+        let mut lex = Lexicon::new();
+        lex.insert("我", &["wo"], 10.0, &t);
+        lex.insert("是", &["shi"], 10.0, &t);
+        let mut b = Bigram::new();
+        let (added, _) = b.load_str("我\t是\t3.5\n", |w| {
+            let ids = lex.by_syls(&[t.lookup(if w == "我" { "wo" } else { "shi" }).unwrap()]);
+            ids.first().copied()
+        });
+        assert_eq!(added, 1);
+        assert_eq!(b.len(), 1);
+        assert_eq!(b.score(0, 1), 3.5);
+    }
+}

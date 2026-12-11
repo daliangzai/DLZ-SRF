@@ -1,0 +1,19 @@
+[package]
+name = "srf-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "srf"
+path = "src/main.rs"
+
+[dependencies]
+srf-config.workspace = true
+srf-data.workspace = true
+srf-engine.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
