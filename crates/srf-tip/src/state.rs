@@ -176,8 +176,9 @@ impl TipState {
         // Shift 单击切换中英文，是搜狗用户最根深蒂固的手感。
         // Shift 本身不能被吃掉（应用还要用 Shift 选字、组合快捷键），所以这里只记账：
         // 按下时标记「单独按下」，中间按了别的键就作废，松开时统一结算。
+        // 组字中也要记账：那时单击 Shift 会把已打出的拼音原样上屏再切英文。
         if vk == 0x10 {
-            if !self.session.is_active() && !keys::is_control_held() {
+            if !keys::is_control_held() {
                 self.shift_alone = true;
             }
             return false;
@@ -416,8 +417,11 @@ impl TipState {
     /// 与 `would_eat` 的区别：Shift 不会被吃掉，但 `shift_alone` 的记账必须看到
     /// 它的 key down。`OnTestKeyDown` 返回 false 时 TSF 根本不会调 `OnKeyDown`，
     /// 所以 Shift 必须在这里单独放行一个「要看一眼」的通道。
+    ///
+    /// 组字中也要放行：这时单击 Shift 要把已经打出来的拼音原样上屏再切英文，
+    /// 拦掉 key down 就收不到「单独按了一下」这个信息。
     pub fn wants_key_down(&self, vk: u32) -> bool {
-        vk == 0x10 && !self.session.is_active() && !keys::is_control_held()
+        vk == 0x10 && !keys::is_control_held()
     }
 
     /// 这个键的松开事件要不要交给 TIP 处理。同理，Shift 的 key up 是切中英文的
@@ -652,9 +656,17 @@ impl TipState {
         }
         self.open = open;
         if !open {
-            // 切到英文：没上屏的拼音撤掉
+            // 切到英文：已经打出来的拼音按原样上屏，英文方式落到文档里。
+            // 搜狗就是这个行为——打一半拼音单击 Shift，拼音字母直接变成文本，
+            // 不会凭空消失；要不想要它，切英文前后按 Esc 即可（Esc 仍是撤销）。
+            let input = self.session.input().to_string();
             if let Some(ctx) = self.context.clone() {
-                self.end_composition(&ctx, None);
+                if input.is_empty() {
+                    self.end_composition(&ctx, None);
+                } else {
+                    crate::log::log(format!("Shift 切英文 → 原样上屏 {input}"));
+                    self.end_composition(&ctx, Some(&input));
+                }
             }
             self.session.cancel();
             self.hide_window();

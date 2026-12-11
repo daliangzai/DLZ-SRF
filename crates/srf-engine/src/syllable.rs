@@ -189,6 +189,26 @@ impl SyllableTable {
         self.classes.get(text).map(Vec::as_slice).unwrap_or(&[])
     }
 
+    /// 以 `prefix` 开头的全部音节（含模糊音变体）。
+    ///
+    /// 只打半个音节时用：`w` → `wu` `wo` `wei`…，`zhon` → `zhong`。
+    /// 只在「整串切不通、且没有可退的前缀候选」时才调用，一次线性扫 400 个
+    /// 音节名，不在每键热路径上。
+    pub fn expand_prefix(&self, prefix: &str) -> Vec<Syl> {
+        let mut out = Vec::new();
+        for (i, name) in self.names.iter().enumerate() {
+            if !name.starts_with(prefix) {
+                continue;
+            }
+            // 模糊音开着时 `zong` 与 `zhong` 同类，打 `z` 也应该两种都给
+            out.extend_from_slice(self.variants(name));
+            out.push(Syl(i as u16));
+        }
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+
     /// 切分。非 ASCII 输入直接返回空 lattice（交给英文通道）。
     pub fn split(&self, input: &str) -> Lattice {
         // 末尾的分隔符没有语义：用户打完最后一个音节顺手按了 `'`，
@@ -370,6 +390,23 @@ mod tests {
             l.edges[0]
                 .iter()
                 .any(|e| t.name(e.syl) == "zhuang" && e.end == 6)
+        );
+    }
+
+    #[test]
+    fn prefix_expands_to_every_syllable_starting_with_it() {
+        let t = table();
+        let names: Vec<&str> = t.expand_prefix("w").iter().map(|&s| t.name(s)).collect();
+        for want in ["wu", "wo", "wei", "wan", "wang", "wen", "weng"] {
+            assert!(names.contains(&want), "w 应展开出 {want}: {names:?}");
+        }
+        assert!(!names.contains(&"ni"), "不该混进别的前缀: {names:?}");
+        assert_eq!(
+            t.expand_prefix("zhon")
+                .iter()
+                .map(|&s| t.name(s))
+                .collect::<Vec<_>>(),
+            vec!["zhong"]
         );
     }
 

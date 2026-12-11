@@ -277,6 +277,13 @@ impl Engine {
             }];
         }
         let mut out = self.search(&normalized, &lattice);
+        if !lattice.complete {
+            // 整个输入就是半个音节（`w`、`zh`、`zhon`）：先给这批音节的字。
+            // 搜狗单打一个 `w` 出「我 为 无」，就是这个行为；字母本身不是音节，
+            // 走不到全拼搜索，只能靠音节前缀展开。
+            let extra = self.partial_syllable_candidates(&normalized, 0, limit);
+            merge_unique(&mut out, extra, limit);
+        }
         if out.len() < limit {
             // 简拼与混拼都走索引：导入时为每个多字词建了「全拼前缀 + 首字母后缀」的
             // 全部变体，查询是一次哈希。`nh` → 女孩、`zg` → 这个、
@@ -294,6 +301,11 @@ impl Engine {
                 let head_lattice = self.table.split(head);
                 out = self.search(head, &head_lattice);
             }
+        }
+        if out.is_empty() && !lattice.complete {
+            // 前缀候选也给不出（`zhon` 这种一上来就是半个音节的）：按末尾那半个
+            // 音节展开。
+            out = self.partial_syllable_candidates(&normalized, lattice.prefix_len, limit);
         }
         if out.is_empty() && !lattice.complete {
             // 打了一半还没成形：原样透传，让 UI 显示输入串
@@ -352,6 +364,51 @@ impl Engine {
                 }
             })
             .collect()
+    }
+
+    /// 末尾半个音节的候选：把 `w`、`zh`、`zhon` 展开成所有以它开头的音节，
+    /// 取这批音节下的字（单字词条），按权重排。
+    ///
+    /// 只在「整串切不通、前面的前缀也给不出候选」时兜底。搜索和简拼索引都走空，
+    /// 说明用户打的字母还不足以拼成一个音节，这时给这个字母开头的常用字，
+    /// 正是搜狗的手感：`w` → 我 为 无 问…，`h` → 好 会 和 还…
+    fn partial_syllable_candidates(
+        &self,
+        input: &str,
+        prefix_len: usize,
+        limit: usize,
+    ) -> Vec<Candidate> {
+        let tail = &input[prefix_len.min(input.len())..];
+        // 半个音节最多 6 个字母（zhuang）；带分隔符、带数字都不属于这条路径
+        if tail.is_empty() || tail.len() > 6 || !tail.bytes().all(|b| b.is_ascii_lowercase()) {
+            return Vec::new();
+        }
+        let ln_total = self.lexicon.ln_total_weight();
+        let mut seen = std::collections::HashSet::new();
+        let mut out = Vec::new();
+        for syl in self.table.expand_prefix(tail) {
+            for &id in self.lexicon.by_syls(&[syl]) {
+                let w = self.lexicon.word(id);
+                // 同一个字可能挂在多个音节下（`这` 有 zhe / zhei），按文字去重
+                if !seen.insert(w.text.clone()) {
+                    continue;
+                }
+                let score =
+                    ln_prob(w.weight, ln_total) + self.learning.boost(&w.text) + ABBREV_PENALTY;
+                out.push(Candidate {
+                    text: w.text.clone(),
+                    score,
+                    kind: if w.user {
+                        CandidateKind::User
+                    } else {
+                        CandidateKind::Word
+                    },
+                });
+            }
+        }
+        out.sort_by(|a, b| b.score.total_cmp(&a.score));
+        out.truncate(limit);
+        out
     }
 
     fn search(&self, input: &str, lattice: &Lattice) -> Vec<Candidate> {
@@ -637,6 +694,22 @@ mod tests {
             c.iter().any(|x| x.text == "你好"),
             "应把尾部 h 展开成音节给出「你好」: {c:?}"
         );
+    }
+
+    #[test]
+    fn single_letter_gives_characters_of_that_initial() {
+        let e = build();
+        // `n` / `h` 都不是完整音节，得靠「半个音节展开」出字。
+        // 搜狗单打一个字母就是这样：`w` → 我 为 无，`h` → 好 会 和。
+        let c = e.candidates("n", 9);
+        assert_eq!(c.len(), 2, "n 应给出 ni 下的两个字: {c:?}");
+        assert_eq!(c[0].text, "你", "{c:?}");
+        assert!(c.iter().any(|x| x.text == "尼"), "{c:?}");
+        let c = e.candidates("h", 9);
+        assert_eq!(c[0].text, "好", "{c:?}");
+        assert!(c.iter().any(|x| x.text == "耗"), "{c:?}");
+        // 序号候选是字而不是原样字母
+        assert!(c.iter().all(|x| x.kind != CandidateKind::English), "{c:?}");
     }
 
     #[test]
