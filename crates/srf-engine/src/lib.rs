@@ -97,6 +97,25 @@ const MAX_SPANS: usize = 96;
 /// 一个词最多跨几个音节。与导入器默认的 `max_syllables` 对齐，否则长词导进来也永远用不上。
 const MAX_WORD_SYLLABLES: usize = 12;
 
+/// 每个缩写音节扣多少分。
+///
+/// 全拼一个音节的概率大致是 `1/800`（`ln ≈ -6.7`），缩写把"选哪个音节"这件事
+/// 也变成了猜测：`nh` 可以是 `ni'hao`、`na'hong`、`niu'he`……。扣 7 分后，
+/// 只要存在全拼切法，它就必然排在任何缩写候选前面。
+const ABBREV_PENALTY: f32 = -7.0;
+
+/// 整句末尾是语气词时的加分。词频里「把」比「吧」高 0.22 个 ln，
+/// 0.4 足够翻过来，又不会把真正的动词「把」顶掉（它不是单字句末）。
+const SENTENCE_FINAL_BONUS: f32 = 0.4;
+
+/// 句末语气词。只收单字，且是「放在句尾才自然」的那批。
+fn is_sentence_final(c: char) -> bool {
+    matches!(
+        c,
+        '吧' | '吗' | '呢' | '啊' | '呀' | '嘛' | '呗' | '哦' | '啦' | '咯' | '哟'
+    )
+}
+
 /// 输入串长度上限（字母数）。超过就是误触或粘贴，直接交还应用。
 pub const MAX_INPUT: usize = 64;
 
@@ -191,6 +210,13 @@ impl Engine {
             }];
         }
         let mut out = self.search(&normalized, &lattice);
+        if out.len() < limit {
+            // 简拼与混拼都走索引：导入时为每个多字词建了「全拼前缀 + 首字母后缀」的
+            // 全部变体，查询是一次哈希。`nh` → 女孩、`zg` → 这个、
+            // `zhongg` → 中国、`beijdx` → 北京大学 都从这里出。
+            let extra = self.index_candidates(&normalized, limit);
+            merge_unique(&mut out, extra, limit);
+        }
         if out.is_empty() && !lattice.complete {
             // 尾部音节还没打完（`nih`、`chongx`）：候选退到最长完整前缀。
             // 搜狗就是这个行为——候选跟着打全的部分走，组字里仍显示整串拼音。
@@ -212,6 +238,53 @@ impl Engine {
         }
         out.truncate(limit);
         out
+    }
+
+    /// 简拼与混拼的候选，统一从索引取。
+    ///
+    /// 两种输入的共同点：都是「音节没打全」，所以按音节数扣缩写分。
+    /// 扣完之后，只要有全拼切法，它就一定排在这些候选前面——「能打全就打全」
+    /// 是搜狗手感的底线。
+    fn index_candidates(&self, input: &str, limit: usize) -> Vec<Candidate> {
+        let ids = self.lexicon.by_initials(input);
+        let ids = if ids.is_empty() {
+            self.lexicon.by_mixed(input)
+        } else {
+            // 纯简拼命中就不再查混拼：`nh` 既是「女孩」的首字母串，
+            // 也可能是「你哈」这种混拼，前者才是用户要的
+            ids
+        };
+        if ids.is_empty() {
+            return Vec::new();
+        }
+        let ln_total = self.lexicon.ln_total_weight();
+        let mut scored: Vec<(f32, u32)> = ids
+            .iter()
+            .map(|&id| {
+                let w = self.lexicon.word(id);
+                let score = ln_prob(w.weight, ln_total)
+                    + self.learning.boost(&w.text)
+                    + w.syls.len() as f32 * ABBREV_PENALTY;
+                (score, id)
+            })
+            .collect();
+        scored.sort_by(|a, b| b.0.total_cmp(&a.0));
+        scored.truncate(limit);
+        scored
+            .into_iter()
+            .map(|(score, id)| {
+                let w = self.lexicon.word(id);
+                Candidate {
+                    text: w.text.clone(),
+                    score,
+                    kind: if w.user {
+                        CandidateKind::User
+                    } else {
+                        CandidateKind::Phrase
+                    },
+                }
+            })
+            .collect()
     }
 
     fn search(&self, input: &str, lattice: &Lattice) -> Vec<Candidate> {
@@ -264,6 +337,25 @@ impl Engine {
         }
 
         let mut finals = std::mem::take(&mut beams[n]);
+        // 句末语气词加分：`吃饭把` / `吃饭吧` 这种同音争执，词频分不出对错，
+        // 但「吧」是语气词、「把」不是——整句末尾落在一个语气词上，几乎总是人想打的。
+        // 加分只要够抹平单字词频差（高频虚词都被截到接近同一个权重）就行。
+        for state in finals.iter_mut() {
+            if state.words.len() < 2 {
+                continue;
+            }
+            let Some(&last) = state.words.last() else {
+                continue;
+            };
+            let word = self.lexicon.word(last);
+            let mut chars = word.text.chars();
+            if word.syls.len() == 1
+                && let (Some(c), None) = (chars.next(), chars.next())
+                && is_sentence_final(c)
+            {
+                state.score += SENTENCE_FINAL_BONUS;
+            }
+        }
         finals.sort_by(|a, b| b.score.total_cmp(&a.score));
 
         let mut out: Vec<Candidate> = Vec::with_capacity(finals.len().min(64));
@@ -365,6 +457,22 @@ struct Span {
     ids: Vec<u32>,
 }
 
+/// 把 `extra` 里还没出现过的候选追加到 `out`，最多到 `limit` 个。
+///
+/// 全拼候选始终排在前面：它们已经按分数降序，简拼/混拼只做补充，
+/// 这样"能打全拼就打全拼"的手感不会被缩写候选顶掉。
+fn merge_unique(out: &mut Vec<Candidate>, extra: Vec<Candidate>, limit: usize) {
+    for cand in extra {
+        if out.len() >= limit {
+            break;
+        }
+        if out.iter().any(|c| c.text == cand.text) {
+            continue;
+        }
+        out.push(cand);
+    }
+}
+
 /// 权重取对数概率。权重 1.0 且总量 1.0 → 0；权重 0 或负数按最低分处理，不让它变成 NaN。
 fn ln_prob(w: f32, ln_total: f32) -> f32 {
     if w <= 0.0 {
@@ -440,12 +548,13 @@ mod tests {
     #[test]
     fn half_typed_syllable_keeps_prefix_candidates() {
         let e = build();
-        // `nih` 里的 h 还不是音节：候选应该是 `ni` 的候选，而不是塌成一个原始拼音
+        // `nih` 里的 h 还不是音节：混拼索引把 h 展开成 hao，命中「你好」，
+        // 而不是把这串字母原样塌成一个候选
         let c = e.candidates("nih", 9);
         assert_ne!(c[0].text, "nih", "半截音节不该把候选塌成原始拼音: {c:?}");
         assert!(
-            c.iter().any(|x| x.text == "你"),
-            "应保留 `ni` 的候选: {c:?}"
+            c.iter().any(|x| x.text == "你好"),
+            "应把尾部 h 展开成音节给出「你好」: {c:?}"
         );
     }
 

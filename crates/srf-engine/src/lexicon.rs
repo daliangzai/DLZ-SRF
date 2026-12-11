@@ -38,6 +38,16 @@ pub struct Lexicon {
     by_syllables: HashMap<Vec<Syl>, Vec<u32>>,
     /// 简拼 → 词条下标。
     by_initials: HashMap<InitialKey, Vec<u32>>,
+    /// 混拼 → 词条下标：前面几个音节打全拼，后面的只打首字母。
+    ///
+    /// `中国` → `zhongg`、`zhongguo`；`北京大学` → `beijdx`、`beijingdx`、
+    /// `beijingdax`、`bjdx`。每个 n 音节的词贡献 n-1 个键（纯全拼和纯简拼
+    /// 已经有各自的索引）。
+    ///
+    /// 为什么在导入时建而不是查询时枚举：混拼的候选空间是「每个音节 20 多种可能」
+    /// 的笛卡尔积，`beijdx` 这种四段输入在查询期展开要上万次哈希，实测 140 ms。
+    /// 建成索引后查询是一次哈希，导入多花几百毫秒，只花一次。
+    by_mixed: HashMap<String, Vec<u32>>,
     /// 全部词条权重之和，用于把权重换算成概率。
     total_weight: f64,
 }
@@ -75,6 +85,14 @@ impl Lexicon {
             .unwrap_or(&[])
     }
 
+    /// 混拼查词（`zhongg` → 中国，`beijdx` → 北京大学）。
+    pub fn by_mixed(&self, input: &str) -> &[u32] {
+        self.by_mixed
+            .get(input)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
     /// 加一个词。音节必须是音节表里的合法音节，否则丢弃并计数。
     pub fn insert(
         &mut self,
@@ -103,6 +121,7 @@ impl Lexicon {
         // 单字不建简拼索引：一个字母对应几百个字，查了也没意义
         if syllables.len() > 1 {
             self.by_initials.entry(initials).or_default().push(id);
+            self.index_mixed(id, syllables);
         }
         self.total_weight += weight.max(0.0) as f64;
         self.words.push(Word {
@@ -112,6 +131,31 @@ impl Lexicon {
             user: false,
         });
         true
+    }
+
+    /// 给词条建混拼索引：`k` 个音节打全拼，其余打首字母。
+    ///
+    /// `k` 从 1 数到 `n-1`：`k=0` 是纯简拼（`by_initials` 已经有了），
+    /// `k=n` 是纯全拼（`by_syllables` 已经有了）。
+    fn index_mixed(&mut self, id: u32, syllables: &[&str]) {
+        let n = syllables.len();
+        if !(2..=8).contains(&n) {
+            return;
+        }
+        // 复用同一个 String：截断再加首字母，避免每个变体都重新拼接
+        let mut key = String::with_capacity(24);
+        for k in 1..n {
+            key.clear();
+            for s in &syllables[..k] {
+                key.push_str(s);
+            }
+            for s in &syllables[k..] {
+                if let Some(c) = s.chars().next() {
+                    key.push(c);
+                }
+            }
+            self.by_mixed.entry(key.clone()).or_default().push(id);
+        }
     }
 
     /// 全部权重之和。
