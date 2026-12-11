@@ -89,6 +89,12 @@ pub struct Candidate {
     pub text: String,
     pub score: f32,
     pub kind: CandidateKind,
+    /// 这个候选吃掉了输入前缀的多少字节。
+    ///
+    /// 等于输入长度是正常候选（整串上屏）；小于输入长度是「段落候选」——选中它只
+    /// 上屏这一段，剩下的拼音继续组字。三字词没进词库时想逐字挑，就靠这个：
+    /// `zhegeci` 的候选里有「这」，选了之后 `geci` 还在组字区里。
+    pub consumed: usize,
 }
 
 /// 每个位置保留的部分解数量。8 足够覆盖"前 9 个候选"，再多就是浪费。
@@ -268,15 +274,37 @@ impl Engine {
             return Vec::new();
         }
         let normalized = input.to_ascii_lowercase();
+        let n = normalized.len();
         let lattice = self.table.split(&normalized);
         if lattice.is_empty() {
             return vec![Candidate {
                 text: input.to_string(),
                 score: 0.0,
                 kind: CandidateKind::English,
+                consumed: n,
             }];
         }
         let mut out = self.search(&normalized, &lattice);
+        for cand in &mut out {
+            cand.consumed = n;
+        }
+        // 段落候选：按音节切出一段前缀的候选，选中它只上屏这一段，剩下的继续组字。
+        // 插在前 3 个整句候选之后——整句优先，但要能一眼看到「先只上屏第一个字」
+        // 这个选项，否则三字词没进词库时用户只能整串上屏，挑不出单字。
+        if lattice.complete {
+            let (front, back) = self.prefix_candidates(&normalized, &lattice);
+            if !front.is_empty() {
+                const KEEP_TOP: usize = 3;
+                if out.len() > KEEP_TOP {
+                    let tail = out.split_off(KEEP_TOP);
+                    append_unique(&mut out, front);
+                    append_unique(&mut out, tail);
+                } else {
+                    append_unique(&mut out, front);
+                }
+                append_unique(&mut out, back);
+            }
+        }
         if !lattice.complete {
             // 整个输入就是半个音节（`w`、`zh`、`zhon`）：先给这批音节的字。
             // 搜狗单打一个 `w` 出「我 为 无」，就是这个行为；字母本身不是音节，
@@ -300,6 +328,9 @@ impl Engine {
                 let head = &normalized[..prefix];
                 let head_lattice = self.table.split(head);
                 out = self.search(head, &head_lattice);
+                for cand in &mut out {
+                    cand.consumed = n;
+                }
             }
         }
         if out.is_empty() && !lattice.complete {
@@ -313,10 +344,112 @@ impl Engine {
                 text: input.to_string(),
                 score: 0.0,
                 kind: CandidateKind::English,
+                consumed: n,
             });
         }
         out.truncate(limit);
         out
+    }
+
+    /// 按音节切分的位置（字节下标，升序，不含 0 与末尾）。
+    ///
+    /// 用音节自身的词频做 DP：`xian` 是 `xian` 还是 `xi'an`、`nihao` 是 `ni'hao`
+    /// 还是 `niha'o`，取决于哪种切法的音节更常见。它只决定「段落候选切在哪」，
+    /// 不参与整句打分，所以不需要波束，单条最优路径就够。
+    fn syllable_cuts(&self, _input: &str, lattice: &Lattice) -> Vec<usize> {
+        let n = lattice.len;
+        if n == 0 {
+            return Vec::new();
+        }
+        let mut best = vec![f32::NEG_INFINITY; n + 1];
+        let mut prev = vec![0usize; n + 1];
+        best[0] = 0.0;
+        for start in 0..n {
+            if !best[start].is_finite() {
+                continue;
+            }
+            for edge in &lattice.edges[start] {
+                // 强制分词符不产生音节，按中性分通过
+                let w = if edge.separator {
+                    0.0
+                } else {
+                    self.lexicon.syllable_ln(edge.syl)
+                };
+                let score = best[start] + w;
+                if score > best[edge.end] {
+                    best[edge.end] = score;
+                    prev[edge.end] = start;
+                }
+            }
+        }
+        if !best[n].is_finite() {
+            return Vec::new();
+        }
+        let mut cuts = Vec::new();
+        let mut at = n;
+        while at > 0 {
+            let p = prev[at];
+            if p > 0 {
+                cuts.push(p);
+            }
+            if p == at {
+                break;
+            }
+            at = p;
+        }
+        cuts.reverse();
+        cuts
+    }
+
+    /// 段落候选：每个音节边界之前的那段输入的候选。
+    ///
+    /// `zhegeci` 切成 `zhe|ge|ci`，就给「这」和「这个」两组，
+    /// 选中哪一组就只上屏那一组，后面的继续组字。三字词不在词库里时，
+    /// 这是唯一能逐字挑出一条新词组的路子。
+    ///
+    /// 返回两组：`front` 是第一个音节的候选（单字，插在整句候选之后、最显眼的位置），
+    /// `back` 是更长前缀的候选（放在末尾，够得着但不挤占整句的位置）。
+    fn prefix_candidates(
+        &self,
+        input: &str,
+        lattice: &Lattice,
+    ) -> (Vec<Candidate>, Vec<Candidate>) {
+        const PER_CUT: usize = 2;
+        let n = input.len();
+        let mut front = Vec::new();
+        let mut back = Vec::new();
+        // 升序：最短前缀先给。第一个音节必须能单独挑出来，
+        // 否则三字词不在词库时用户第一步就卡住。
+        for (i, &cut) in self.syllable_cuts(input, lattice).iter().enumerate() {
+            if cut == 0 || cut >= n {
+                continue;
+            }
+            // 切点可能正好落在用户手打的分隔符后面（`zhe'|geci`）
+            let head = input[..cut].trim_end_matches('\'');
+            if head.is_empty() {
+                continue;
+            }
+            let consumed = head.len();
+            let head_lattice = self.table.split(head);
+            if !head_lattice.complete {
+                continue;
+            }
+            let mut cands = self.search(head, &head_lattice);
+            for cand in &mut cands {
+                cand.consumed = consumed;
+            }
+            if i == 0 {
+                cands.truncate(3);
+                append_unique(&mut front, cands);
+            } else {
+                cands.truncate(PER_CUT);
+                append_unique(&mut back, cands);
+                if back.len() >= 12 {
+                    break;
+                }
+            }
+        }
+        (front, back)
     }
 
     /// 简拼与混拼的候选，统一从索引取。
@@ -361,6 +494,7 @@ impl Engine {
                     } else {
                         CandidateKind::Phrase
                     },
+                    consumed: input.len(),
                 }
             })
             .collect()
@@ -403,6 +537,7 @@ impl Engine {
                     } else {
                         CandidateKind::Word
                     },
+                    consumed: input.len(),
                 });
             }
         }
@@ -474,6 +609,15 @@ impl Engine {
             if state.words.len() < 2 {
                 continue;
             }
+            // 整句学习：多个词拼出来的组合不在词库里，词级加分够不到它。
+            // 用户选过一次「这歌词」，下次它就该往前站——这是「自造词组」的权重。
+            let text: String = state
+                .words
+                .iter()
+                .map(|&id| self.lexicon.word(id).text.as_str())
+                .collect();
+            state.score += self.learning.boost(&text);
+
             let Some(&last) = state.words.last() else {
                 continue;
             };
@@ -506,10 +650,12 @@ impl Engine {
             } else {
                 CandidateKind::Word
             };
+            // 整句学习已经算进 `state.score`（见上面的 finals 循环）
             out.push(Candidate {
                 text,
                 score: state.score,
                 kind,
+                consumed: input.len(),
             });
             if out.len() >= 64 {
                 break;
@@ -524,7 +670,7 @@ impl Engine {
     }
 
     /// 单音节时把该音节下的高频字补进候选尾部。
-    fn single_syllable_extras(&self, _input: &str, lattice: &Lattice) -> Vec<Candidate> {
+    fn single_syllable_extras(&self, input: &str, lattice: &Lattice) -> Vec<Candidate> {
         let Some(edge) = lattice.edges.first().and_then(|e| e.first()) else {
             return Vec::new();
         };
@@ -544,12 +690,13 @@ impl Engine {
                 let w = self.lexicon.word(id);
                 Candidate {
                     text: w.text.clone(),
-                    score: ln_prob(w.weight, ln_total),
+                    score: score_of(id),
                     kind: if w.user {
                         CandidateKind::User
                     } else {
                         CandidateKind::Word
                     },
+                    consumed: input.len(),
                 }
             })
             .collect()
@@ -593,6 +740,18 @@ impl Engine {
 struct Span {
     end: usize,
     ids: Vec<u32>,
+}
+
+/// 把 `extra` 里还没出现过的候选追加到 `out`，不设上限。
+///
+/// 段落候选用的是这条：它必须全部留着，不能因为「整句候选已经够了」被截掉。
+fn append_unique(out: &mut Vec<Candidate>, extra: Vec<Candidate>) {
+    for cand in extra {
+        if out.iter().any(|c| c.text == cand.text) {
+            continue;
+        }
+        out.push(cand);
+    }
 }
 
 /// 把 `extra` 里还没出现过的候选追加到 `out`，最多到 `limit` 个。
@@ -660,6 +819,47 @@ mod tests {
         assert_eq!(c[0].text, "大家好", "整词命中应排第一: {c:?}");
         let phrase = e.candidates("dajia", 9);
         assert!(phrase.iter().any(|x| x.text == "大家" || x.text == "大你"));
+    }
+
+    #[test]
+    fn composed_phrase_gets_weight_after_selection() {
+        let table = SyllableTable::new(&[]);
+        let mut lex = Lexicon::new();
+        lex.insert("打", &["da"], 900.0, &table);
+        lex.insert("大", &["da"], 400.0, &table);
+        lex.insert("家", &["jia"], 300.0, &table);
+        lex.insert("好", &["hao"], 300.0, &table);
+        let mut cfg = EngineConfig::default();
+        cfg.enable_fuzzy = false;
+        let mut eng = Engine::new(table, lex, Bigram::new(), Learning::new(), cfg);
+
+        // 词库里没有「大家好」，默认落在「打家好」后面
+        assert_eq!(eng.candidates("dajiahao", 9)[0].text, "打家好");
+        // 选过几次之后就该往前站：这是自造词组的权重
+        for _ in 0..3 {
+            eng.observe("大家好", None);
+        }
+        let after = eng.candidates("dajiahao", 9);
+        assert_eq!(after[0].text, "大家好", "整句学习没生效: {after:?}");
+    }
+
+    #[test]
+    fn long_input_offers_first_syllable_as_partial_candidate() {
+        let e = build();
+        // 三字词不在词库时，用户靠它逐字组出新词。
+        let c = e.candidates("dajiahao", 12);
+        let da = c
+            .iter()
+            .find(|x| x.text == "大")
+            .unwrap_or_else(|| panic!("没有单字段落候选: {c:?}"));
+        assert_eq!(da.consumed, 2, "「大」只吃掉 da");
+        // 更长前缀「大家」也要够得着
+        assert!(
+            c.iter().any(|x| x.text == "大家" && x.consumed == 5),
+            "没有两音节段落候选: {c:?}"
+        );
+        // 整句候选仍然在首位
+        assert_eq!(c[0].text, "大家好");
     }
 
     #[test]

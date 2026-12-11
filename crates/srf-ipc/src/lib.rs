@@ -23,25 +23,33 @@ pub mod shm;
 pub struct IpcCandidate {
     /// UTF-8 文本，`len` 是有效字节数。
     pub text: [u8; 96],
+    pub score: f32,
     pub len: u16,
+    /// 这个候选吃掉了输入前缀的多少字节。等于输入长度是正常候选；
+    /// 小于就是段落候选，选中它只上屏这一段。
+    pub consumed: u16,
     /// 来源标记，与 `srf_engine::CandidateKind::as_str` 对应的稳定编号。
     pub kind: u8,
-    pub _pad: u8,
-    pub score: f32,
+    pub _pad: [u8; 3],
 }
 
 impl IpcCandidate {
     pub fn from_parts(text: &str, score: f32, kind: u8) -> Self {
+        Self::with_consumed(text, score, kind, 0)
+    }
+
+    pub fn with_consumed(text: &str, score: f32, kind: u8, consumed: usize) -> Self {
         let mut buf = [0u8; 96];
         let bytes = text.as_bytes();
         let n = bytes.len().min(93);
         buf[..n].copy_from_slice(&bytes[..n]);
         Self {
             text: buf,
-            len: n as u16,
-            kind,
-            _pad: 0,
             score,
+            len: n as u16,
+            consumed: consumed.min(u16::MAX as usize) as u16,
+            kind,
+            _pad: [0; 3],
         }
     }
 
@@ -222,8 +230,8 @@ mod tests {
     #[test]
     fn sizes_are_stable() {
         // 这两个结构在跨进程传，布局变化会静默错位
-        assert_eq!(std::mem::size_of::<IpcCandidate>(), 104);
-        assert_eq!(std::mem::size_of::<Response>(), 6672);
+        assert_eq!(std::mem::size_of::<IpcCandidate>(), 108);
+        assert_eq!(std::mem::size_of::<Response>(), 6928);
         assert_eq!(std::mem::size_of::<Request>(), 272);
         assert_eq!(std::mem::align_of::<Request>(), 8);
         assert_eq!(std::mem::size_of::<Request>() % 8, 0, "必须是 8 字节整数倍");

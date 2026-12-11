@@ -48,6 +48,11 @@ pub struct Lexicon {
     /// 的笛卡尔积，`beijdx` 这种四段输入在查询期展开要上万次哈希，实测 140 ms。
     /// 建成索引后查询是一次哈希，导入多花几百毫秒，只花一次。
     by_mixed: HashMap<String, Vec<u32>>,
+    /// 音节 → 该音节下所有词条权重之和。
+    ///
+    /// 切分用：`xian` 是 `xian` 还是 `xi'an`、`nihao` 是 `ni'hao` 还是 `niha'o`，
+    /// 取决于哪个音节更常见。和候选打分无关，只决定段落候选切在哪。
+    syllable_weight: HashMap<Syl, f64>,
     /// 全部词条权重之和，用于把权重换算成概率。
     total_weight: f64,
 }
@@ -121,6 +126,9 @@ impl Lexicon {
             self.index_mixed(id, syllables);
         }
         self.total_weight += weight.max(0.0) as f64;
+        for &syl in &syls {
+            *self.syllable_weight.entry(syl).or_insert(0.0) += weight.max(0.0) as f64;
+        }
         self.words.push(Word {
             text: text.to_string(),
             syls,
@@ -167,6 +175,16 @@ impl Lexicon {
     /// `ln(总权重)`，引擎每次打分用。
     pub fn ln_total_weight(&self) -> f32 {
         (self.total_weight.max(1.0)).ln() as f32
+    }
+
+    /// 音节的「常见程度」：该音节下全部词条权重之和的对数。
+    ///
+    /// 缺省给一个明显偏低的常数，让从没出现在词库里的音节在切分时退后。
+    pub fn syllable_ln(&self, syl: Syl) -> f32 {
+        match self.syllable_weight.get(&syl) {
+            Some(&w) if w > 0.0 => (w as f32).ln(),
+            _ => -12.0,
+        }
     }
 
     /// 标记录入的词来自用户层。导入个人词库时用。

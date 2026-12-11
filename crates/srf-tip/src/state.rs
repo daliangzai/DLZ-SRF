@@ -9,6 +9,7 @@ use std::rc::Rc;
 
 use srf_config::Settings;
 use srf_engine::session::{Key, Outcome, Session};
+use srf_engine::syllable::SyllableTable;
 use srf_ui::{CandidateWindow, StatusBar};
 use windows::Win32::UI::TextServices::{
     ITfCompartment, ITfComposition, ITfCompositionSink, ITfContext, ITfEditSession,
@@ -68,6 +69,9 @@ pub struct TipState {
     pub last_edit_us: u128,
     pub last_window_us: u128,
     pub last_log_us: u128,
+    /// 音节表，只用来算组字区的显示分隔（`zhe'ge'ci`）。
+    /// 候选打分在引擎进程里，这张表不参与。
+    pub display_table: SyllableTable,
 }
 
 /// 一个键的处置方式。
@@ -103,6 +107,7 @@ impl TipState {
         settings.sanitize();
         let full_width = settings.engine.full_width;
         let settings_mtime = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
+        let display_table = SyllableTable::new(&settings.engine.fuzzy_pairs());
         Self {
             thread_mgr: None,
             client_id: 0,
@@ -130,6 +135,7 @@ impl TipState {
             last_edit_us: 0,
             last_window_us: 0,
             last_log_us: 0,
+            display_table,
         }
     }
 
@@ -266,6 +272,19 @@ impl TipState {
                         self.end_composition(ctx, Some(&text));
                         true
                     }
+                    Outcome::CommitPartial { text, rest } => {
+                        // 段落候选：先把这一段落进文档，剩下的拼音重开一个组字对象。
+                        // 会话里已经是 `rest`，`refresh` 走 `Start` 分支。
+                        self.end_composition(ctx, Some(&text));
+                        if !self.refresh(ctx) {
+                            crate::log::log(format!(
+                                "段落上屏后无法继续组字，丢弃剩余拼音 {rest:?}"
+                            ));
+                            self.session.cancel();
+                            self.hide_window();
+                        }
+                        true
+                    }
                     Outcome::Cancelled => {
                         self.end_composition(ctx, None);
                         true
@@ -380,6 +399,7 @@ impl TipState {
         self.settings_mtime = mtime;
         // 页长只影响排版，不需要重查候选
         self.session.set_page_size(fresh.engine.page_size);
+        self.display_table = SyllableTable::new(&fresh.engine.fuzzy_pairs());
         self.settings = fresh;
         // 状态栏可能在设置界面里被关掉/打开，跟着重排一次
         self.sync_status_bar();
@@ -466,9 +486,13 @@ impl TipState {
     /// 当前组字内容变化后：更新文档里的拼音、刷新候选窗。返回文档是否改成功。
     fn refresh(&mut self, ctx: &ITfContext) -> bool {
         let input = self.session.input().to_string();
+        let caret = self.session.caret();
+        // 组字区显示按音节加了分隔符（`zhe'ge'ci`），用户能看到音节边界；
+        // 候选仍按原始输入算。
+        let (display, display_caret) = self.display_input(&input, caret);
         let op = match self.composition.clone() {
-            Some(comp) => EditOp::Update(comp, input),
-            None => EditOp::Start(input, self.comp_sink.clone()),
+            Some(comp) => EditOp::Update(comp, display, display_caret),
+            None => EditOp::Start(display, self.comp_sink.clone()),
         };
         let Some(outcome) = self.apply(ctx, op) else {
             return false;
@@ -481,6 +505,14 @@ impl TipState {
         true
     }
 
+    /// 组字区里显示的拼音：按音节插 `'`（`zhegeci` → `zhe'ge'ci`），
+    /// 并把插入点换算到显示串里的位置。
+    ///
+    /// 用户手打的分隔符原样保留，不会重复插入。
+    fn display_input(&self, input: &str, caret: usize) -> (String, usize) {
+        self.display_table.segment_display(input, caret)
+    }
+
     /// 结束组字。`text` 为上屏内容，`None` 表示撤销。
     fn end_composition(&mut self, ctx: &ITfContext, text: Option<&str>) {
         let comp = self.composition.take();
@@ -489,10 +521,11 @@ impl TipState {
         self.hide_window();
     }
 
-    /// 上屏当前首选。组字中敲标点、按空格都走这里。
+    /// 上屏首选。组字中敲标点、按空格都走这里。
     fn commit_best(&mut self, ctx: &ITfContext) {
         let mut src = self.engine.source();
-        if let Outcome::Commit(text) = self.session.handle(Key::Space, &mut src) {
+        // 光标停在中间时也要整串上屏：标点不能插进还没上屏的拼音中间
+        if let Outcome::Commit(text) = self.session.commit_whole(&mut src) {
             self.end_composition(ctx, Some(&text));
         }
     }

@@ -85,6 +85,8 @@ struct PanelState {
     rows: i32,
     rgn_size: (i32, i32),
     visible: bool,
+    /// 音节表，只用来在拼音里插显示分隔符（`zhe'ge'ci`）
+    display_table: srf_engine::syllable::SyllableTable,
 }
 
 impl PastePanel {
@@ -125,6 +127,7 @@ impl PastePanel {
                 rows: 1,
                 rgn_size: (0, 0),
                 visible: false,
+                display_table: srf_engine::syllable::SyllableTable::new(&[]),
             }));
 
             let hwnd = CreateWindowExW(
@@ -427,6 +430,10 @@ unsafe fn handle_key(hwnd: HWND, vk: u32) -> Handled {
                             st.committed.push_str(&text);
                             return Handled::Redraw;
                         }
+                        Outcome::CommitPartial { text, .. } => {
+                            st.committed.push_str(&text);
+                            return Handled::Redraw;
+                        }
                         Outcome::Cancelled => return Handled::Redraw,
                         _ => return Handled::Redraw,
                     }
@@ -450,7 +457,7 @@ unsafe fn handle_key(hwnd: HWND, vk: u32) -> Handled {
                 let _ = st.session.handle(Key::PageDown, &mut src);
                 return Handled::Redraw;
             }
-            0x25 | 0x26 => {
+            0x25 => {
                 if !st.session.is_active() {
                     return Handled::Ignore;
                 }
@@ -458,12 +465,28 @@ unsafe fn handle_key(hwnd: HWND, vk: u32) -> Handled {
                 let _ = st.session.handle(Key::Left, &mut src);
                 return Handled::Redraw;
             }
-            0x27 | 0x28 => {
+            0x27 => {
                 if !st.session.is_active() {
                     return Handled::Ignore;
                 }
                 let mut src = st.engine.source();
                 let _ = st.session.handle(Key::Right, &mut src);
+                return Handled::Redraw;
+            }
+            0x26 => {
+                if !st.session.is_active() {
+                    return Handled::Ignore;
+                }
+                let mut src = st.engine.source();
+                let _ = st.session.handle(Key::Up, &mut src);
+                return Handled::Redraw;
+            }
+            0x28 => {
+                if !st.session.is_active() {
+                    return Handled::Ignore;
+                }
+                let mut src = st.engine.source();
+                let _ = st.session.handle(Key::Down, &mut src);
                 return Handled::Redraw;
             }
             _ => None,
@@ -478,6 +501,10 @@ unsafe fn handle_key(hwnd: HWND, vk: u32) -> Handled {
                 st.committed.push_str(&text);
                 Handled::Redraw
             }
+            Outcome::CommitPartial { text, .. } => {
+                st.committed.push_str(&text);
+                Handled::Redraw
+            }
             Outcome::Cancelled => Handled::Redraw,
             _ => Handled::Redraw,
         }
@@ -487,8 +514,10 @@ unsafe fn handle_key(hwnd: HWND, vk: u32) -> Handled {
 /// 空格上屏首选，文字留在面板里继续打。
 unsafe fn self_commit(st: &mut PanelState) -> Handled {
     let mut src = st.engine.source();
-    if let Outcome::Commit(text) = st.session.handle(Key::Space, &mut src) {
-        st.committed.push_str(&text);
+    match st.session.handle(Key::Space, &mut src) {
+        Outcome::Commit(text) => st.committed.push_str(&text),
+        Outcome::CommitPartial { text, .. } => st.committed.push_str(&text),
+        _ => {}
     }
     // 上屏后候选变了，但面板高度不变：交给重排时一起刷新
     Handled::Redraw
@@ -588,20 +617,64 @@ unsafe fn paint(hwnd: HWND) {
             x += size.cx;
         }
         if !st.session.input().is_empty() {
-            let mut wide: Vec<u16> = st.session.input().encode_utf16().collect();
-            let mut r2 = RECT {
-                left: x + st.font_size / 4,
-                top: st.text_top,
-                right: st.width - pad,
-                bottom: st.text_top + st.row_gap,
-            };
-            SetTextColor(hdc, colorref(st.accent));
-            DrawTextW(
+            // 拼音按音节插上分隔符（`zhe'ge'ci`），光标位置画成一根竖线：
+            // 左右键挪的就是它，用户能看清自己在改哪一段
+            let (disp, disp_caret) = st
+                .display_table
+                .segment_display(st.session.input(), st.session.caret());
+            let left = x + st.font_size / 4;
+            let mut px = left;
+            let top = st.text_top;
+            let bottom = st.text_top + st.row_gap;
+            let (head, tail) = disp.split_at(disp_caret.min(disp.len()));
+            if !head.is_empty() {
+                let mut wide: Vec<u16> = head.encode_utf16().collect();
+                let mut size = SIZE::default();
+                let _ = GetTextExtentPoint32W(hdc, &wide, &mut size);
+                let mut r2 = RECT {
+                    left: px,
+                    top,
+                    right: st.width - pad,
+                    bottom,
+                };
+                SetTextColor(hdc, colorref(st.accent));
+                DrawTextW(
+                    hdc,
+                    &mut wide,
+                    &mut r2,
+                    DT_LEFT | DT_SINGLELINE | DT_VCENTER,
+                );
+                px += size.cx;
+            }
+            let bar_h = (st.font_size as f32 * 1.05).round() as i32;
+            let bar = CreateSolidBrush(colorref(st.accent));
+            FillRect(
                 hdc,
-                &mut wide,
-                &mut r2,
-                DT_LEFT | DT_SINGLELINE | DT_VCENTER,
+                &RECT {
+                    left: px,
+                    top: top + (st.row_gap - bar_h) / 2,
+                    right: px + 2,
+                    bottom: top + (st.row_gap + bar_h) / 2,
+                },
+                bar,
             );
+            let _ = windows::Win32::Graphics::Gdi::DeleteObject(HGDIOBJ(bar.0));
+            if !tail.is_empty() {
+                let mut wide: Vec<u16> = tail.encode_utf16().collect();
+                let mut r2 = RECT {
+                    left: px + 2,
+                    top,
+                    right: st.width - pad,
+                    bottom,
+                };
+                SetTextColor(hdc, colorref(st.accent));
+                DrawTextW(
+                    hdc,
+                    &mut wide,
+                    &mut r2,
+                    DT_LEFT | DT_SINGLELINE | DT_VCENTER,
+                );
+            }
         }
         if st.committed.is_empty() && st.session.input().is_empty() {
             let mut wide: Vec<u16> = "输入拼音，回车把文字放进剪贴板".encode_utf16().collect();

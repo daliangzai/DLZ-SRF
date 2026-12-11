@@ -49,7 +49,7 @@ const RESPONSE_OFF: usize = 384;
 const MAPPING_SIZE: usize = 16384;
 
 const MAGIC: u32 = u32::from_le_bytes(*b"SRFI");
-const VERSION: u32 = 2;
+const VERSION: u32 = 3;
 
 /// 映射区头部。字段用原子类型，两个进程各自独立读写。
 #[repr(C)]

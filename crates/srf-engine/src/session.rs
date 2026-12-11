@@ -61,6 +61,11 @@ pub enum Outcome {
     Updated,
     /// 上屏这些字，本次输入结束
     Commit(String),
+    /// 只上屏前缀，剩下的拼音继续组字。
+    ///
+    /// `text` 写进文档，`rest` 留在组字区（引擎已经按它重算过候选）。
+    /// 段落候选用：三字词没进词库时靠它逐字挑。
+    CommitPartial { text: String, rest: String },
     /// 本次输入结束但不上屏（Esc、退格删空）
     Cancelled,
     /// 这个键与输入法无关，交还给应用
@@ -71,13 +76,20 @@ pub enum Outcome {
 #[derive(Debug, Clone)]
 pub struct Session {
     input: String,
+    /// 拼音串里的插入点（字节下标）。左右键移动它，打字插在它前面。
+    ///
+    /// 输入只有小写字母和分隔符，全是单字节，所以「字符下标 = 字节下标」。
+    caret: usize,
     candidates: Vec<Candidate>,
     page: usize,
     page_size: usize,
     /// 上一次上屏的词，用于搭配学习
     last_committed: Option<String>,
-    /// 已上屏但还没交给应用的文字（分页翻到一半又换词时不至于丢）——当前不用
+    /// 本次组字里已经逐段上屏的文字。整串上屏时把它和最后一段合起来
+    /// 记成一个词组——自造词组的权重来自这里。
     committed: String,
+    /// 逐段上屏开始前的 `last_committed`，整串学习时用它算搭配。
+    phrase_prev: Option<String>,
     /// 引擎已经把候选给完了。翻到最后一页时不再重复请求。
     exhausted: bool,
     /// 本页内的高亮下标。方向键移动它，空格上屏它。
@@ -88,11 +100,13 @@ impl Session {
     pub fn new(page_size: usize) -> Self {
         Self {
             input: String::new(),
+            caret: 0,
             candidates: Vec::new(),
             page: 0,
             page_size: page_size.clamp(1, 9),
             last_committed: None,
             committed: String::new(),
+            phrase_prev: None,
             exhausted: false,
             highlight: 0,
         }
@@ -128,6 +142,11 @@ impl Session {
 
     pub fn input(&self) -> &str {
         &self.input
+    }
+
+    /// 拼音串里的插入点（字节下标）。TIP 用它把系统光标放进组字区。
+    pub fn caret(&self) -> usize {
+        self.caret
     }
 
     pub fn is_active(&self) -> bool {
@@ -227,25 +246,53 @@ impl Session {
                     Outcome::PassThrough
                 }
             }
-            Key::Left | Key::Up => {
+            Key::Left => {
+                if !self.is_active() {
+                    return Outcome::PassThrough;
+                }
+                // 在组字区里挪插入点，像编辑普通文本那样改拼音
+                if self.caret == 0 {
+                    // 已经在最前：吞掉，别让应用把光标移到组字外面
+                    Outcome::Updated
+                } else {
+                    self.caret -= 1;
+                    // 候选跟着光标走：挪一位就重查光标左边那段
+                    self.refresh(source);
+                    Outcome::Updated
+                }
+            }
+            Key::Right => {
+                if !self.is_active() {
+                    return Outcome::PassThrough;
+                }
+                if self.caret >= self.input.len() {
+                    // 已经在末尾：往右翻页，和搜狗一样
+                    self.handle(Key::PageDown, source)
+                } else {
+                    self.caret += 1;
+                    self.refresh(source);
+                    Outcome::Updated
+                }
+            }
+            Key::Up => {
                 if !self.is_active() {
                     Outcome::PassThrough
                 } else if self.highlight == 0 {
                     // 已经在首个候选：什么也不做，但别把按键漏给应用——
-                    // 组字中左右键移动文档光标会让人以为输入法卡住了
+                    // 组字中上下键移动文档光标会让人以为输入法卡住了
                     Outcome::Updated
                 } else {
                     self.highlight -= 1;
                     Outcome::Updated
                 }
             }
-            Key::Right | Key::Down => {
+            Key::Down => {
                 if !self.is_active() {
                     return Outcome::PassThrough;
                 }
                 let last = self.page_candidates().len().saturating_sub(1);
                 if self.highlight >= last {
-                    // 已经在末尾：往右翻页
+                    // 已经在末尾：往下翻页
                     self.handle(Key::PageDown, source)
                 } else {
                     self.highlight += 1;
@@ -258,6 +305,16 @@ impl Session {
     /// 上屏当前页里的第 `idx` 个候选。点击候选窗时用。
     pub fn commit_candidate(&mut self, idx: usize, source: &mut dyn CandidateSource) -> Outcome {
         self.select_index(idx, source)
+    }
+
+    /// 整串上屏首选：把光标挪到末尾再选第一个。
+    ///
+    /// 标点、回车这类「输入到此为止」的动作走这条，避免光标停在中间时
+    /// 只上屏半截、标点插进剩下的拼音里。
+    pub fn commit_whole(&mut self, source: &mut dyn CandidateSource) -> Outcome {
+        self.caret = self.input.len();
+        self.refresh(source);
+        self.select_index(0, source)
     }
 
     /// 取消本次输入（焦点切走时用），不上屏也不留候选。
@@ -288,14 +345,22 @@ impl Session {
         if self.input.len() >= crate::MAX_INPUT {
             return Outcome::PassThrough;
         }
-        self.input.push(c.to_ascii_lowercase());
+        // 插在插入点，而不是永远追加：左右键挪过之后打字要落在那个位置
+        let at = self.caret.min(self.input.len());
+        self.input.insert(at, c.to_ascii_lowercase());
+        self.caret = at + 1;
         self.refresh(source);
         Outcome::Updated
     }
 
     fn backspace(&mut self, source: &mut dyn CandidateSource) -> Outcome {
-        if self.input.pop().is_none() {
+        if self.input.is_empty() {
             return Outcome::PassThrough;
+        }
+        // 删插入点前面那个字符
+        if self.caret > 0 {
+            self.caret -= 1;
+            self.input.remove(self.caret);
         }
         if self.input.is_empty() {
             self.candidates.clear();
@@ -317,9 +382,51 @@ impl Session {
                 Outcome::Commit(raw)
             };
         };
+        // 段落候选：只吃掉输入的前缀，剩下的继续组字
+        if cand.consumed > 0
+            && cand.consumed < self.input.len()
+            && let Some(rest) = self.split_off_prefix(cand.consumed)
+        {
+            if self.committed.is_empty() {
+                self.phrase_prev = self.last_committed.clone();
+            }
+            self.committed.push_str(&cand.text);
+            self.record(&cand.text, source);
+            self.input = rest;
+            // 光标落在剩下的拼音末尾：上屏一段后立刻能看到下一段的候选
+            self.caret = self.input.len();
+            self.refresh(source);
+            return Outcome::CommitPartial {
+                text: cand.text,
+                rest: self.input.clone(),
+            };
+        }
+        // 逐段拼出来的词组：整串也记一次，下次它就该往前站。
+        // 每段已经各自记过一次，这里补的是「这几段合起来是一个词」。
+        if !self.committed.is_empty() {
+            let phrase = format!("{}{}", std::mem::take(&mut self.committed), cand.text);
+            source.observe(&phrase, self.phrase_prev.as_deref());
+            self.last_committed = Some(phrase);
+            self.reset();
+            return Outcome::Commit(cand.text);
+        }
         self.reset();
         self.record(&cand.text, source);
         Outcome::Commit(cand.text)
+    }
+
+    /// 把输入切成「前 `consumed` 字节」和「剩下的」，并去掉剩下部分开头的分隔符。
+    ///
+    /// 返回 `None` 表示切点不合法（不在字符边界上、剩下为空）。
+    fn split_off_prefix(&self, consumed: usize) -> Option<String> {
+        if consumed >= self.input.len() || !self.input.is_char_boundary(consumed) {
+            return None;
+        }
+        let rest = self.input[consumed..].trim_start_matches('\'');
+        if rest.is_empty() {
+            return None;
+        }
+        Some(rest.to_string())
     }
 
     fn record(&mut self, text: &str, source: &mut dyn CandidateSource) {
@@ -327,11 +434,30 @@ impl Session {
         self.last_committed = Some(text.to_string());
     }
 
+    /// 候选查询的终点：光标左边那段拼音（去掉末尾分隔符）。
+    ///
+    /// 光标停在中间时候选只针对光标左边——和搜狗一致：`ni|hao` 把光标放在
+    /// `ni` 后面，候选就是「你」这一批，选中它只上屏这一段，`hao` 继续组字。
+    fn query_end(&self) -> usize {
+        let end = self.caret.min(self.input.len());
+        if end == 0 {
+            return 0;
+        }
+        self.input[..end].trim_end_matches('\'').len()
+    }
+
     fn refresh(&mut self, source: &dyn CandidateSource) {
         // 一次取三页：绝大多数输入在前两页就能选到，多拉一点省掉翻页时的第二次往返
-        self.candidates = source.candidates(&self.input, self.page_size * INITIAL_PAGES);
+        let end = self.query_end();
         self.page = 0;
         self.highlight = 0;
+        if end == 0 {
+            // 光标在最前面：没有可选的段落，别把整串的候选摆出来骗人
+            self.candidates.clear();
+            self.exhausted = true;
+            return;
+        }
+        self.candidates = source.candidates(&self.input[..end], self.page_size * INITIAL_PAGES);
         self.exhausted = self.candidates.len() < self.page_size * INITIAL_PAGES;
     }
 
@@ -344,7 +470,16 @@ impl Session {
         if need <= self.candidates.len() || self.exhausted {
             return;
         }
-        let more = source.candidates_page(&self.input, self.candidates.len(), self.page_size * 2);
+        let end = self.query_end();
+        if end == 0 {
+            self.exhausted = true;
+            return;
+        }
+        let more = source.candidates_page(
+            &self.input[..end],
+            self.candidates.len(),
+            self.page_size * 2,
+        );
         if more.is_empty() {
             self.exhausted = true;
             return;
@@ -357,9 +492,11 @@ impl Session {
 
     fn reset(&mut self) {
         self.input.clear();
+        self.caret = 0;
         self.candidates.clear();
         self.page = 0;
         self.committed.clear();
+        self.phrase_prev = None;
         self.exhausted = false;
         self.highlight = 0;
     }
@@ -526,12 +663,12 @@ mod tests {
         type_str("ni", &mut sess, &mut eng);
         assert_eq!(sess.highlight(), 0);
 
-        // 在首个候选上往左：不动，也不漏给应用
-        assert_eq!(sess.handle(Key::Left, &mut eng), Outcome::Updated);
+        // 在首个候选上往上：不动，也不漏给应用
+        assert_eq!(sess.handle(Key::Up, &mut eng), Outcome::Updated);
         assert_eq!(sess.highlight(), 0);
 
-        // 往右两次，高亮落到第 3 个
-        assert_eq!(sess.handle(Key::Right, &mut eng), Outcome::Updated);
+        // 往下两次，高亮落到第 3 个
+        assert_eq!(sess.handle(Key::Down, &mut eng), Outcome::Updated);
         assert_eq!(sess.handle(Key::Down, &mut eng), Outcome::Updated);
         assert_eq!(sess.highlight(), 2);
 
@@ -545,12 +682,163 @@ mod tests {
     }
 
     #[test]
+    fn left_right_move_the_caret_inside_pinyin() {
+        let mut eng = engine();
+        let mut sess = Session::new(9);
+        type_str("nihao", &mut sess, &mut eng);
+        assert_eq!(sess.caret(), 5, "打完字插入点在末尾");
+
+        // 往左两次：插入点落在 ni 后面
+        sess.handle(Key::Left, &mut eng);
+        sess.handle(Key::Left, &mut eng);
+        assert_eq!(sess.caret(), 3);
+        assert_eq!(sess.handle(Key::Left, &mut eng), Outcome::Updated);
+        assert_eq!(sess.handle(Key::Left, &mut eng), Outcome::Updated);
+        assert_eq!(sess.caret(), 1);
+
+        // 在插入点补一个字母，再退格删掉它
+        sess.handle(Key::Char('a'), &mut eng);
+        assert_eq!(sess.input(), "naihao");
+        assert_eq!(sess.caret(), 2);
+        sess.handle(Key::Backspace, &mut eng);
+        assert_eq!(sess.input(), "nihao");
+        assert_eq!(sess.caret(), 1);
+
+        // 往右回到末尾，再往右就是翻页（页数够才生效）
+        for _ in 0..10 {
+            if sess.caret() >= sess.input().len() {
+                break;
+            }
+            sess.handle(Key::Right, &mut eng);
+        }
+        assert_eq!(sess.caret(), sess.input().len());
+    }
+
+    #[test]
+    fn caret_never_leaves_the_pinyin() {
+        let mut eng = engine();
+        let mut sess = Session::new(9);
+        type_str("ni", &mut sess, &mut eng);
+        // 连按十次左键，插入点停在 0，不会漏给应用把文档光标挪走
+        for _ in 0..10 {
+            assert_eq!(sess.handle(Key::Left, &mut eng), Outcome::Updated);
+        }
+        assert_eq!(sess.caret(), 0);
+        // 退格在插入点 0 时不删任何东西，只刷新
+        sess.handle(Key::Backspace, &mut eng);
+        assert_eq!(sess.input(), "ni");
+    }
+
+    #[test]
+    fn caret_decides_which_segment_gets_candidates() {
+        let mut eng = engine();
+        let mut sess = Session::new(9);
+        type_str("nihao", &mut sess, &mut eng);
+        assert!(sess.candidates().iter().any(|c| c.text == "你好"));
+
+        // 光标挪到 `ni` 后面：候选只剩这一段，选中只上屏「你」，`hao` 继续组字
+        for _ in 0..3 {
+            sess.handle(Key::Left, &mut eng);
+        }
+        assert_eq!(sess.caret(), 2);
+        let first = sess.page_candidates()[0].text.clone();
+        assert!(
+            sess.page_candidates().iter().all(|c| c.consumed <= 2),
+            "光标前的候选不该跨过光标: {:?}",
+            sess.page_candidates()
+        );
+        assert_eq!(
+            sess.handle(Key::Space, &mut eng),
+            Outcome::CommitPartial {
+                text: first,
+                rest: "hao".into()
+            }
+        );
+        assert_eq!(sess.input(), "hao");
+        assert_eq!(sess.caret(), 3);
+    }
+
+    #[test]
+    fn composing_char_by_char_teaches_the_whole_phrase() {
+        let table = SyllableTable::new(&[]);
+        let mut lex = Lexicon::new();
+        lex.insert("这", &["zhe"], 500.0, &table);
+        lex.insert("着", &["zhe"], 400.0, &table);
+        lex.insert("个", &["ge"], 500.0, &table);
+        lex.insert("各", &["ge"], 400.0, &table);
+        lex.insert("次", &["ci"], 500.0, &table);
+        let mut eng = Engine::new(
+            table,
+            lex,
+            Bigram::new(),
+            Learning::new(),
+            EngineConfig::default(),
+        );
+        let mut sess = Session::new(9);
+        type_str("zhegeci", &mut sess, &mut eng);
+
+        for want in ["这", "个", "次"] {
+            let idx = sess
+                .page_candidates()
+                .iter()
+                .position(|c| c.text == want)
+                .unwrap_or_else(|| {
+                    panic!("没有单字段落候选「{want}」: {:?}", sess.page_candidates())
+                });
+            sess.handle(Key::Digit((idx + 1) as u8), &mut eng);
+        }
+        assert!(!sess.is_active(), "三段落都已上屏");
+
+        // 整串「这个次」被记成一次词组：下次它作为一个词有额外权重
+        assert!(
+            eng.learning().boost("这个次") > 0.5,
+            "逐段拼出来的词组没有被记住"
+        );
+    }
+
+    #[test]
+    fn choosing_a_prefix_commits_only_that_part() {
+        let table = SyllableTable::new(&[]);
+        let mut lex = Lexicon::new();
+        lex.insert("这", &["zhe"], 500.0, &table);
+        lex.insert("个", &["ge"], 500.0, &table);
+        lex.insert("次", &["ci"], 500.0, &table);
+        lex.insert("这个", &["zhe", "ge"], 900.0, &table);
+        let mut eng = Engine::new(
+            table,
+            lex,
+            Bigram::new(),
+            Learning::new(),
+            EngineConfig::default(),
+        );
+        let mut sess = Session::new(9);
+        type_str("zhegeci", &mut sess, &mut eng);
+        // 段落候选：吃掉前两个音节的那个「这个」或者第一个字的「这」
+        let idx = sess
+            .page_candidates()
+            .iter()
+            .position(|c| c.text == "这")
+            .expect("三字输入要给单字段落候选");
+        assert_eq!(sess.page_candidates()[idx].consumed, 3);
+        let outcome = sess.handle(Key::Digit((idx + 1) as u8), &mut eng);
+        assert_eq!(
+            outcome,
+            Outcome::CommitPartial {
+                text: "这".into(),
+                rest: "geci".into()
+            }
+        );
+        assert_eq!(sess.input(), "geci", "剩下的拼音继续组字");
+        assert_eq!(sess.caret(), 4, "光标落在剩下的拼音末尾");
+    }
+
+    #[test]
     fn highlight_resets_when_input_changes() {
         let mut eng = engine();
         let mut sess = Session::new(9);
         type_str("ni", &mut sess, &mut eng);
-        sess.handle(Key::Right, &mut eng);
-        sess.handle(Key::Right, &mut eng);
+        sess.handle(Key::Down, &mut eng);
+        sess.handle(Key::Down, &mut eng);
         assert!(sess.highlight() > 0);
         type_str("h", &mut sess, &mut eng);
         assert_eq!(sess.highlight(), 0, "换了输入串就回到首选");
@@ -564,10 +852,10 @@ mod tests {
         if sess.page_count() < 2 {
             return; // 词库太小就跳过
         }
-        sess.handle(Key::Right, &mut eng);
+        sess.handle(Key::Down, &mut eng);
         assert_eq!(sess.highlight(), 1);
-        assert_eq!(sess.handle(Key::Right, &mut eng), Outcome::Updated);
-        assert_eq!(sess.page(), 1, "页末再往右翻页");
+        assert_eq!(sess.handle(Key::Down, &mut eng), Outcome::Updated);
+        assert_eq!(sess.page(), 1, "页末再往下翻页");
         assert_eq!(sess.highlight(), 0);
     }
 

@@ -230,6 +230,7 @@ impl SourceRef {
                 text: c.text().to_string(),
                 score: c.score,
                 kind: CandidateKind::from_code(c.kind),
+                consumed: c.consumed as usize,
             })
             .collect()
     }

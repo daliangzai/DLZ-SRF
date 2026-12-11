@@ -414,16 +414,21 @@ fn type_input(
         return Ok(());
     }
     for (i, c) in candidates.iter().enumerate() {
+        let part = if c.consumed < normalized.len() {
+            format!(" ⟨前{}字节⟩", c.consumed)
+        } else {
+            String::new()
+        };
         if verbose {
             println!(
-                "{:>2}. {:<12} {:<8} {:+.3}",
+                "{:>2}. {:<12} {:<8} {:+.3}{part}",
                 i + 1,
                 c.text,
                 c.kind.as_str(),
                 c.score
             );
         } else {
-            println!("{:>2}. {}", i + 1, c.text);
+            println!("{:>2}. {}{part}", i + 1, c.text);
         }
     }
     if verbose {
@@ -572,8 +577,12 @@ fn serve(dict: &Path, idle_exit: u64, max_requests: u64) -> Result<()> {
                     if count >= srf_ipc::MAX_CANDIDATES {
                         break;
                     }
-                    resp.candidates[count] =
-                        srf_ipc::IpcCandidate::from_parts(&cand.text, cand.score, cand.kind.code());
+                    resp.candidates[count] = srf_ipc::IpcCandidate::with_consumed(
+                        &cand.text,
+                        cand.score,
+                        cand.kind.code(),
+                        cand.consumed,
+                    );
                     count += 1;
                 }
                 resp.count = count as u16;

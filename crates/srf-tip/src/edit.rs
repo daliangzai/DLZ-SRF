@@ -14,8 +14,8 @@ use windows::Win32::Foundation::{E_FAIL, E_POINTER, RECT};
 use windows::Win32::System::Variant::VARIANT;
 use windows::Win32::UI::TextServices::{
     GUID_PROP_ATTRIBUTE, ITfComposition, ITfCompositionSink, ITfContext, ITfContextComposition,
-    ITfContextView, ITfEditSession, ITfEditSession_Impl, ITfRange, TF_AE_END, TF_ANCHOR_END,
-    TF_ANCHOR_START, TF_DEFAULT_SELECTION, TF_SELECTION, TF_SELECTIONSTYLE,
+    ITfContextView, ITfEditSession, ITfEditSession_Impl, ITfRange, TF_AE_END, TF_AE_NONE,
+    TF_ANCHOR_END, TF_ANCHOR_START, TF_DEFAULT_SELECTION, TF_SELECTION, TF_SELECTIONSTYLE,
 };
 use windows::core::{BOOL, Error, Interface, Result, implement};
 
@@ -26,8 +26,11 @@ pub enum EditOp {
     /// 在光标处插入拼音并开始组字。
     /// 第二个参数接收组字被应用终止的通知。
     Start(String, Option<ITfCompositionSink>),
-    /// 组字内容换成新的拼音。
-    Update(ITfComposition, String),
+    /// 组字内容换成新的拼音，并把系统光标放进组字里的第 `caret` 个字符处。
+    ///
+    /// `caret` 是拼音串里的插入点：左右键挪它，打字插在它前面。组字文本是系统
+    /// 画的，光标也在组字里，用户能直接看到自己在改哪一段拼音。
+    Update(ITfComposition, String, usize),
     /// 结束组字：`Some` 上屏这些字，`None` 撤销。
     End(Option<ITfComposition>, Option<String>),
     /// 读光标前一个字符，不改文档。弯引号配对用。
@@ -139,10 +142,13 @@ impl EditSession {
                     ..Default::default()
                 })
             }
-            EditOp::Update(comp, text) => {
+            EditOp::Update(comp, text, caret_at) => {
                 let range = unsafe { comp.GetRange() }?;
                 set_text(&range, ec, text)?;
                 let _ = set_attribute(&self.context, ec, &range);
+                // 插入点落在组字内部：组字文本是拼音，全是单字节字符，
+                // 所以字节下标就是 UTF-16 偏移。
+                let _ = set_selection_within(&self.context, ec, &range, *caret_at as i32);
                 let caret = self.caret_of(ec, &range);
                 Ok(EditOutcome {
                     composing: true,
@@ -357,6 +363,27 @@ fn set_selection(context: &ITfContext, ec: u32, range: &ITfRange) -> Result<()> 
         range: ManuallyDrop::new(Some(unsafe { range.Clone() }?)),
         style: TF_SELECTIONSTYLE {
             ase: TF_AE_END,
+            fInterimChar: BOOL(0),
+        },
+    }];
+    unsafe { context.SetSelection(ec, &sel) }
+}
+
+/// 把光标放进 `range` 里第 `cch` 个字符处（组字内部的插入点）。
+///
+/// 塌到起点再往右挪，得到一个零宽选区；组装成 `TF_SELECTION` 交给
+/// `SetSelection`。挪不动的部分（超出文本长度）就落在末尾。
+fn set_selection_within(context: &ITfContext, ec: u32, range: &ITfRange, cch: i32) -> Result<()> {
+    let probe = unsafe { range.Clone() }?;
+    unsafe { probe.Collapse(ec, TF_ANCHOR_START) }?;
+    let mut moved = 0i32;
+    if cch > 0 {
+        let _ = unsafe { probe.ShiftEnd(ec, cch, &mut moved, std::ptr::null()) };
+    }
+    let sel = [TF_SELECTION {
+        range: ManuallyDrop::new(Some(probe)),
+        style: TF_SELECTIONSTYLE {
+            ase: TF_AE_NONE,
             fInterimChar: BOOL(0),
         },
     }];

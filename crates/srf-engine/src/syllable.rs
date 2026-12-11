@@ -189,6 +189,75 @@ impl SyllableTable {
         self.classes.get(text).map(Vec::as_slice).unwrap_or(&[])
     }
 
+    /// 音节边界（字节位置，升序，不含 0 与末尾）。
+    ///
+    /// 组字区显示用：`zhegeci` → `[3, 5]`，TIP 据此显示成 `zhe'ge'ci`，
+    /// 用户一眼能看出「从哪到哪算一个音节」。手打的分隔符所在位置不重复报边界。
+    ///
+    /// 贪心最长匹配，和候选搜索共用同一张音节表（含模糊音等价类）。它只负责
+    /// 「给人看的分隔」，不参与打分；切不开的尾巴原样留着。
+    pub fn syllable_bounds(&self, input: &str) -> Vec<usize> {
+        let bytes = input.as_bytes();
+        let mut out = Vec::new();
+        let mut at = 0;
+        while at < bytes.len() {
+            if bytes[at] == SEPARATOR {
+                at += 1;
+                continue;
+            }
+            let mut step = 0;
+            for len in (1..=6.min(bytes.len() - at)).rev() {
+                let end = at + len;
+                let slice = &input[at..end];
+                // 音节不能跨过分隔符：`xi'an` 里的 `xia`、`xian` 都得跳过
+                if slice.as_bytes().contains(&SEPARATOR) {
+                    continue;
+                }
+                if !self.variants(slice).is_empty() {
+                    step = len;
+                    break;
+                }
+            }
+            if step == 0 {
+                // 剩下的切不开：当作一整段，不再报边界
+                break;
+            }
+            at += step;
+            if at < bytes.len() && bytes[at] != SEPARATOR {
+                out.push(at);
+            }
+        }
+        out
+    }
+
+    /// 组字区显示的拼音：按音节插 `'`，并把插入点换算到显示串里的位置。
+    ///
+    /// `zhegeci` → `zhe'ge'ci`；光标在 `zhe|geci` 时返回的下标指向插入的分隔符之后。
+    /// 用户手打的分隔符原样保留，不会重复插入。
+    pub fn segment_display(&self, input: &str, caret: usize) -> (String, usize) {
+        let bounds = self.syllable_bounds(input);
+        let caret = caret.min(input.len());
+        if bounds.is_empty() {
+            return (input.to_string(), caret);
+        }
+        let mut out = String::with_capacity(input.len() + bounds.len());
+        let mut disp_caret = caret;
+        let mut last = 0;
+        for &b in &bounds {
+            if b > input.len() {
+                break;
+            }
+            out.push_str(&input[last..b]);
+            out.push('\'');
+            if b <= caret {
+                disp_caret += 1;
+            }
+            last = b;
+        }
+        out.push_str(&input[last..]);
+        (out, disp_caret)
+    }
+
     /// 以 `prefix` 开头的全部音节（含模糊音变体）。
     ///
     /// 只打半个音节时用：`w` → `wu` `wo` `wei`…，`zhon` → `zhong`。
@@ -496,5 +565,18 @@ mod tests {
         let l = t.split("nihao'");
         assert!(l.complete);
         assert_eq!(l.len, 5, "末尾分隔符不计入长度");
+    }
+
+    #[test]
+    fn syllable_bounds_marks_every_boundary() {
+        let t = table();
+        assert_eq!(t.syllable_bounds("zhegeci"), vec![3, 5]);
+        assert_eq!(t.syllable_bounds("nihao"), vec![2]);
+        assert_eq!(t.syllable_bounds("woshiyigexuesheng"), vec![2, 5, 7, 9, 12]);
+        // 单个音节、以及切不开的尾巴都不报边界
+        assert!(t.syllable_bounds("zhe").is_empty());
+        assert!(t.syllable_bounds("zh").is_empty());
+        // 手打的分隔符不重复报
+        assert!(t.syllable_bounds("zhe'ge'ci").is_empty());
     }
 }
