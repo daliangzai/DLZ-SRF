@@ -53,6 +53,8 @@ pub struct Lexicon {
     /// 切分用：`xian` 是 `xian` 还是 `xi'an`、`nihao` 是 `ni'hao` 还是 `niha'o`，
     /// 取决于哪个音节更常见。和候选打分无关，只决定段落候选切在哪。
     syllable_weight: HashMap<Syl, f64>,
+    /// 全部词条的「音节出现次数 × 权重」，给音节概率做分母。
+    syllable_total: f64,
     /// 全部词条权重之和，用于把权重换算成概率。
     total_weight: f64,
 }
@@ -126,8 +128,12 @@ impl Lexicon {
             self.index_mixed(id, syllables);
         }
         self.total_weight += weight.max(0.0) as f64;
+        let w = weight.max(0.0) as f64;
         for &syl in &syls {
-            *self.syllable_weight.entry(syl).or_insert(0.0) += weight.max(0.0) as f64;
+            *self.syllable_weight.entry(syl).or_insert(0.0) += w;
+            // 音节总权重也按「出现次数」累：一个三字词给三个音节各记一次，
+            // 这样 sum(音节) / 总音节权重 才是一个概率
+            self.syllable_total += w;
         }
         self.words.push(Word {
             text: text.to_string(),
@@ -177,12 +183,16 @@ impl Lexicon {
         (self.total_weight.max(1.0)).ln() as f32
     }
 
-    /// 音节的「常见程度」：该音节下全部词条权重之和的对数。
+    /// 音节的「常见程度」：`ln(该音节权重 / 音节总权重)`。
+    ///
+    /// 分母不能省：每个音节各加一项 ln，少切一刀就少加一项。不除总权重时
+    /// 每一项都是正数，切分器会倾向于把输入切成更多更碎的音节（`nihao`
+    /// 变成 `ni'ha'o`）。除掉之后每项都是负数，切得越碎扣得越多。
     ///
     /// 缺省给一个明显偏低的常数，让从没出现在词库里的音节在切分时退后。
     pub fn syllable_ln(&self, syl: Syl) -> f32 {
         match self.syllable_weight.get(&syl) {
-            Some(&w) if w > 0.0 => (w as f32).ln(),
+            Some(&w) if w > 0.0 => (w / self.syllable_total.max(1.0)).ln() as f32,
             _ => -12.0,
         }
     }

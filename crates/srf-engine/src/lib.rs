@@ -289,10 +289,13 @@ impl Engine {
             cand.consumed = n;
         }
         // 段落候选：按音节切出一段前缀的候选，选中它只上屏这一段，剩下的继续组字。
-        // 插在前 3 个整句候选之后——整句优先，但要能一眼看到「先只上屏第一个字」
-        // 这个选项，否则三字词没进词库时用户只能整串上屏，挑不出单字。
+        // 三个音节以上的输入才把第一个音节的单字插到前面——两个字时（`nihao`）
+        // 直接打两段更快，插进来只会把整句候选挤下去；三字词不在词库时才真的需要
+        // 「先只上屏第一个字」这个入口。
         if lattice.complete {
-            let (front, back) = self.prefix_candidates(&normalized, &lattice);
+            let cuts = self.syllable_cuts(&normalized, &lattice);
+            let top: Option<String> = out.first().map(|c| c.text.clone());
+            let (front, back) = self.prefix_candidates(&normalized, &cuts, top.as_deref());
             if !front.is_empty() {
                 const KEEP_TOP: usize = 3;
                 if out.len() > KEEP_TOP {
@@ -302,8 +305,8 @@ impl Engine {
                 } else {
                     append_unique(&mut out, front);
                 }
-                append_unique(&mut out, back);
             }
+            append_unique(&mut out, back);
         }
         if !lattice.complete {
             // 整个输入就是半个音节（`w`、`zh`、`zhon`）：先给这批音节的字。
@@ -409,18 +412,26 @@ impl Engine {
     ///
     /// 返回两组：`front` 是第一个音节的候选（单字，插在整句候选之后、最显眼的位置），
     /// `back` 是更长前缀的候选（放在末尾，够得着但不挤占整句的位置）。
+    /// 只有两个音节时第一个音节也归到 `back`——两个字直接分两段打更快。
+    ///
+    /// `top` 是整句首选，第一个音节里跟它同头的那张字会被提到最前面：
+    /// `beijingdaxue` 首选「北京大学」，那「北」就该排在「被」「备」之前——
+    /// 高频单字的权重都被截到同一个上限，光看权重排不出人想要的那个。
     fn prefix_candidates(
         &self,
         input: &str,
-        lattice: &Lattice,
+        cuts: &[usize],
+        top: Option<&str>,
     ) -> (Vec<Candidate>, Vec<Candidate>) {
         const PER_CUT: usize = 2;
+        let head_char = top.and_then(|t| t.chars().next());
         let n = input.len();
         let mut front = Vec::new();
         let mut back = Vec::new();
-        // 升序：最短前缀先给。第一个音节必须能单独挑出来，
+        // 升序：最短前缀先给。三个音节以上时第一个音节必须能单独挑出来，
         // 否则三字词不在词库时用户第一步就卡住。
-        for (i, &cut) in self.syllable_cuts(input, lattice).iter().enumerate() {
+        let multi = cuts.len() >= 2;
+        for (i, &cut) in cuts.iter().enumerate() {
             if cut == 0 || cut >= n {
                 continue;
             }
@@ -438,7 +449,16 @@ impl Engine {
             for cand in &mut cands {
                 cand.consumed = consumed;
             }
-            if i == 0 {
+            if i == 0 && multi {
+                // 和整句首选同头的字提到最前，然后再截前三个
+                if let Some(c) = head_char
+                    && let Some(pos) = cands
+                        .iter()
+                        .position(|x| x.text.starts_with(c) && x.text.chars().count() == 1)
+                {
+                    let hit = cands.remove(pos);
+                    cands.insert(0, hit);
+                }
                 cands.truncate(3);
                 append_unique(&mut front, cands);
             } else {
