@@ -51,6 +51,21 @@ impl CandidateKind {
             Self::Plugin => "plugin",
         }
     }
+
+    /// 跨进程传递用的稳定编号。
+    ///
+    /// 这些数字会进共享内存，改动等于废弃旧版本引擎进程；只有 IPC 版本号一起升才能动。
+    pub fn code(self) -> u8 {
+        match self {
+            Self::Word => 0,
+            Self::Phrase => 1,
+            Self::User => 2,
+            Self::English => 3,
+            Self::Punct => 4,
+            Self::Cloud => 5,
+            Self::Plugin => 6,
+        }
+    }
 }
 
 /// 一个候选。

@@ -50,6 +50,25 @@ enum Command {
         #[arg(long)]
         verbose: bool,
     },
+    /// 作为引擎进程运行：持有词库，通过共享内存回答 TIP 的请求
+    Serve {
+        #[arg(long, default_value = "data/lexicon.txt")]
+        dict: PathBuf,
+        /// 空闲多少秒后退出（0 = 永不退出）
+        #[arg(long, default_value_t = 0)]
+        idle_exit: u64,
+        /// 处理完多少个请求后退出，用于自动化测试
+        #[arg(long, default_value_t = 0)]
+        max_requests: u64,
+    },
+    /// 通过共享内存问正在运行的引擎要候选（调试用，模拟 TIP）
+    Probe {
+        /// 拼音串
+        input: String,
+        /// 超时毫秒
+        #[arg(long, default_value_t = 1000)]
+        timeout: u32,
+    },
 }
 
 #[derive(Subcommand)]
@@ -105,6 +124,12 @@ fn main() -> Result<()> {
             fuzzy,
             verbose,
         } => type_input(&input, &dict, limit, fuzzy, verbose),
+        Command::Serve {
+            dict,
+            idle_exit,
+            max_requests,
+        } => serve(&dict, idle_exit, max_requests),
+        Command::Probe { input, timeout } => probe(&input, timeout),
     }
 }
 
@@ -242,6 +267,124 @@ fn type_input(input: &str, dict: &Path, limit: usize, fuzzy: bool, verbose: bool
     Ok(())
 }
 
+/// 引擎进程：加载词库后挂在共享内存上等请求。
+///
+/// 这里只做一件事——把请求翻译成候选。分词、上屏、光标跟随都在 TIP 那边；
+/// 引擎进程没有窗口、不碰 UI，崩溃了也不会带走正在打字的程序。
+fn serve(dict: &Path, idle_exit: u64, max_requests: u64) -> Result<()> {
+    use srf_ipc::Response;
+    use srf_ipc::shm::Channel;
+
+    let table = SyllableTable::new(&fuzzy_rules());
+    let started = Instant::now();
+    let mut lex = Lexicon::new();
+    let (added, skipped) = lex
+        .load_file(dict, &table)
+        .with_context(|| format!("读取词库 {} 失败", dict.display()))?;
+    let engine = Engine::new(
+        table,
+        lex,
+        Bigram::new(),
+        Learning::new(),
+        Settings::default().engine,
+    );
+    println!(
+        "词库 {added} 条（跳过 {skipped}），加载 {:.0?}",
+        started.elapsed()
+    );
+
+    let channel = Channel::create().context("创建共享内存失败（另一台引擎在跑？）")?;
+    println!("引擎就绪，等 TIP 请求（Ctrl+C 退出）");
+
+    // 一次请求最多给这么多候选，够翻三页
+    const SERVE_LIMIT: usize = 32;
+    let mut handled: u64 = 0;
+    let mut idle_ms: u64 = 0;
+    let wait_ms: u32 = 500;
+
+    loop {
+        match channel.wait_request(wait_ms) {
+            Some(req) => {
+                idle_ms = 0;
+                let input = req.composition_text().to_ascii_lowercase();
+                let page_size = req.page_size.max(1) as usize;
+                let page_start = req.page_start as usize;
+
+                let all = engine.candidates(&input, SERVE_LIMIT.max(page_start + page_size));
+                let mut resp = Response::empty(req.seq);
+                resp.total = all.len().min(srf_ipc::MAX_CANDIDATES) as u16;
+                let mut count = 0usize;
+                for cand in all.iter().skip(page_start).take(page_size) {
+                    if count >= srf_ipc::MAX_CANDIDATES {
+                        break;
+                    }
+                    resp.candidates[count] =
+                        srf_ipc::IpcCandidate::from_parts(&cand.text, cand.score, cand.kind.code());
+                    count += 1;
+                }
+                resp.count = count as u16;
+                tracing::debug!(
+                    input = %input,
+                    count,
+                    kind = ?all.first().map(|c| c.kind.as_str()),
+                    "已应答"
+                );
+                channel.publish(&resp);
+
+                handled += 1;
+                if max_requests > 0 && handled >= max_requests {
+                    println!("已处理 {handled} 个请求，退出");
+                    return Ok(());
+                }
+            }
+            None => {
+                idle_ms += wait_ms as u64;
+                if idle_exit > 0 && idle_ms >= idle_exit * 1000 {
+                    println!("空闲 {idle_exit}s，退出");
+                    return Ok(());
+                }
+            }
+        }
+    }
+}
+
+/// 模拟一次 TIP 请求，打印引擎返回的候选。
+fn probe(input: &str, timeout: u32) -> Result<()> {
+    use srf_ipc::shm::Channel;
+    use std::time::Instant;
+
+    let channel = Channel::connect()
+        .context("连不上引擎进程：先运行 `srf serve`")?;
+
+    let mut req = srf_ipc::Request {
+        seq: 0,
+        composition: [0; srf_ipc::MAX_COMPOSITION],
+        composition_len: 0,
+        page_start: 0,
+        page_size: 9,
+        _pad0: 0,
+        caret_x: 0,
+        caret_y: 0,
+        caret_h: 0,
+        _pad1: 0,
+        target_hwnd: 0,
+    };
+    req.set_composition(input);
+
+    let started = Instant::now();
+    let seq = channel.submit(&req);
+    let resp = channel
+        .wait_response(seq, timeout)
+        .context("引擎没有在超时内应答")?;
+    let rtt = started.elapsed();
+
+    println!("{input} → {} 个候选（往返 {:.2} ms）", resp.items().len(), rtt.as_secs_f64() * 1e3);
+    for (i, c) in resp.items().iter().enumerate() {
+        println!("{:>2}. {}  [{:.3}] kind={}", i + 1, c.text(), c.score, c.kind);
+    }
+    Ok(())
+}
+
 /// 配置默认值里的模糊音规则，`"zh=z"` → `("zh", "z")`。
 fn fuzzy_rules() -> Vec<(String, String)> {
     Settings::default()
@@ -254,3 +397,4 @@ fn fuzzy_rules() -> Vec<(String, String)> {
         })
         .collect()
 }
+

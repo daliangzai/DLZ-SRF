@@ -14,6 +14,9 @@
 
 use bytemuck::{Pod, Zeroable};
 
+#[cfg(windows)]
+pub mod shm;
+
 /// 一个候选。文本定长，避免跨进程传指针。
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
 #[repr(C)]
@@ -74,6 +77,25 @@ pub struct Request {
     pub _pad1: u32,
     /// 前台窗口句柄。
     pub target_hwnd: u64,
+}
+
+impl Request {
+    /// 当前输入串。
+    pub fn composition_text(&self) -> &str {
+        let n = (self.composition_len as usize).min(MAX_COMPOSITION);
+        std::str::from_utf8(&self.composition[..n]).unwrap_or("")
+    }
+
+    /// 写入输入串。超过容量的部分截断在字符边界上，不会切出半个 UTF-8。
+    pub fn set_composition(&mut self, text: &str) {
+        let bytes = text.as_bytes();
+        let mut n = bytes.len().min(MAX_COMPOSITION);
+        while n > 0 && !text.is_char_boundary(n) {
+            n -= 1;
+        }
+        self.composition[..n].copy_from_slice(&bytes[..n]);
+        self.composition_len = n as u16;
+    }
 }
 
 /// 引擎 → TIP。

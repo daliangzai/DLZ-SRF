@@ -524,10 +524,12 @@ name = "srf-cli"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "bytemuck",
  "clap",
  "srf-config",
  "srf-data",
  "srf-engine",
+ "srf-ipc",
  "tracing",
  "tracing-subscriber",
 ]
