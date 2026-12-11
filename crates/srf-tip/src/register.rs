@@ -31,9 +31,8 @@ const LANGID_ZH_CN: u16 = 0x0804;
 
 /// 注册整个输入法。`dll` 是 TIP 自己的路径。
 pub fn register(dll: &Path) -> Result<()> {
-    let clsid = guid_string(&CLSID_SRF);
-    let base = format!(r"Software\Classes\CLSID\{clsid}");
-    let inproc = format!(r"{base}\InprocServer32");
+    let base = clsid_key();
+    let inproc = format!("{base}\\InprocServer32");
     let dll_s = dll.to_string_lossy();
     write_string(HKEY_CURRENT_USER, &base, None, "DLZ-SRF 中文输入法")?;
     write_string(HKEY_CURRENT_USER, &inproc, None, &dll_s)?;
@@ -59,9 +58,12 @@ pub fn register(dll: &Path) -> Result<()> {
         let profiles: ITfInputProcessorProfiles =
             CoCreateInstance(&CLSID_TF_InputProcessorProfiles, None, CLSCTX_INPROC_SERVER)?;
         let desc: Vec<u16> = "DLZ-SRF 中文输入法".encode_utf16().collect();
+        // 图标文件传空宽字符串而不是空切片：空切片的指针是悬垂的，长度虽然为 0，
+        // 但实现方如果没先看长度就会读野指针
+        let no_icon = [0u16];
         // 先删再加，重复安装不会留下多条
         let _ = profiles.RemoveLanguageProfile(&CLSID_SRF, LANGID_ZH_CN, &GUID_PROFILE);
-        profiles.AddLanguageProfile(&CLSID_SRF, LANGID_ZH_CN, &GUID_PROFILE, &desc, &[], 0)?;
+        profiles.AddLanguageProfile(&CLSID_SRF, LANGID_ZH_CN, &GUID_PROFILE, &desc, &no_icon, 0)?;
         profiles.EnableLanguageProfile(&CLSID_SRF, LANGID_ZH_CN, &GUID_PROFILE, true)?;
     }
     Ok(())
@@ -86,8 +88,7 @@ pub fn unregister() -> Result<()> {
         }
         display::unregister_category();
     }
-    let clsid = guid_string(&CLSID_SRF);
-    let path = wide(&format!(r"Software\Classes\CLSID\{clsid}"));
+    let path = wide(&clsid_key());
     let _ = unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, PCWSTR(path.as_ptr())) };
     Ok(())
 }
@@ -115,6 +116,15 @@ pub fn module_path() -> Option<PathBuf> {
 /// CLSID 的字符串形式，命令行查注册表时用。
 pub fn clsid_string() -> String {
     guid_string(&CLSID_SRF)
+}
+
+/// CLSID 在注册表里的键路径，带大括号。
+///
+/// `format!` 里的大括号要写成 `{{` `}}` 才是字面量；写成 `\{` 会被当成格式占位符的
+/// 起始，结果里的大括号直接消失，注册表里就会多出一个没有括号的键。系统按
+/// `CLSID\{...}` 查找，找不到就等于没注册。
+pub fn clsid_key() -> String {
+    format!(r"Software\Classes\CLSID\{{{}}}", clsid_string())
 }
 
 fn guid_string(g: &GUID) -> String {

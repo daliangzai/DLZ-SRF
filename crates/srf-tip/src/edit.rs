@@ -67,7 +67,12 @@ impl EditSession {
 
 impl ITfEditSession_Impl for EditSession_Impl {
     fn DoEditSession(&self, ec: u32) -> Result<()> {
-        let result = self.run(ec).unwrap_or_default();
+        // 编辑会话跑在宿主的 TSF 线程里，panic 会终止整个应用。
+        // 一遍算错最多是这次没改成功，不能让记事本跟着死。
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.run(ec)))
+            .ok()
+            .and_then(|r| r.ok())
+            .unwrap_or_default();
         *self.outcome.borrow_mut() = Some(result);
         Ok(())
     }
@@ -78,10 +83,21 @@ impl EditSession {
         match &self.op {
             EditOp::Start(text, sink) => {
                 let range = self.insert_at_selection(ec, text)?;
-                let comp = unsafe {
-                    self.composition_service()?
-                        .StartComposition(ec, &range, sink.as_ref())
-                }?;
+                let service = match self.composition_service() {
+                    Ok(service) => service,
+                    Err(err) => {
+                        // 应用不支持组字：把刚插进去的拼音删掉，别在文档里留字
+                        let _ = unsafe { range.SetText(ec, 0, &[]) };
+                        return Err(err);
+                    }
+                };
+                let comp = match unsafe { service.StartComposition(ec, &range, sink.as_ref()) } {
+                    Ok(comp) => comp,
+                    Err(err) => {
+                        let _ = unsafe { range.SetText(ec, 0, &[]) };
+                        return Err(err);
+                    }
+                };
                 let comp_range = unsafe { comp.GetRange() }?;
                 let _ = set_attribute(&self.context, ec, &comp_range);
                 let caret = self.caret_of(ec, &comp_range);

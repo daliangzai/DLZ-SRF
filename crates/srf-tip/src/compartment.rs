@@ -55,8 +55,10 @@ impl ITfCompartmentEventSink_Impl for OpenCloseSink_Impl {
         if rguid.is_null() || unsafe { *rguid } != GUID_COMPARTMENT_KEYBOARD_OPENCLOSE {
             return Ok(());
         }
-        let mut st = self.state.borrow_mut();
-        st.reload_open();
+        // try_borrow：隔间变化可能在 TIP 正改状态时同步回调进来，panic 会终止宿主进程
+        if let Ok(mut st) = self.state.try_borrow_mut() {
+            st.reload_open();
+        }
         Ok(())
     }
 }

@@ -6,6 +6,17 @@
 
 mod install;
 
+/// 往 stdout 写一行，写不出去就算了。
+///
+/// 引擎可能被宿主进程以「不继承句柄」的方式拉起，那时 stdout 是无效句柄。
+/// `println!` 遇到写失败会 panic，整条引擎就崩了；这里静默失败，引擎照常干活。
+macro_rules! emit {
+    ($($arg:tt)*) => {{
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stdout(), $($arg)*);
+    }};
+}
+
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use srf_config::Settings;
@@ -341,7 +352,7 @@ fn serve(dict: &Path, idle_exit: u64, max_requests: u64) -> Result<()> {
     let _guard = match InstanceGuard::try_acquire() {
         Some(guard) => guard,
         None => {
-            println!("已有引擎在运行，本次启动退出");
+            emit!("已有引擎在运行，本次启动退出");
             return Ok(());
         }
     };
@@ -359,13 +370,13 @@ fn serve(dict: &Path, idle_exit: u64, max_requests: u64) -> Result<()> {
         Learning::new(),
         Settings::default().engine,
     );
-    println!(
+    emit!(
         "词库 {added} 条（跳过 {skipped}），加载 {:.0?}",
         started.elapsed()
     );
 
     let channel = Channel::create().context("创建共享内存失败（另一台引擎在跑？）")?;
-    println!("引擎就绪，等 TIP 请求（Ctrl+C 退出）");
+    emit!("引擎就绪，等 TIP 请求（Ctrl+C 退出）");
 
     // 一次请求最多给这么多候选，够翻三页
     const SERVE_LIMIT: usize = 32;
@@ -404,14 +415,14 @@ fn serve(dict: &Path, idle_exit: u64, max_requests: u64) -> Result<()> {
 
                 handled += 1;
                 if max_requests > 0 && handled >= max_requests {
-                    println!("已处理 {handled} 个请求，退出");
+                    emit!("已处理 {handled} 个请求，退出");
                     return Ok(());
                 }
             }
             None => {
                 idle_ms += wait_ms as u64;
                 if idle_exit > 0 && idle_ms >= idle_exit * 1000 {
-                    println!("空闲 {idle_exit}s，退出");
+                    emit!("空闲 {idle_exit}s，退出");
                     return Ok(());
                 }
             }

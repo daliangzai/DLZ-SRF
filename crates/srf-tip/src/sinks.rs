@@ -26,7 +26,11 @@ impl CompositionSink {
 
 impl ITfCompositionSink_Impl for CompositionSink_Impl {
     fn OnCompositionTerminated(&self, _ec: u32, _composition: Ref<ITfComposition>) -> Result<()> {
-        self.state.borrow_mut().reset_composition();
+        // 用 try_borrow：这个回调可能在 TIP 自己正在改状态时被同步调进来。
+        // 硬取可变借用会 panic，而 panic 穿过 COM 边界会直接结束宿主进程。
+        if let Ok(mut st) = self.state.try_borrow_mut() {
+            st.reset_composition();
+        }
         Ok(())
     }
 }
@@ -57,7 +61,9 @@ impl ITfThreadMgrEventSink_Impl for DocumentSink_Impl {
         _focus: Ref<ITfDocumentMgr>,
         _previous: Ref<ITfDocumentMgr>,
     ) -> Result<()> {
-        self.state.borrow_mut().reset_composition();
+        if let Ok(mut st) = self.state.try_borrow_mut() {
+            st.reset_composition();
+        }
         Ok(())
     }
 

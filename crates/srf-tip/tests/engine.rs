@@ -86,4 +86,3 @@ fn 空输入不打扰引擎() {
     let src = handle.source();
     assert!(src.candidates("", 9).is_empty());
 }
-

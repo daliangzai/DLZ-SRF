@@ -202,10 +202,7 @@ fn run_regsvr32(dll: &Path, unregister: bool) -> Result<()> {
 fn registered_path() -> Option<String> {
     unsafe {
         let mut key = HKEY::default();
-        let path = format!(
-            r"Software\Classes\CLSID\{}\InprocServer32",
-            srf_tip::clsid_string()
-        );
+        let path = format!(r"{}\InprocServer32", srf_tip::clsid_key());
         let path_w: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
         if RegOpenKeyExW(
             HKEY_CURRENT_USER,

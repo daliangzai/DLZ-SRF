@@ -38,7 +38,7 @@ pub mod source;
 mod state;
 
 pub use display::GUID_ATTR;
-pub use register::{clsid_string, module_path, register, unregister};
+pub use register::{clsid_key, clsid_string, module_path, register, unregister};
 
 /// TIP 的 CLSID。
 pub const CLSID_SRF: GUID = GUID::from_u128(0x2f7c2a10_5b6d_4e8f_9a21_7c3d5e6f8a90);
@@ -53,8 +53,11 @@ thread_local! {
 
 fn on_pick(index: usize) {
     CURRENT.with(|slot| {
-        if let Some(shared) = slot.borrow().as_ref() {
-            shared.borrow_mut().pick(index);
+        if let Some(shared) = slot.borrow().as_ref()
+            && let Ok(mut st) = shared.try_borrow_mut()
+        {
+            // try_borrow 失败只可能是「正在处理别的按键」，点一下没反应比崩进程好
+            st.pick(index);
         }
     });
 }
@@ -189,10 +192,11 @@ pub struct KeySink {
 
 impl ITfKeyEventSink_Impl for KeySink_Impl {
     fn OnSetFocus(&self, fforeground: BOOL) -> Result<()> {
-        self.get_impl()
-            .state
-            .borrow_mut()
-            .focus_changed(fforeground.as_bool());
+        // 回调里一律 try_borrow：万一状态正被占用，宁可这次不处理，
+        // 也不能让 RefCell panic 穿过 COM 边界终止宿主进程
+        if let Ok(mut st) = self.get_impl().state.try_borrow_mut() {
+            st.focus_changed(fforeground.as_bool());
+        }
         Ok(())
     }
 
@@ -203,7 +207,12 @@ impl ITfKeyEventSink_Impl for KeySink_Impl {
         _lparam: windows::Win32::Foundation::LPARAM,
     ) -> Result<BOOL> {
         let vk = wparam.0 as u32;
-        let eat = self.get_impl().state.borrow().would_eat(vk);
+        let eat = self
+            .get_impl()
+            .state
+            .try_borrow()
+            .map(|st| st.would_eat(vk))
+            .unwrap_or(false);
         Ok(BOOL::from(eat))
     }
 
@@ -226,7 +235,13 @@ impl ITfKeyEventSink_Impl for KeySink_Impl {
             return Ok(FALSE);
         };
         let vk = wparam.0 as u32;
-        let ate = self.get_impl().state.borrow_mut().handle_vk(ctx, vk);
+        let ate = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            match self.get_impl().state.try_borrow_mut() {
+                Ok(mut st) => st.handle_vk(ctx, vk),
+                Err(_) => false,
+            }
+        }))
+        .unwrap_or(false);
         Ok(BOOL::from(ate))
     }
 
