@@ -106,9 +106,7 @@ impl PunctuationTable {
                     continue;
                 };
                 // `[version]` 之类是明文的元数据段：字母超出 a–p 就说明不是混淆编码
-                let is_letters = body
-                    .chars()
-                    .all(|c| matches!(c, 'a'..='p' | 'A'..='P'));
+                let is_letters = body.chars().all(|c| matches!(c, 'a'..='p' | 'A'..='P'));
                 if is_letters && body.len() >= 4 && body.len() % 2 == 0 {
                     if let Ok(bytes) = decode_letters(body) {
                         current = first_char_of_utf16(&bytes);
@@ -220,7 +218,10 @@ mod tests {
             .flat_map(|b| [(b'a' + (b >> 4)) as char, (b'a' + (b & 0x0F)) as char])
             .collect();
         let decoded = decode_letters(&encoded).unwrap();
-        assert_eq!(first_string_of_utf16(&decoded).as_deref(), Some("shift + 1"));
+        assert_eq!(
+            first_string_of_utf16(&decoded).as_deref(),
+            Some("shift + 1")
+        );
     }
 
     #[test]
@@ -255,10 +256,15 @@ mod tests {
 
     #[test]
     fn full_width_lookup() {
-        let table = PunctuationTable::load(Path::new("../../data/fixtures/system/punctures.ini")).unwrap();
+        let table =
+            PunctuationTable::load(Path::new("../../data/fixtures/system/punctures.ini")).unwrap();
         assert_eq!(table.output('@', false), Some("@"));
         assert_eq!(table.output('@', true), Some("＠"));
         assert_eq!(table.output('~', true), Some("～"));
-        assert_eq!(table.output('\u{4E00}', false), None, "未定义的键不应给出输出");
+        assert_eq!(
+            table.output('\u{4E00}', false),
+            None,
+            "未定义的键不应给出输出"
+        );
     }
 }

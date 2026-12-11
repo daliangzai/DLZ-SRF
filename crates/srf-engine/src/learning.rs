@@ -93,8 +93,7 @@ impl Learning {
             self.dirty = true;
         }
         let before = self.pairs.len();
-        self.pairs
-            .retain(|(a, b), _| a != word && b != word);
+        self.pairs.retain(|(a, b), _| a != word && b != word);
         if self.pairs.len() != before {
             self.dirty = true;
         }
@@ -207,7 +206,10 @@ mod tests {
         let text = l.to_text();
         let back = Learning::parse(&text);
         assert_eq!(back.boost("你好"), l.boost("你好"));
-        assert_eq!(back.pair_boost("你好", "世界"), l.pair_boost("你好", "世界"));
+        assert_eq!(
+            back.pair_boost("你好", "世界"),
+            l.pair_boost("你好", "世界")
+        );
     }
 
     #[test]

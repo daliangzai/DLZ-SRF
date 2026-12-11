@@ -143,11 +143,7 @@ impl fmt::Display for Color {
         if self.a >= 1.0 {
             write!(f, "#{:02X}{:02X}{:02X}", self.r, self.g, self.b)
         } else {
-            write!(
-                f,
-                "rgba({}, {}, {}, {:.2})",
-                self.r, self.g, self.b, self.a
-            )
+            write!(f, "rgba({}, {}, {}, {:.2})", self.r, self.g, self.b, self.a)
         }
     }
 }

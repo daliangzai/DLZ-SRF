@@ -4,6 +4,8 @@
 //! 输入法的在线半边（TSF TIP + 引擎进程 + 候选窗）不依赖它，但调排序、验词库、
 //! 做回归对比都靠它，所以先把它跑通。
 
+mod install;
+
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use srf_config::Settings;
@@ -69,6 +71,23 @@ enum Command {
         #[arg(long, default_value_t = 1000)]
         timeout: u32,
     },
+    /// 安装输入法：复制文件并注册到系统（需要管理员权限，会弹 UAC）
+    Install {
+        /// 词库路径
+        #[arg(long, default_value = "data/lexicon.txt")]
+        dict: PathBuf,
+        /// 只复制文件，不注册
+        #[arg(long)]
+        stage_only: bool,
+    },
+    /// 卸载输入法，保留配置和用户词库
+    Uninstall {
+        /// 保留已复制的文件，只撤注册
+        #[arg(long)]
+        keep_files: bool,
+    },
+    /// 查看安装、注册表、引擎进程状态
+    Status,
 }
 
 #[derive(Subcommand)]
@@ -114,7 +133,14 @@ fn main() -> Result<()> {
                 min_weight,
                 max_syllables,
                 drop_non_cjk,
-            } => import_dict(&files, &out, max_weight, min_weight, max_syllables, !drop_non_cjk),
+            } => import_dict(
+                &files,
+                &out,
+                max_weight,
+                min_weight,
+                max_syllables,
+                !drop_non_cjk,
+            ),
             DictAction::Stats { dict } => dict_stats(&dict),
         },
         Command::Type {
@@ -130,7 +156,29 @@ fn main() -> Result<()> {
             max_requests,
         } => serve(&dict, idle_exit, max_requests),
         Command::Probe { input, timeout } => probe(&input, timeout),
+        Command::Install { dict, stage_only } => install(&dict, stage_only),
+        Command::Uninstall { keep_files } => uninstall(keep_files),
+        Command::Status => install::status(),
     }
+}
+
+fn install(dict: &Path, stage_only: bool) -> Result<()> {
+    install::stage(dict)?;
+    if stage_only {
+        println!("只复制了文件，未注册");
+        return Ok(());
+    }
+    install::register()?;
+    println!();
+    println!("已安装。按 Win+Space（或点任务栏输入法图标）选「DLZ-SRF 中文输入法」。");
+    println!("第一次切过去时引擎要读词库，约 1 秒后开始出候选。");
+    Ok(())
+}
+
+fn uninstall(keep_files: bool) -> Result<()> {
+    install::unregister(keep_files)?;
+    println!("已卸载。重新登录或重启输入法进程后语言栏里才会消失。");
+    Ok(())
 }
 
 fn init_logging(level: &str) {
@@ -153,7 +201,11 @@ fn import_dict(
     for path in files {
         let text = std::fs::read_to_string(path)
             .with_context(|| format!("读取 {} 失败", path.display()))?;
-        println!("读入 {} ({:.1} MB)", path.display(), text.len() as f64 / 1e6);
+        println!(
+            "读入 {} ({:.1} MB)",
+            path.display(),
+            text.len() as f64 / 1e6
+        );
         sources.push(text);
     }
 
@@ -172,7 +224,12 @@ fn import_dict(
     }
     std::fs::write(out, &kvd).with_context(|| format!("写入 {} 失败", out.display()))?;
 
-    println!("写入 {} ({:.1} MB, {:.0?})", out.display(), kvd.len() as f64 / 1e6, started.elapsed());
+    println!(
+        "写入 {} ({:.1} MB, {:.0?})",
+        out.display(),
+        kvd.len() as f64 / 1e6,
+        started.elapsed()
+    );
     println!(
         "行 {lines} → 解析 {entries} → 合并 {merged} → 保留 {kept}",
         lines = stats.lines,
@@ -262,7 +319,11 @@ fn type_input(input: &str, dict: &Path, limit: usize, fuzzy: bool, verbose: bool
         }
     }
     if verbose {
-        eprintln!("{} 个候选，{:.3} ms", candidates.len(), held.as_secs_f64() * 1e3);
+        eprintln!(
+            "{} 个候选，{:.3} ms",
+            candidates.len(),
+            held.as_secs_f64() * 1e3
+        );
     }
     Ok(())
 }
@@ -353,8 +414,7 @@ fn probe(input: &str, timeout: u32) -> Result<()> {
     use srf_ipc::shm::Channel;
     use std::time::Instant;
 
-    let channel = Channel::connect()
-        .context("连不上引擎进程：先运行 `srf serve`")?;
+    let channel = Channel::connect().context("连不上引擎进程：先运行 `srf serve`")?;
 
     let mut req = srf_ipc::Request {
         seq: 0,
@@ -378,9 +438,19 @@ fn probe(input: &str, timeout: u32) -> Result<()> {
         .context("引擎没有在超时内应答")?;
     let rtt = started.elapsed();
 
-    println!("{input} → {} 个候选（往返 {:.2} ms）", resp.items().len(), rtt.as_secs_f64() * 1e3);
+    println!(
+        "{input} → {} 个候选（往返 {:.2} ms）",
+        resp.items().len(),
+        rtt.as_secs_f64() * 1e3
+    );
     for (i, c) in resp.items().iter().enumerate() {
-        println!("{:>2}. {}  [{:.3}] kind={}", i + 1, c.text(), c.score, c.kind);
+        println!(
+            "{:>2}. {}  [{:.3}] kind={}",
+            i + 1,
+            c.text(),
+            c.score,
+            c.kind
+        );
     }
     Ok(())
 }
@@ -397,4 +467,3 @@ fn fuzzy_rules() -> Vec<(String, String)> {
         })
         .collect()
 }
-

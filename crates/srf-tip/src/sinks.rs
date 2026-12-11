@@ -1,0 +1,77 @@
+//! 两个被动通知：组字被应用终止、文档焦点换了。
+//!
+//! 这两个回调都不主动改文档，只把 TIP 的内存状态拉回和文档一致。
+//! 不做的话会出现「文档里的拼音已经没了，TIP 还以为在组字」这种状态错位：
+//! 下一个按键会去更新一个失效的组字对象，然后整条输入链断掉。
+
+use windows::Win32::UI::TextServices::{
+    ITfComposition, ITfCompositionSink, ITfCompositionSink_Impl, ITfDocumentMgr,
+    ITfThreadMgrEventSink, ITfThreadMgrEventSink_Impl,
+};
+use windows::core::{Ref, Result, implement};
+
+use crate::state::Shared;
+
+/// 文档侧结束了组字（焦点切走、应用自己清了输入）。
+#[implement(ITfCompositionSink, Agile = false)]
+pub struct CompositionSink {
+    state: Shared,
+}
+
+impl CompositionSink {
+    pub fn new(state: Shared) -> Self {
+        Self { state }
+    }
+}
+
+impl ITfCompositionSink_Impl for CompositionSink_Impl {
+    fn OnCompositionTerminated(&self, _ec: u32, _composition: Ref<ITfComposition>) -> Result<()> {
+        self.state.borrow_mut().reset_composition();
+        Ok(())
+    }
+}
+
+/// 文档管理器焦点变化。同一窗口里从输入框 A 点到输入框 B 时只有这里会响。
+#[implement(ITfThreadMgrEventSink, Agile = false)]
+pub struct DocumentSink {
+    state: Shared,
+}
+
+impl DocumentSink {
+    pub fn new(state: Shared) -> Self {
+        Self { state }
+    }
+}
+
+impl ITfThreadMgrEventSink_Impl for DocumentSink_Impl {
+    fn OnInitDocumentMgr(&self, _dim: Ref<ITfDocumentMgr>) -> Result<()> {
+        Ok(())
+    }
+
+    fn OnUninitDocumentMgr(&self, _dim: Ref<ITfDocumentMgr>) -> Result<()> {
+        Ok(())
+    }
+
+    fn OnSetFocus(
+        &self,
+        _focus: Ref<ITfDocumentMgr>,
+        _previous: Ref<ITfDocumentMgr>,
+    ) -> Result<()> {
+        self.state.borrow_mut().reset_composition();
+        Ok(())
+    }
+
+    fn OnPushContext(
+        &self,
+        _context: Ref<windows::Win32::UI::TextServices::ITfContext>,
+    ) -> Result<()> {
+        Ok(())
+    }
+
+    fn OnPopContext(
+        &self,
+        _context: Ref<windows::Win32::UI::TextServices::ITfContext>,
+    ) -> Result<()> {
+        Ok(())
+    }
+}

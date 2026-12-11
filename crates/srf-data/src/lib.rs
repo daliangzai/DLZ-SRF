@@ -66,8 +66,16 @@ mod tests {
     #[test]
     fn reads_correction_rules_from_sogou() {
         let rules = SogouTextRules::load(fixtures());
-        assert!(rules.correction.contains(&("gn".to_string(), "ng".to_string())));
-        assert!(rules.correction.contains(&("iou".to_string(), "iu".to_string())));
+        assert!(
+            rules
+                .correction
+                .contains(&("gn".to_string(), "ng".to_string()))
+        );
+        assert!(
+            rules
+                .correction
+                .contains(&("iou".to_string(), "iu".to_string()))
+        );
         assert_eq!(rules.correction.len(), 5);
     }
 

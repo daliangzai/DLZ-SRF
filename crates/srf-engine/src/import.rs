@@ -80,7 +80,11 @@ const ALIASES: &[(&str, &str)] = &[
 /// 把一批词典文本转换成 KVD。返回 `(kvd 文本, 统计)`。
 ///
 /// 多个来源会被合并：`base.dict.yaml` 出词，`8105.dict.yaml` 出字，两份都要进同一张表。
-pub fn convert(sources: &[&str], table: &SyllableTable, opts: &ImportOptions) -> (String, ImportStats) {
+pub fn convert(
+    sources: &[&str],
+    table: &SyllableTable,
+    opts: &ImportOptions,
+) -> (String, ImportStats) {
     let mut stats = ImportStats::default();
     // (词, 归一后的音节串) → 累计权重
     let mut merged: HashMap<(String, String), f32> = HashMap::new();
@@ -164,8 +168,8 @@ pub fn convert(sources: &[&str], table: &SyllableTable, opts: &ImportOptions) ->
     // 权重降序、同权重按词排：输出稳定，git diff 才有意义
     rows.sort_by(|a, b| {
         b.1.total_cmp(&a.1)
-            .then_with(|| a.0 .1.cmp(&b.0 .1))
-            .then_with(|| a.0 .0.cmp(&b.0 .0))
+            .then_with(|| a.0.1.cmp(&b.0.1))
+            .then_with(|| a.0.0.cmp(&b.0.0))
     });
 
     let mut out = String::with_capacity(rows.len() * 34);
@@ -273,7 +277,10 @@ sort: by_weight
             .filter(|l| !l.starts_with('#'))
             .filter_map(|l| l.rsplit('\t').next().and_then(|w| w.parse().ok()))
             .collect();
-        assert!(weights.windows(2).all(|w| w[0] >= w[1]), "必须降序: {weights:?}");
+        assert!(
+            weights.windows(2).all(|w| w[0] >= w[1]),
+            "必须降序: {weights:?}"
+        );
     }
 
     #[test]

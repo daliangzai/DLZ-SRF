@@ -201,7 +201,10 @@ mod tests {
         assert_eq!(c.build_date, Some(20160521));
         assert_eq!(c.file_len, 440_140);
         assert!(c.len_is_consistent(), "载荷长度应与文件大小吻合");
-        assert_eq!(c.payload_len as u64 + 440_140 - c.payload_len as u64, c.file_len);
+        assert_eq!(
+            c.payload_len as u64 + 440_140 - c.payload_len as u64,
+            c.file_len
+        );
     }
 
     #[test]
@@ -217,7 +220,10 @@ mod tests {
         let c = SogouContainer::probe(&fx("system/sgim_gd_bigram.bin")).unwrap();
         assert_eq!(c.kind, ContainerKind::SystemBigram);
         assert_eq!(c.file_len, 10_777_984);
-        assert_eq!(c.payload_len, 10_777_984, "系统 bigram 的载荷长度等于文件大小");
+        assert_eq!(
+            c.payload_len, 10_777_984,
+            "系统 bigram 的载荷长度等于文件大小"
+        );
         assert_eq!(c.build_date, Some(20160705));
     }
 
@@ -243,8 +249,14 @@ mod tests {
         for (file, expected) in [
             ("user/sgim_gd_usr.bin", ContainerKind::UserWords),
             ("user/sgim_gd_usrbg.bin", ContainerKind::UserBigram),
-            ("user/sgim_gd_usr_a_bigram.bin", ContainerKind::UserAlphaBigram),
-            ("user/sgim_gd_usr_dca_bigram.bin", ContainerKind::UserDomainBigram),
+            (
+                "user/sgim_gd_usr_a_bigram.bin",
+                ContainerKind::UserAlphaBigram,
+            ),
+            (
+                "user/sgim_gd_usr_dca_bigram.bin",
+                ContainerKind::UserDomainBigram,
+            ),
             ("user/sgim_gd_bhusr.bin", ContainerKind::UserBigramHash),
             ("system/sgim_gd_bigram.bin", ContainerKind::SystemBigram),
             ("system/sgim_sys.bin", ContainerKind::SystemDict),

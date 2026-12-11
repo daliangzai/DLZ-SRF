@@ -86,7 +86,11 @@ mod tests {
     fn parses_sogou_style_rules() {
         let ini = IniFile::parse("[Fuzzy]\nzh=z\nch=c\n\n; 注释\n[Other]\nk = v \n");
         assert_eq!(ini.get("Fuzzy", "zh"), Some("z"));
-        assert_eq!(ini.get("fuzzy", "CH"), Some("c"), "节名与键名都应大小写不敏感");
+        assert_eq!(
+            ini.get("fuzzy", "CH"),
+            Some("c"),
+            "节名与键名都应大小写不敏感"
+        );
         assert_eq!(ini.get("Other", "k"), Some("v"), "值两侧空白应裁掉");
         assert_eq!(ini.pairs("Fuzzy").len(), 2);
     }

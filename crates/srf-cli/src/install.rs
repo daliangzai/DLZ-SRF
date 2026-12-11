@@ -1,0 +1,240 @@
+//! 安装、卸载、状态检查。
+//!
+//! 安装做两件事：把 `srf.exe`、TIP 的 DLL、词库复制到 `%LOCALAPPDATA%\DLZ-SRF`，
+//! 再让 `regsvr32` 调 TIP 的 `DllRegisterServer` 写注册表。后者要管理员权限，
+//! 没提权时用 `runas` 拉起一个提权的 regsvr32，然后轮询注册表确认结果。
+//!
+//! 先复制再注册：注册表里记的是安装目录里的 DLL，开发目录随时可以删。
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, bail};
+use srf_config::Settings;
+use windows::Win32::Foundation::MAX_PATH;
+use windows::Win32::System::Registry::{
+    HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_READ, REG_SZ, RegCloseKey, RegOpenKeyExW,
+    RegQueryValueExW,
+};
+use windows::Win32::UI::Shell::{IsUserAnAdmin, ShellExecuteW};
+use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
+use windows::core::{PCWSTR, w};
+
+/// `%LOCALAPPDATA%\DLZ-SRF`
+pub fn install_dir() -> PathBuf {
+    Settings::default_path()
+        .parent()
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+pub fn dll_path() -> PathBuf {
+    install_dir().join("bin").join("srf-tip.dll")
+}
+
+/// 复制文件。词库只在缺失或大小不同的时候覆盖，16 MB 每次都拷太浪费。
+pub fn stage(dict: &Path) -> Result<()> {
+    let exe = std::env::current_exe().context("找不到当前可执行文件")?;
+    let src_dir = exe.parent().context("可执行文件没有父目录")?.to_path_buf();
+    let dir = install_dir();
+    fs::create_dir_all(dir.join("bin"))
+        .with_context(|| format!("创建 {}", dir.join("bin").display()))?;
+    fs::create_dir_all(dir.join("data")).context("创建词库目录")?;
+
+    let dst_exe = dir.join("bin").join("srf.exe");
+    if !same_path(&exe, &dst_exe) {
+        fs::copy(&exe, &dst_exe).context("复制 srf.exe")?;
+    }
+
+    let src_dll = src_dir.join("srf_tip.dll");
+    if !src_dll.is_file() {
+        bail!(
+            "找不到 {}。先 cargo build -p srf-tip，或从已经构建好的目录运行 install。",
+            src_dll.display()
+        );
+    }
+    let dst_dll = dll_path();
+    fs::copy(&src_dll, &dst_dll).context("复制 TIP DLL")?;
+
+    if dict.is_file() {
+        let dst_dict = dir.join("data").join("lexicon.txt");
+        let needs_copy = match (fs::metadata(&dst_dict), fs::metadata(dict)) {
+            (Ok(a), Ok(b)) => a.len() != b.len(),
+            _ => true,
+        };
+        if needs_copy {
+            fs::copy(dict, &dst_dict).context("复制词库")?;
+        }
+    }
+
+    println!("文件已复制到 {}", dir.display());
+    Ok(())
+}
+
+/// 调 regsvr32 注册。需要提权时会弹 UAC。
+pub fn register() -> Result<()> {
+    let dll = dll_path();
+    if !dll.is_file() {
+        bail!("{} 不存在，先运行 srf install 复制文件", dll.display());
+    }
+    run_regsvr32(&dll, false)?;
+    // 提权的 regsvr32 是异步启动的，轮询到注册表出现为止
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while Instant::now() < deadline {
+        if let Some(value) = registered_path() {
+            println!("已注册：{value}");
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    bail!(
+        "注册没有生效。可以手动用管理员权限运行：regsvr32 \"{}\"",
+        dll.display()
+    )
+}
+
+/// 反注册并删掉安装的文件。配置和用户词库保留。
+pub fn unregister(keep_files: bool) -> Result<()> {
+    let dll = dll_path();
+    if dll.is_file() {
+        run_regsvr32(&dll, true)?;
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while Instant::now() < deadline {
+            if registered_path().is_none() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(250));
+        }
+    }
+    if !keep_files {
+        let dir = install_dir();
+        let me = std::env::current_exe().ok();
+        for file in [
+            dir.join("bin").join("srf-tip.dll"),
+            dir.join("bin").join("srf.exe"),
+            dir.join("data").join("lexicon.txt"),
+        ] {
+            if Some(&file) == me.as_ref() {
+                continue;
+            }
+            let _ = fs::remove_file(file);
+        }
+        println!(
+            "已删除安装文件，配置保留在 {}",
+            dir.join("config.toml").display()
+        );
+    }
+    Ok(())
+}
+
+/// 打印当前状态：文件、注册表、引擎。
+pub fn status() -> Result<()> {
+    let dir = install_dir();
+    println!("安装目录：{}", dir.display());
+    println!("TIP DLL ：{}", dll_path().display());
+    println!(
+        "词库    ：{}",
+        dir.join("data").join("lexicon.txt").display()
+    );
+    match registered_path() {
+        Some(path) => println!("注册表  ：已注册 → {path}"),
+        None => println!("注册表  ：未注册（运行 srf install）"),
+    }
+    match srf_ipc::shm::Channel::connect() {
+        Ok(_) => println!("引擎进程：在运行"),
+        Err(_) => println!("引擎进程：未启动（切到输入法后会自动拉起）"),
+    }
+    Ok(())
+}
+
+fn same_path(a: &Path, b: &Path) -> bool {
+    match (a.canonicalize(), b.canonicalize()) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
+}
+
+fn run_regsvr32(dll: &Path, unregister: bool) -> Result<()> {
+    let args = if unregister {
+        format!("/u /s \"{}\"", dll.display())
+    } else {
+        format!("/s \"{}\"", dll.display())
+    };
+    if unsafe { IsUserAnAdmin() }.as_bool() {
+        let mut cmd = std::process::Command::new("regsvr32");
+        if unregister {
+            cmd.arg("/u");
+        }
+        let status = cmd
+            .arg("/s")
+            .arg(dll)
+            .status()
+            .context("启动 regsvr32 失败")?;
+        if !status.success() && !unregister {
+            bail!("regsvr32 返回 {status}，注册失败");
+        }
+        return Ok(());
+    }
+
+    // 没提权：用 runas 拉起提权的 regsvr32，结果靠注册表确认
+    let verb = w!("runas");
+    let file = w!("regsvr32.exe");
+    let params: Vec<u16> = args.encode_utf16().chain(std::iter::once(0)).collect();
+    let result = unsafe {
+        ShellExecuteW(
+            None,
+            verb,
+            file,
+            PCWSTR(params.as_ptr()),
+            PCWSTR::null(),
+            SW_HIDE,
+        )
+    };
+    // ShellExecuteW 返回 <= 32 表示失败
+    if result.0 as isize <= 32 {
+        bail!("无法提权运行 regsvr32（错误码 {}）", result.0 as isize);
+    }
+    Ok(())
+}
+
+/// 从 HKCU 读回注册的 DLL 路径。
+fn registered_path() -> Option<String> {
+    unsafe {
+        let mut key = HKEY::default();
+        let path = format!(
+            r"Software\Classes\CLSID\{}\InprocServer32",
+            srf_tip::clsid_string()
+        );
+        let path_w: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
+        if RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            PCWSTR(path_w.as_ptr()),
+            None,
+            KEY_QUERY_VALUE | KEY_READ,
+            &mut key,
+        )
+        .0 != 0
+        {
+            return None;
+        }
+        let mut buf = [0u16; MAX_PATH as usize];
+        let mut len = (buf.len() * 2) as u32;
+        let mut kind = REG_SZ;
+        let r = RegQueryValueExW(
+            key,
+            PCWSTR::null(),
+            None,
+            Some(&mut kind),
+            Some(buf.as_mut_ptr() as *mut u8),
+            Some(&mut len),
+        );
+        let _ = RegCloseKey(key);
+        if r.0 != 0 {
+            return None;
+        }
+        let n = (len as usize / 2).min(buf.len());
+        let text = String::from_utf16_lossy(&buf[..n]);
+        Some(text.trim_end_matches('\0').to_string())
+    }
+}

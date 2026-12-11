@@ -6,7 +6,7 @@
 //! 状态只有四个：输入串、候选列表、当前页、上次上屏的词。所有按键都归约成
 //! [`Key`]，处理结果告诉调用方"该刷新候选"还是"该上屏"。
 
-use crate::{Candidate, Engine};
+use crate::Candidate;
 
 /// 输入法认为的一个键。TIP 负责把虚拟键码翻译成它。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -31,6 +31,17 @@ pub enum Key {
     Down,
 }
 
+/// 候选来源。会话只依赖这个接口，引擎本体和跨进程客户端都能接上。
+///
+/// 这样同一套交互逻辑（选词、翻页、退格、上屏）在命令行、候选窗、TIP 里跑的是同一份代码，
+/// 测一次就够；TIP 那边换成走共享内存的实现即可。
+pub trait CandidateSource {
+    /// 给定输入串，返回候选。
+    fn candidates(&self, input: &str, limit: usize) -> Vec<Candidate>;
+
+    /// 记录一次上屏。跨进程实现可以发一条异步消息，也可以先不实现。
+    fn observe(&mut self, text: &str, previous: Option<&str>);
+}
 /// 一次按键的结果。
 #[derive(Debug, Clone, PartialEq)]
 pub enum Outcome {
@@ -107,17 +118,17 @@ impl Session {
         self.last_committed.as_deref()
     }
 
-    /// 按键入口。`engine` 用来重新算候选、记录学习。
-    pub fn handle(&mut self, key: Key, engine: &mut Engine) -> Outcome {
+    /// 按键入口。`source` 提供候选并接收学习记录。
+    pub fn handle(&mut self, key: Key, source: &mut dyn CandidateSource) -> Outcome {
         match key {
-            Key::Char(c) => self.insert_char(c, engine),
-            Key::Backspace => self.backspace(engine),
-            Key::Space => self.select_index(0, engine),
+            Key::Char(c) => self.insert_char(c, source),
+            Key::Backspace => self.backspace(source),
+            Key::Space => self.select_index(0, source),
             Key::Digit(n) if (1..=9).contains(&n) => {
                 // 数字键必须真的选中了候选才上屏，否则它就是一个普通的数字
                 let idx = (n - 1) as usize;
                 if idx < self.page_candidates().len() {
-                    self.select_index(idx, engine)
+                    self.select_index(idx, source)
                 } else {
                     Outcome::PassThrough
                 }
@@ -126,7 +137,7 @@ impl Session {
                 // 0 = 第 10 个候选，没有就交还应用
                 let idx = 9;
                 if n == 0 && idx < self.page_candidates().len() {
-                    self.select_index(idx, engine)
+                    self.select_index(idx, source)
                 } else {
                     Outcome::PassThrough
                 }
@@ -170,17 +181,27 @@ impl Session {
         }
     }
 
+    /// 上屏当前页里的第 `idx` 个候选。点击候选窗时用。
+    pub fn commit_candidate(&mut self, idx: usize, source: &mut dyn CandidateSource) -> Outcome {
+        self.select_index(idx, source)
+    }
+
+    /// 取消本次输入（焦点切走时用），不上屏也不留候选。
+    pub fn cancel(&mut self) {
+        self.reset();
+    }
+
     /// 直接上屏一段外部文字（标点、符号、快捷短语）。
-    pub fn commit_text(&mut self, text: &str, engine: &mut Engine) -> Outcome {
+    pub fn commit_text(&mut self, text: &str, source: &mut dyn CandidateSource) -> Outcome {
         self.reset();
         if text.is_empty() {
             return Outcome::Cancelled;
         }
-        self.record(text, engine);
+        self.record(text, source);
         Outcome::Commit(text.to_string())
     }
 
-    fn insert_char(&mut self, c: char, engine: &mut Engine) -> Outcome {
+    fn insert_char(&mut self, c: char, source: &mut dyn CandidateSource) -> Outcome {
         // 中文输入只吃字母和分隔符；数字、标点出现时，如果已有输入就先上屏再处理
         let accepted = c.is_ascii_alphabetic() || c == '\'';
         if !accepted {
@@ -188,17 +209,17 @@ impl Session {
                 return Outcome::PassThrough;
             }
             // 有输入时按空格/标点：先上屏当前首选，再把按键交还应用
-            return self.select_index(0, engine);
+            return self.select_index(0, source);
         }
         if self.input.len() >= crate::MAX_INPUT {
             return Outcome::PassThrough;
         }
         self.input.push(c.to_ascii_lowercase());
-        self.refresh(engine);
+        self.refresh(source);
         Outcome::Updated
     }
 
-    fn backspace(&mut self, engine: &mut Engine) -> Outcome {
+    fn backspace(&mut self, source: &mut dyn CandidateSource) -> Outcome {
         if self.input.pop().is_none() {
             return Outcome::PassThrough;
         }
@@ -207,11 +228,11 @@ impl Session {
             self.page = 0;
             return Outcome::Cancelled;
         }
-        self.refresh(engine);
+        self.refresh(source);
         Outcome::Updated
     }
 
-    fn select_index(&mut self, idx: usize, engine: &mut Engine) -> Outcome {
+    fn select_index(&mut self, idx: usize, source: &mut dyn CandidateSource) -> Outcome {
         let Some(cand) = self.page_candidates().get(idx).cloned() else {
             return if self.input.is_empty() {
                 Outcome::PassThrough
@@ -223,17 +244,17 @@ impl Session {
             };
         };
         self.reset();
-        self.record(&cand.text, engine);
+        self.record(&cand.text, source);
         Outcome::Commit(cand.text)
     }
 
-    fn record(&mut self, text: &str, engine: &mut Engine) {
-        engine.observe(text, self.last_committed.as_deref());
+    fn record(&mut self, text: &str, source: &mut dyn CandidateSource) {
+        source.observe(text, self.last_committed.as_deref());
         self.last_committed = Some(text.to_string());
     }
 
-    fn refresh(&mut self, engine: &Engine) {
-        self.candidates = engine.candidates(&self.input, PAGE_CANDIDATE_LIMIT);
+    fn refresh(&mut self, source: &dyn CandidateSource) {
+        self.candidates = source.candidates(&self.input, PAGE_CANDIDATE_LIMIT);
         self.page = 0;
     }
 
@@ -251,10 +272,21 @@ const PAGE_CANDIDATE_LIMIT: usize = 27;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Engine;
     use crate::learning::Learning;
     use crate::lexicon::{Bigram, Lexicon};
     use crate::syllable::SyllableTable;
     use srf_config::Engine as EngineConfig;
+
+    impl CandidateSource for Engine {
+        fn candidates(&self, input: &str, limit: usize) -> Vec<Candidate> {
+            Engine::candidates(self, input, limit)
+        }
+
+        fn observe(&mut self, text: &str, previous: Option<&str>) {
+            Engine::observe(self, text, previous);
+        }
+    }
 
     fn engine() -> Engine {
         let table = SyllableTable::new(&[]);
@@ -270,7 +302,13 @@ mod tests {
         lex.insert("匿", &["ni"], 5.0, &table);
         lex.insert("妮", &["ni"], 4.0, &table);
         lex.insert("倪", &["ni"], 3.0, &table);
-        Engine::new(table, lex, Bigram::new(), Learning::new(), EngineConfig::default())
+        Engine::new(
+            table,
+            lex,
+            Bigram::new(),
+            Learning::new(),
+            EngineConfig::default(),
+        )
     }
 
     fn type_str(s: &str, sess: &mut Session, eng: &mut Engine) -> Outcome {
@@ -288,7 +326,10 @@ mod tests {
         assert_eq!(type_str("nihao", &mut sess, &mut eng), Outcome::Updated);
         assert_eq!(sess.input(), "nihao");
         assert_eq!(sess.candidates()[0].text, "你好");
-        assert_eq!(sess.handle(Key::Space, &mut eng), Outcome::Commit("你好".into()));
+        assert_eq!(
+            sess.handle(Key::Space, &mut eng),
+            Outcome::Commit("你好".into())
+        );
         assert!(!sess.is_active(), "上屏后输入串要清空");
     }
 
@@ -342,7 +383,10 @@ mod tests {
         let mut eng = engine();
         let mut sess = Session::new(9);
         type_str("nihao", &mut sess, &mut eng);
-        assert_eq!(sess.handle(Key::Enter, &mut eng), Outcome::Commit("nihao".into()));
+        assert_eq!(
+            sess.handle(Key::Enter, &mut eng),
+            Outcome::Commit("nihao".into())
+        );
     }
 
     #[test]
@@ -363,7 +407,11 @@ mod tests {
         let mut sess = Session::new(3);
         type_str("ni", &mut sess, &mut eng);
         assert_eq!(sess.page_count(), sess.candidates().len().div_ceil(3));
-        assert_eq!(sess.handle(Key::PageUp, &mut eng), Outcome::PassThrough, "第一页不能再往前");
+        assert_eq!(
+            sess.handle(Key::PageUp, &mut eng),
+            Outcome::PassThrough,
+            "第一页不能再往前"
+        );
         if sess.page_count() > 1 {
             assert_eq!(sess.handle(Key::PageDown, &mut eng), Outcome::Updated);
             assert_eq!(sess.page(), 1);
@@ -415,6 +463,3 @@ mod tests {
         assert_eq!(sess.input(), "ni");
     }
 }
-
-
-

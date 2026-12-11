@@ -67,6 +67,19 @@ impl CandidateKind {
             Self::Plugin => 6,
         }
     }
+
+    /// `code` 的逆映射。未知编号按普通词处理，旧引擎发来的多余编号也不会崩。
+    pub fn from_code(code: u8) -> Self {
+        match code {
+            1 => Self::Phrase,
+            2 => Self::User,
+            3 => Self::English,
+            4 => Self::Punct,
+            5 => Self::Cloud,
+            6 => Self::Plugin,
+            _ => Self::Word,
+        }
+    }
 }
 
 /// 一个候选。
@@ -377,7 +390,10 @@ mod tests {
         assert_eq!(c[0].text, "你好", "整词权重最高应排第一: {c:?}");
         assert_eq!(c[0].kind, CandidateKind::Word);
         // 单字组合也应出现在候选里
-        assert!(c.iter().any(|x| x.text == "你" || x.text == "好" || x.text == "你耗"));
+        assert!(
+            c.iter()
+                .any(|x| x.text == "你" || x.text == "好" || x.text == "你耗")
+        );
     }
 
     #[test]
@@ -459,7 +475,13 @@ mod tests {
         let mut lex = Lexicon::new();
         lex.insert("暗号", &["an", "hao"], 10.0, &table);
         lex.mark_user(0);
-        let e = Engine::new(table, lex, Bigram::new(), Learning::new(), EngineConfig::default());
+        let e = Engine::new(
+            table,
+            lex,
+            Bigram::new(),
+            Learning::new(),
+            EngineConfig::default(),
+        );
         let c = e.candidates("anhao", 9);
         assert_eq!(c[0].kind, CandidateKind::User);
     }

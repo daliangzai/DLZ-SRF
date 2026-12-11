@@ -281,7 +281,12 @@ unsafe extern "system" {
         size: usize,
     ) -> *mut std::ffi::c_void;
     fn UnmapViewOfFile(base: *const std::ffi::c_void) -> i32;
-    fn CreateEventW(attributes: *const std::ffi::c_void, manual: i32, initial: i32, name: *const u16) -> HANDLE;
+    fn CreateEventW(
+        attributes: *const std::ffi::c_void,
+        manual: i32,
+        initial: i32,
+        name: *const u16,
+    ) -> HANDLE;
     fn OpenEventW(access: u32, inherit: i32, name: *const u16) -> HANDLE;
     fn SetEvent(event: HANDLE) -> i32;
     fn WaitForSingleObject(handle: HANDLE, millis: u32) -> u32;
@@ -290,7 +295,14 @@ unsafe extern "system" {
 
 fn create_event(name: &str, manual: bool, initial: bool) -> io::Result<HANDLE> {
     let name = wide(name);
-    let h = unsafe { CreateEventW(std::ptr::null(), manual as i32, initial as i32, name.as_ptr()) };
+    let h = unsafe {
+        CreateEventW(
+            std::ptr::null(),
+            manual as i32,
+            initial as i32,
+            name.as_ptr(),
+        )
+    };
     if h.is_null() {
         return Err(io::Error::last_os_error());
     }
@@ -375,7 +387,10 @@ mod tests {
         let client = Channel::create_in(&ns("timeout")).expect("创建映射");
         let started = std::time::Instant::now();
         assert!(client.wait_response(1, 30).is_none());
-        assert!(started.elapsed().as_millis() >= 25, "应真的等待而不是立刻返回");
+        assert!(
+            started.elapsed().as_millis() >= 25,
+            "应真的等待而不是立刻返回"
+        );
     }
 
     #[test]
@@ -386,5 +401,3 @@ mod tests {
         assert!(h.is_null(), "不存在的映射必须返回 NULL");
     }
 }
-
-

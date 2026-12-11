@@ -22,6 +22,8 @@ srf-config = { path = "crates/srf-config" }
 srf-data = { path = "crates/srf-data" }
 srf-engine = { path = "crates/srf-engine" }
 srf-ipc = { path = "crates/srf-ipc" }
+srf-ui = { path = "crates/srf-ui" }
+srf-tip = { path = "crates/srf-tip" }
 
 anyhow = "1.0.105"
 thiserror = "2.0.21"
@@ -54,3 +56,4 @@ panic = "unwind"
 [profile.dev]
 opt-level = 1
 debug = 1
+

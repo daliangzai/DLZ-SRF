@@ -76,7 +76,13 @@ impl Lexicon {
     }
 
     /// 加一个词。音节必须是音节表里的合法音节，否则丢弃并计数。
-    pub fn insert(&mut self, text: &str, syllables: &[&str], weight: f32, table: &SyllableTable) -> bool {
+    pub fn insert(
+        &mut self,
+        text: &str,
+        syllables: &[&str],
+        weight: f32,
+        table: &SyllableTable,
+    ) -> bool {
         if text.is_empty() || syllables.is_empty() {
             return false;
         }
@@ -91,10 +97,7 @@ impl Lexicon {
             }
         }
         let id = self.words.len() as u32;
-        let initials: String = syllables
-            .iter()
-            .filter_map(|s| s.chars().next())
-            .collect();
+        let initials: String = syllables.iter().filter_map(|s| s.chars().next()).collect();
 
         self.by_syllables.entry(syls.clone()).or_default().push(id);
         // 单字不建简拼索引：一个字母对应几百个字，查了也没意义
@@ -142,15 +145,12 @@ impl Lexicon {
                 continue;
             }
             let mut parts = line.split('\t');
-            let (Some(word), Some(syllables), weight) =
-                (parts.next(), parts.next(), parts.next())
+            let (Some(word), Some(syllables), weight) = (parts.next(), parts.next(), parts.next())
             else {
                 skipped += 1;
                 continue;
             };
-            let weight: f32 = weight
-                .and_then(|w| w.trim().parse().ok())
-                .unwrap_or(1.0);
+            let weight: f32 = weight.and_then(|w| w.trim().parse().ok()).unwrap_or(1.0);
             let syllables: Vec<&str> = syllables.split_whitespace().collect();
             if self.insert(word.trim(), &syllables, weight, table) {
                 added += 1;
@@ -161,7 +161,11 @@ impl Lexicon {
         (added, skipped)
     }
 
-    pub fn load_file(&mut self, path: &Path, table: &SyllableTable) -> std::io::Result<(usize, usize)> {
+    pub fn load_file(
+        &mut self,
+        path: &Path,
+        table: &SyllableTable,
+    ) -> std::io::Result<(usize, usize)> {
         let text = std::fs::read_to_string(path)?;
         Ok(self.load_str(&text, table))
     }
@@ -260,7 +264,8 @@ mod tests {
     fn parses_kvd_text() {
         let t = table();
         let mut lex = Lexicon::new();
-        let text = "# srf-lexicon v1\n你好\tni hao\t1200\n中国\tzhong guo\t980\n坏行\n坏词\tqq qq\t1\n";
+        let text =
+            "# srf-lexicon v1\n你好\tni hao\t1200\n中国\tzhong guo\t980\n坏行\n坏词\tqq qq\t1\n";
         let (added, skipped) = lex.load_str(text, &t);
         assert_eq!(added, 2);
         assert_eq!(skipped, 2);
