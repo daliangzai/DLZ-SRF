@@ -16,6 +16,8 @@
 | 配置模型（外观/引擎/云/词库/统计/热键）| 完成 |
 | 跨进程共享内存 IPC | 完成（0.3 ms 往返）|
 | TSF TIP（真正能装上打字）| 完成（安装脚本已就绪）|
+| 悬浮状态栏（右下角中/英 + 全/半，可点击切换）| 完成 |
+| 粘贴板输入面板（全局热键，给游戏用）| 完成（`Ctrl+Alt+Space`）|
 | 候选窗 | GDI 版本可用；wgpu + 模糊背景待做 |
 | 搜狗个人词库导入 | 未开始（容器头已识别，载荷是私有熵编码）|
 
@@ -28,6 +30,16 @@ pwsh -File scripts/uninstall.ps1   # 卸载
 
 装完 `Win+Space` 选「DLZ-SRF 中文输入法」。第一次切过去引擎要读词库和语言模型，
 约一秒半后出候选；这期间拼音照常进文档，只是没候选。
+
+游戏里面 TSF 进不去（独占全屏、DirectInput、反作弊），用粘贴板面板：
+
+```powershell
+"%LOCALAPPDATA%\DLZ-SRF\bin\srf.exe" panel   # 常驻，注册全局热键
+```
+
+按 `Ctrl+Alt+Space` 弹出面板，正常打拼音，回车把整段文字放进剪贴板，回游戏按
+`Ctrl+V`。热键在 `config.toml` 的 `[hotkeys] paste_panel` 里改；设置界面勾上
+「开机自启」会把这个常驻进程一起写进登录启动项。
 
 试打（不装也能跑，只走引擎不进系统）：
 
@@ -45,7 +57,8 @@ crates/
   srf-data/     搜狗本地数据解析（标点表、INI、容器头识别）、octagram 语言模型
   srf-engine/   音节表、词库、bigram、学习层、波束搜索、词库导入
   srf-ipc/      TIP ↔ 引擎的定长共享内存结构与命名事件通道
-  srf-ui/       候选窗（GDI，后续换独立 UI 进程 + wgpu）
+  srf-client/   引擎客户端：连接、自动重连、拉起进程，TIP 与面板共用
+  srf-ui/       候选窗、悬浮状态栏、设置窗、粘贴板面板（GDI）
   srf-tip/      TSF TIP：按键、组字编辑会话、中英文隔间、注册
   srf-cli/      srf 命令行：导入词库、试打、引擎 serve/probe、安装
 data/

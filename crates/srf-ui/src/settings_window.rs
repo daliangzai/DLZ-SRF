@@ -542,7 +542,10 @@ unsafe fn on_save(hwnd: HWND, state: &mut WindowState) {
         Ok(()) => {
             // 引擎在跑就让它退出，下次按键会用新配置重新拉起
             let restarted = srf_ipc::shm::request_shutdown();
-            apply_autostart(state.settings.app.autostart);
+            apply_autostart(
+                state.settings.app.autostart,
+                state.settings.hotkeys.paste_panel_enabled,
+            );
             let detail = if restarted {
                 "引擎会重启，下一次按键起生效。"
             } else {
@@ -575,15 +578,17 @@ unsafe fn on_save(hwnd: HWND, state: &mut WindowState) {
 /// 只写 HKCU，不需要管理员。引擎常驻（`--idle-exit 0`）意味着开机后第一次切到
 /// 输入法就能立刻出候选，不必等那 1 秒的词库加载。用 `reg.exe` 而不是 Registry API，
 /// 是因为这里一年执行两次，省下几十行 unsafe 更划算。
-fn apply_autostart(on: bool) {
+fn apply_autostart(on: bool, panel: bool) {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     const RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
     if !on {
-        let _ = std::process::Command::new("reg")
-            .args(["delete", RUN_KEY, "/v", "DLZ-SRF", "/f"])
-            .creation_flags(CREATE_NO_WINDOW)
-            .status();
+        for name in ["DLZ-SRF", "DLZ-SRF-Panel"] {
+            let _ = std::process::Command::new("reg")
+                .args(["delete", RUN_KEY, "/v", name, "/f"])
+                .creation_flags(CREATE_NO_WINDOW)
+                .status();
+        }
         return;
     }
     let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("srf.exe"));
@@ -602,6 +607,28 @@ fn apply_autostart(on: bool) {
         .arg("/f")
         .creation_flags(CREATE_NO_WINDOW)
         .status();
+
+    // 粘贴板面板是另一个进程：全局热键只能有一个主人，不能跟着某个宿主进程生死
+    let panel_value = format!("\"{}\" panel", exe.display());
+    if panel {
+        let _ = std::process::Command::new("reg")
+            .args(["add", RUN_KEY, "/v", "DLZ-SRF-Panel", "/t", "REG_SZ", "/d"])
+            .arg(&panel_value)
+            .arg("/f")
+            .creation_flags(CREATE_NO_WINDOW)
+            .status();
+        // 这次登录里已经开过机了：现在就把面板拉起来，不用等到下次登录。
+        // 已经有一份在跑时新进程会撞上单实例锁自己退出。
+        let _ = std::process::Command::new(&exe)
+            .arg("panel")
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn();
+    } else {
+        let _ = std::process::Command::new("reg")
+            .args(["delete", RUN_KEY, "/v", "DLZ-SRF-Panel", "/f"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .status();
+    }
 }
 
 unsafe fn on_open_config(state: &WindowState) {

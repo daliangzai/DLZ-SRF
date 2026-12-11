@@ -5,6 +5,7 @@ members = [
     "crates/srf-data",
     "crates/srf-engine",
     "crates/srf-ipc",
+    "crates/srf-client",
     "crates/srf-ui",
     "crates/srf-tip",
     "crates/srf-cli",
@@ -22,6 +23,7 @@ srf-config = { path = "crates/srf-config" }
 srf-data = { path = "crates/srf-data" }
 srf-engine = { path = "crates/srf-engine" }
 srf-ipc = { path = "crates/srf-ipc" }
+srf-client = { path = "crates/srf-client" }
 srf-ui = { path = "crates/srf-ui" }
 srf-tip = { path = "crates/srf-tip" }
 

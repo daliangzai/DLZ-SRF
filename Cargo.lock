@@ -538,6 +538,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "srf-client"
+version = "0.1.0"
+dependencies = [
+ "srf-engine",
+ "srf-ipc",
+ "windows",
+]
+
+[[package]]
 name = "srf-config"
 version = "0.1.0"
 dependencies = [
@@ -586,6 +595,7 @@ name = "srf-tip"
 version = "0.1.0"
 dependencies = [
  "bytemuck",
+ "srf-client",
  "srf-config",
  "srf-data",
  "srf-engine",
@@ -600,7 +610,9 @@ dependencies = [
 name = "srf-ui"
 version = "0.1.0"
 dependencies = [
+ "srf-client",
  "srf-config",
+ "srf-engine",
  "srf-ipc",
  "toml",
  "tracing",

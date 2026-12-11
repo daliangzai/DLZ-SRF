@@ -347,7 +347,12 @@ pub struct InstanceGuard {
 impl InstanceGuard {
     /// 尝试成为唯一实例。已有实例在跑时返回 `None`。
     pub fn try_acquire() -> Option<Self> {
-        let name = wide(&format!("{}.engine", namespace()));
+        Self::try_acquire_named("engine")
+    }
+
+    /// 按用途取锁。引擎与粘贴板面板各用一把，互不影响。
+    pub fn try_acquire_named(role: &str) -> Option<Self> {
+        let name = wide(&format!("{}.{role}", namespace()));
         let mutex = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
         if mutex.is_null() {
             return None;

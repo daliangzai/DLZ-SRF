@@ -466,7 +466,7 @@ unsafe fn state_of(hwnd: HWND) -> *mut WindowState {
     unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut WindowState }
 }
 
-unsafe fn create_font(size: i32, family: &[u16]) -> HFONT {
+pub(crate) unsafe fn create_font(size: i32, family: &[u16]) -> HFONT {
     unsafe {
         CreateFontW(
             -size,
@@ -487,12 +487,12 @@ unsafe fn create_font(size: i32, family: &[u16]) -> HFONT {
     }
 }
 
-fn colorref(c: Color) -> COLORREF {
+pub(crate) fn colorref(c: Color) -> COLORREF {
     COLORREF((c.r as u32) | ((c.g as u32) << 8) | ((c.b as u32) << 16))
 }
 
 /// 把带 alpha 的颜色压到一个假定底色上，得到 GDI 能画的不透明颜色。
-fn blend_over(c: Color, base: u8) -> Color {
+pub(crate) fn blend_over(c: Color, base: u8) -> Color {
     let a = c.a.clamp(0.0, 1.0);
     let mix = |v: u8| ((v as f32 * a) + (base as f32 * (1.0 - a))).round() as u8;
     Color::rgb(mix(c.r), mix(c.g), mix(c.b))
@@ -500,7 +500,7 @@ fn blend_over(c: Color, base: u8) -> Color {
 
 /// 读系统深浅色。结果缓存 3 秒：这个值只在用户手动切换主题时变，
 /// 而每次按键都要用它算配色，每键两次开注册表太贵。
-fn system_dark() -> bool {
+pub(crate) fn system_dark() -> bool {
     static CACHE: OnceLock<Mutex<(i64, bool)>> = OnceLock::new();
     let cache = CACHE.get_or_init(|| Mutex::new((0, false)));
     let now = std::time::SystemTime::now()

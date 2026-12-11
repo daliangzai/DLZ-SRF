@@ -63,6 +63,32 @@ fn on_pick(index: usize) {
     });
 }
 
+/// 左键点悬浮状态栏：0 号格切中英文，1 号格切全半角。
+///
+/// 和中英文的 Shift 单击、全角的 Shift+Space 走同一套方法，副作用（撤组字、
+/// 藏候选窗、刷新状态栏）只有一处实现。
+fn on_status_toggle(cell: u32) {
+    CURRENT.with(|slot| {
+        if let Some(shared) = slot.borrow().as_ref()
+            && let Ok(mut st) = shared.try_borrow_mut()
+        {
+            if cell == 0 {
+                st.toggle_open();
+                crate::log::log(format!(
+                    "点状态栏切换 → {}",
+                    if st.open { "中文" } else { "英文" }
+                ));
+            } else {
+                st.toggle_full_width();
+                crate::log::log(format!(
+                    "点状态栏切换 → {}",
+                    if st.full_width { "全角" } else { "半角" }
+                ));
+            }
+        }
+    });
+}
+
 /// 文本服务本体。
 #[implement(ITfTextInputProcessor, ITfTextInputProcessorEx, Agile = false)]
 pub struct TextService {
@@ -77,6 +103,8 @@ impl TextService {
     }
 
     fn activate(&self, ptim: Ref<ITfThreadMgr>, tid: u32) -> Result<()> {
+        // 引擎客户端的日志接到 TIP 的文件日志上：引擎拉不起来时那几行是唯一线索
+        crate::source::install_logger();
         // 带上 DLL 路径：同一台机器上装过好几版，只有路径能说明宿主加载的是哪一版
         log::log(format!(
             "ActivateEx 进入 tid={tid} 模块={}",
@@ -146,6 +174,7 @@ impl TextService {
 
         CURRENT.with(|slot| *slot.borrow_mut() = Some(self.state.clone()));
         srf_ui::set_pick_handler(Some(on_pick));
+        srf_ui::set_toggle_handler(Some(on_status_toggle));
 
         // 组字被应用终止、文档焦点切换：两个被动通知，只用来同步内存状态
         {
@@ -173,6 +202,10 @@ impl TextService {
         // 提前把引擎拉起来，等用户真正开始打字时词库已经读完
         let engine = self.state.borrow().engine.clone();
         engine.ensure();
+
+        // 状态栏开着就摆出来。这时中英文与全半角都已就绪，先画对再显示，
+        // 不会出现"先闪一下中文再变英文"。
+        self.state.borrow_mut().sync_status_bar();
         Ok(())
     }
 
@@ -205,9 +238,11 @@ impl TextService {
         st.session.cancel();
         st.composition = None;
         st.caret = None;
+        st.hide_status_bar();
         drop(st);
         CURRENT.with(|slot| *slot.borrow_mut() = None);
         srf_ui::set_pick_handler(None);
+        srf_ui::set_toggle_handler(None);
         Ok(())
     }
 }

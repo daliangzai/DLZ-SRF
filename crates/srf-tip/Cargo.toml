@@ -12,6 +12,7 @@ crate-type = ["cdylib", "rlib"]
 srf-config.workspace = true
 srf-engine.workspace = true
 srf-ipc.workspace = true
+srf-client.workspace = true
 srf-ui.workspace = true
 srf-data.workspace = true
 tracing.workspace = true

@@ -109,6 +109,12 @@ enum Command {
     Status,
     /// 打开设置界面（原生窗口，改完保存即生效）
     Settings,
+    /// 常驻运行粘贴板面板：注册全局热键，给游戏等 TSF 进不去的地方用
+    Panel {
+        /// 安装目录（找 `bin\srf.exe` 和 `data\lexicon.txt`）。省略时按配置路径推断
+        #[arg(long)]
+        dir: Option<PathBuf>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -191,6 +197,42 @@ fn main() -> Result<()> {
         Command::Uninstall { keep_files } => uninstall(keep_files),
         Command::Status => install::status(),
         Command::Settings => srf_ui::settings_window::show().context("设置窗口启动失败"),
+        Command::Panel { dir } => panel(dir),
+    }
+}
+
+/// 常驻面板。单实例守护放在这里：注册热键失败时用户按不出面板，
+/// 再开一个进程也不会成功，反而会在屏幕上叠出两块。
+fn panel(dir: Option<PathBuf>) -> Result<()> {
+    hide_console();
+    let Some(_guard) = srf_ipc::shm::InstanceGuard::try_acquire_named("panel") else {
+        eprintln!("已经有一个面板进程在跑");
+        return Ok(());
+    };
+    let install_dir = dir.unwrap_or_else(|| {
+        srf_config::Settings::default_path()
+            .parent()
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("."))
+    });
+    srf_ui::panel_host::run(install_dir).context("面板宿主启动失败")
+}
+
+/// 把控制台窗口藏起来。
+///
+/// 自启和热键守护都由系统拉起，控制台是黑框一闪。设 `SRF_KEEP_CONSOLE=1`
+/// 可以在调试时保留窗口（重定向到文件时本来也不受影响）。
+fn hide_console() {
+    use windows::Win32::System::Console::GetConsoleWindow;
+    use windows::Win32::UI::WindowsAndMessaging::{SW_HIDE, ShowWindow};
+    if std::env::var_os("SRF_KEEP_CONSOLE").is_some() {
+        return;
+    }
+    unsafe {
+        let hwnd = GetConsoleWindow();
+        if !hwnd.is_invalid() {
+            let _ = ShowWindow(hwnd, SW_HIDE);
+        }
     }
 }
 
@@ -413,6 +455,9 @@ fn find_grammar(dict: &Path) -> Option<PathBuf> {
 fn serve(dict: &Path, idle_exit: u64, max_requests: u64) -> Result<()> {
     use srf_ipc::shm::{Channel, InstanceGuard};
     use srf_ipc::{Op, Response};
+
+    // 由系统自启拉起时不带窗口：输入法后台进程弹个黑框比什么都扎眼
+    hide_console();
 
     // 先抢单实例锁，再读词库：同时被几个宿主进程拉起时，只留一个，
     // 其余立刻退出，省下这几百毫秒和 147 MB

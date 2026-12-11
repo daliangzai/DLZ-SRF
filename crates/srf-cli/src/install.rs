@@ -123,6 +123,12 @@ pub fn register() -> Result<()> {
     while Instant::now() < deadline {
         if let Some(value) = registered_path() {
             println!("已注册：{value}");
+            // regsvr32 走 DllRegisterServer 时 HKCU 的「当前用户启用」那一项
+            // 会被清掉（注册过程内部先撤后建，最后留下的空壳）。缺了它，
+            // 输入法在语言列表里正常、Win+Space 也切得过去，但按键全部原样
+            // 落进应用变成英文字母——很难往注册表上想。所以注册完立刻补回。
+            ensure_user_enabled(&dll)?;
+            println!("已写回当前用户的启用标记");
             return Ok(());
         }
         std::thread::sleep(Duration::from_millis(250));
@@ -195,6 +201,96 @@ pub fn status() -> Result<()> {
         Err(_) => println!("引擎进程：未启动（切到输入法后会自动拉起）"),
     }
     Ok(())
+}
+
+/// 写回「当前用户启用了这个输入法」。
+///
+/// `DllRegisterServer` 内部先 `UnregisterProfile` 再 `RegisterProfile`，
+/// 而 `ITfInputProcessorProfiles::EnableLanguageProfile` 在提权进程里只写 HKLM。
+/// 结果是 HKCU 下这条 profile 只剩空壳，`Enable` 没了。TSF 判断某个输入法
+/// 对本用户是否可用，读的正是这个值：缺了它，语言列表正常、Win+Space 也能
+/// 切过去，但按键全部原样进应用，看起来像「输入法没生效」。
+fn ensure_user_enabled(dll: &Path) -> Result<()> {
+    use windows::Win32::System::Registry::{
+        HKEY_CURRENT_USER, REG_DWORD, REG_OPTION_NON_VOLATILE, REG_SZ, RegCloseKey,
+        RegCreateKeyExW, RegSetValueExW,
+    };
+
+    let clsid = srf_tip::clsid_string();
+    let key = format!(
+        r"Software\Microsoft\CTF\TIP\{{{clsid}}}\LanguageProfile\0x00000804\{}",
+        guid_braced(srf_tip::GUID_PROFILE)
+    );
+    let wide: Vec<u16> = key.encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe {
+        let mut hkey = Default::default();
+        let rc = RegCreateKeyExW(
+            HKEY_CURRENT_USER,
+            windows::core::PCWSTR(wide.as_ptr()),
+            None,
+            None,
+            REG_OPTION_NON_VOLATILE,
+            windows::Win32::System::Registry::KEY_WRITE,
+            None,
+            &mut hkey,
+            None,
+        );
+        if rc.is_err() {
+            bail!("打开 HKCU 的 profile 键失败：{rc:?}");
+        }
+        let set = |name: &str, data: &[u8], kind| -> Result<()> {
+            let n: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+            let rc = RegSetValueExW(
+                hkey,
+                windows::core::PCWSTR(n.as_ptr()),
+                None,
+                kind,
+                Some(data),
+            );
+            if rc.is_err() {
+                bail!("写 {name} 失败：{rc:?}");
+            }
+            Ok(())
+        };
+        set("Enable", &1u32.to_le_bytes(), REG_DWORD)?;
+        set("IconIndex", &0u32.to_le_bytes(), REG_DWORD)?;
+        let desc: Vec<u16> = "DLZ-SRF 中文输入法"
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        set(
+            "Description",
+            bytemuck::cast_slice::<u16, u8>(&desc),
+            REG_SZ,
+        )?;
+        let icon: Vec<u16> = dll
+            .to_string_lossy()
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        set("IconFile", bytemuck::cast_slice::<u16, u8>(&icon), REG_SZ)?;
+        let _ = RegCloseKey(hkey);
+    }
+    Ok(())
+}
+
+/// `{XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX}`，注册表键名用。
+fn guid_braced(g: windows::core::GUID) -> String {
+    let u = g.to_u128();
+    format!(
+        "{{{:08X}-{:04X}-{:04X}-{:02X}{:02X}-{:02X}{:02X}{:02X}{:02X}{:02X}{:02X}}}",
+        (u >> 96) as u32,
+        (u >> 80) as u16,
+        (u >> 64) as u16,
+        (u >> 56) as u8,
+        (u >> 48) as u8,
+        (u >> 40) as u8,
+        (u >> 32) as u8,
+        (u >> 24) as u8,
+        (u >> 16) as u8,
+        (u >> 8) as u8,
+        u as u8
+    )
 }
 
 fn same_path(a: &Path, b: &Path) -> bool {
