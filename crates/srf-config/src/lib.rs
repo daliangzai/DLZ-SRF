@@ -204,6 +204,8 @@ pub struct Engine {
     pub enable_mixed_en: bool,
     /// 启用的双拼方案，空表示使用全拼。
     pub shuangpin: Option<String>,
+    /// 中文标点：中文状态下的 `,` `。` `；` 等直接出全角。搜狗默认开。
+    pub chinese_punct: bool,
 }
 
 impl Default for Engine {
@@ -232,6 +234,7 @@ impl Default for Engine {
             enable_auto_phrase: true,
             enable_mixed_en: true,
             shuangpin: None,
+            chinese_punct: true,
         }
     }
 }

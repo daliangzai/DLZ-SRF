@@ -58,9 +58,14 @@ impl ITfThreadMgrEventSink_Impl for DocumentSink_Impl {
 
     fn OnSetFocus(
         &self,
-        _focus: Ref<ITfDocumentMgr>,
+        focus: Ref<ITfDocumentMgr>,
         _previous: Ref<ITfDocumentMgr>,
     ) -> Result<()> {
+        crate::log::log(if focus.as_ref().is_some() {
+            "文档焦点 → 新文档"
+        } else {
+            "文档焦点 → 清空（离开输入框）"
+        });
         if let Ok(mut st) = self.state.try_borrow_mut() {
             st.reset_composition();
         }

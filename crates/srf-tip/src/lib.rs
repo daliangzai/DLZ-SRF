@@ -32,6 +32,7 @@ mod compartment;
 mod display;
 mod edit;
 mod keys;
+pub mod log;
 mod register;
 mod sinks;
 pub mod source;
@@ -76,7 +77,20 @@ impl TextService {
     }
 
     fn activate(&self, ptim: Ref<ITfThreadMgr>, tid: u32) -> Result<()> {
-        let tm = ptim.ok()?.clone();
+        // 带上 DLL 路径：同一台机器上装过好几版，只有路径能说明宿主加载的是哪一版
+        log::log(format!(
+            "ActivateEx 进入 tid={tid} 模块={}",
+            register::module_path()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| "?".into())
+        ));
+        let tm = match ptim.ok() {
+            Ok(tm) => tm.clone(),
+            Err(e) => {
+                log::log(format!("ActivateEx 拿不到线程管理器 {}", e.code()));
+                return Err(e);
+            }
+        };
         {
             let mut st = self.state.borrow_mut();
             st.thread_mgr = Some(tm.clone());
@@ -88,22 +102,34 @@ impl TextService {
             state: self.state.clone(),
         }
         .into();
-        let keystroke: ITfKeystrokeMgr = tm.cast()?;
-        unsafe { keystroke.AdviseKeyEventSink(tid, &sink, true)? };
+        let keystroke: ITfKeystrokeMgr = match tm.cast() {
+            Ok(k) => k,
+            Err(e) => {
+                log::log(format!("ActivateEx 转 ITfKeystrokeMgr 失败 {}", e.code()));
+                return Err(e);
+            }
+        };
+        let advised = unsafe { keystroke.AdviseKeyEventSink(tid, &sink, true) };
+        log::log_result("AdviseKeyEventSink", &advised);
+        advised?;
         self.state.borrow_mut().key_sink = Some(sink);
 
         // 中英文状态：没设置过就按打开处理，和搜狗一样默认中文
         let comp = compartment::thread_compartment(&tm);
-        if let Some(comp) = &comp {
-            match compartment::is_open(comp) {
-                Some(open) => self.state.borrow_mut().open = open,
-                None => compartment::set_open(comp, true),
+        match &comp {
+            Some(comp) => {
+                match compartment::is_open(comp) {
+                    Some(open) => self.state.borrow_mut().open = open,
+                    None => compartment::set_open(comp, true),
+                }
+                if let Some((_sink, cookie)) = compartment::advise(&tm, self.state.clone()) {
+                    let mut st = self.state.borrow_mut();
+                    st.compartment = Some(comp.clone());
+                    st.sink_cookie = Some(cookie);
+                }
+                log::log("中英文隔间已接上");
             }
-            if let Some((_sink, cookie)) = compartment::advise(&tm, self.state.clone()) {
-                let mut st = self.state.borrow_mut();
-                st.compartment = Some(comp.clone());
-                st.sink_cookie = Some(cookie);
-            }
+            None => log::log("拿不到中英文隔间（不影响打字）"),
         }
 
         CURRENT.with(|slot| *slot.borrow_mut() = Some(self.state.clone()));
@@ -115,12 +141,17 @@ impl TextService {
                 sinks::CompositionSink::new(self.state.clone()).into();
             let doc_sink: ITfThreadMgrEventSink =
                 sinks::DocumentSink::new(self.state.clone()).into();
-            if let Ok(source) = tm.cast::<ITfSource>()
-                && let Ok(cookie) =
-                    unsafe { source.AdviseSink(&ITfThreadMgrEventSink::IID, &doc_sink) }
-            {
-                let mut st = self.state.borrow_mut();
-                st.doc_cookie = Some(cookie);
+            match tm.cast::<ITfSource>() {
+                Ok(source) => match unsafe {
+                    source.AdviseSink(&ITfThreadMgrEventSink::IID, &doc_sink)
+                } {
+                    Ok(cookie) => {
+                        let mut st = self.state.borrow_mut();
+                        st.doc_cookie = Some(cookie);
+                    }
+                    Err(err) => log::log(format!("AdviseSink(文档焦点) 失败 {}", err.code())),
+                },
+                Err(err) => log::log(format!("线程管理器转 ITfSource 失败 {}", err.code())),
             }
             let mut st = self.state.borrow_mut();
             st.comp_sink = Some(comp_sink);
@@ -134,6 +165,7 @@ impl TextService {
     }
 
     fn deactivate(&self) -> Result<()> {
+        log::log("Deactivate");
         let mut st = self.state.borrow_mut();
         if let Some(tm) = st.thread_mgr.clone() {
             if st.key_sink.is_some()
@@ -195,6 +227,11 @@ impl ITfKeyEventSink_Impl for KeySink_Impl {
         // 回调里一律 try_borrow：万一状态正被占用，宁可这次不处理，
         // 也不能让 RefCell panic 穿过 COM 边界终止宿主进程
         if let Ok(mut st) = self.get_impl().state.try_borrow_mut() {
+            if fforeground.as_bool() {
+                crate::log::log("获得焦点（键事件通道已连通）");
+            } else {
+                crate::log::log("失去焦点");
+            }
             st.focus_changed(fforeground.as_bool());
         }
         Ok(())
@@ -232,6 +269,10 @@ impl ITfKeyEventSink_Impl for KeySink_Impl {
         _lparam: windows::Win32::Foundation::LPARAM,
     ) -> Result<BOOL> {
         let Some(ctx) = pic.as_ref() else {
+            crate::log::log(format!(
+                "OnKeyDown 0x{:02X} 没有上下文，放行",
+                wparam.0 as u32
+            ));
             return Ok(FALSE);
         };
         let vk = wparam.0 as u32;
@@ -248,10 +289,18 @@ impl ITfKeyEventSink_Impl for KeySink_Impl {
     fn OnKeyUp(
         &self,
         _pic: Ref<ITfContext>,
-        _wparam: windows::Win32::Foundation::WPARAM,
+        wparam: windows::Win32::Foundation::WPARAM,
         _lparam: windows::Win32::Foundation::LPARAM,
     ) -> Result<BOOL> {
-        Ok(FALSE)
+        let vk = wparam.0 as u32;
+        let ate = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            match self.get_impl().state.try_borrow_mut() {
+                Ok(mut st) => st.handle_key_up(vk),
+                Err(_) => false,
+            }
+        }))
+        .unwrap_or(false);
+        Ok(BOOL::from(ate))
     }
 
     fn OnPreservedKey(&self, _pic: Ref<ITfContext>, _rguid: *const GUID) -> Result<BOOL> {
@@ -282,6 +331,9 @@ impl IClassFactory_Impl for Factory_Impl {
                 let provider: ITfDisplayAttributeProvider = display::DisplayProvider.into();
                 provider.query(riid, ppvobject).ok()
             } else {
+                // 这条日志和 ActivateEx 那条一起看：有这条、没那条，说明对象建出来了
+                // 但 TSF 没走到激活（多半是配置文件或类别那边的问题）
+                log::log("CreateInstance: 创建文本服务对象");
                 let service: ITfTextInputProcessorEx = TextService::new().into();
                 service.query(riid, ppvobject).ok()
             }
@@ -328,10 +380,16 @@ pub unsafe extern "system" fn DllGetClassObject(
             return E_POINTER;
         }
         if *rclsid != CLSID_SRF {
+            log::log(format!("DllGetClassObject: 未知 CLSID {:?}", *rclsid));
             return CLASS_E_CLASSNOTAVAILABLE;
         }
         let factory: IClassFactory = Factory.into();
-        factory.query(riid, ppv)
+        let hr = factory.query(riid, ppv);
+        log::log(format!(
+            "DllGetClassObject: IID {:?} -> 0x{:08X}",
+            *riid, hr.0
+        ));
+        hr
     }
 }
 

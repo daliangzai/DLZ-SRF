@@ -33,14 +33,21 @@ struct EngineSlot {
     channel: Option<Channel>,
     /// 上次尝试拉起引擎的时间
     last_spawn: Option<Instant>,
+    /// 上次做过死活探测的时间。探测要 `OpenProcess` + `WaitForSingleObject`，
+    /// 每个键都做纯属浪费：引擎死掉后 `wait_response` 超时也会把连接清掉。
+    last_probe: Option<Instant>,
     dir: PathBuf,
 }
+
+/// 死活探测的最短间隔。
+const PROBE_INTERVAL: Duration = Duration::from_secs(3);
 
 impl Default for EngineSlot {
     fn default() -> Self {
         Self {
             channel: None,
             last_spawn: None,
+            last_probe: None,
             dir: PathBuf::from("."),
         }
     }
@@ -66,26 +73,28 @@ impl EngineHandle {
     /// 连接（或拉起）引擎。已在连接状态时是空操作。
     pub fn ensure(&self) {
         let mut slot = self.0.borrow_mut();
-        if slot.channel.is_some() {
-            return;
+        // 快路径：通道还在，且距离上次死活探测不到 3 秒，直接返回。
+        // 引擎真的死了，下一次 `wait_response` 会超时并把连接清掉。
+        if let Some(channel) = slot.channel.as_ref() {
+            let fresh = slot
+                .last_probe
+                .is_some_and(|t| t.elapsed() < PROBE_INTERVAL);
+            if fresh || channel.engine_alive() {
+                slot.last_probe = Some(Instant::now());
+                return;
+            }
+            crate::log::log("共享内存还在但引擎已退出，重新拉起");
         }
-        if let Ok(ch) = Channel::connect() {
-            slot.channel = Some(ch);
-            return;
+        slot.channel = None;
+        if let Ok(channel) = Channel::connect() {
+            if channel.engine_alive() {
+                slot.channel = Some(channel);
+                slot.last_probe = Some(Instant::now());
+                return;
+            }
+            crate::log::log("共享内存还在但引擎已退出，重新拉起");
         }
-        let now = Instant::now();
-        let due = slot
-            .last_spawn
-            .map(|t| now.duration_since(t) >= SPAWN_COOLDOWN)
-            .unwrap_or(true);
-        if !due {
-            return;
-        }
-        slot.last_spawn = Some(now);
-        let dir = slot.dir.clone();
-        if let Some(exe) = find_engine_exe(&dir) {
-            spawn_engine(&exe, &dir);
-        }
+        spawn_if_due(&mut slot);
     }
 
     /// 引擎是否已经可用。状态栏和日志用。
@@ -115,21 +124,30 @@ impl CandidateSource for SourceRef {
         let mut slot = self.slot.borrow_mut();
         if slot.channel.is_none() {
             match Channel::connect() {
-                Ok(ch) => slot.channel = Some(ch),
-                Err(_) => return Vec::new(),
+                Ok(channel) if channel.engine_alive() => {
+                    slot.channel = Some(channel);
+                    slot.last_probe = Some(Instant::now());
+                }
+                Ok(_) => {
+                    crate::log::log("候选请求发现残影通道，重新拉起引擎");
+                    spawn_if_due(&mut slot);
+                }
+                Err(_) => {
+                    spawn_if_due(&mut slot);
+                }
             }
         }
+        let Some(channel) = slot.channel.as_ref() else {
+            return Vec::new();
+        };
         let limit = limit.clamp(1, srf_ipc::MAX_CANDIDATES);
         let mut req: srf_ipc::Request = bytemuck::Zeroable::zeroed();
         req.set_composition(input);
         req.page_start = 0;
         req.page_size = limit as u16;
 
-        let Some(ch) = slot.channel.as_ref() else {
-            return Vec::new();
-        };
-        let seq = ch.submit(&req);
-        let Some(resp) = ch.wait_response(seq, RESPONSE_TIMEOUT_MS) else {
+        let seq = channel.submit(&req);
+        let Some(resp) = channel.wait_response(seq, RESPONSE_TIMEOUT_MS) else {
             // 超时说明引擎没了（被结束、崩溃）。断开，下次按键重连。
             slot.channel = None;
             return Vec::new();
@@ -146,6 +164,30 @@ impl CandidateSource for SourceRef {
 
     /// 上屏记录先不发：学习是引擎自己的事，等 IPC 加上学习消息再接。
     fn observe(&mut self, _text: &str, _previous: Option<&str>) {}
+}
+
+/// 拉起引擎，遵守冷却时间：引擎起不来（词库缺失、路径不对）时
+/// 不能每次按键都起一个进程。
+fn spawn_if_due(slot: &mut EngineSlot) {
+    let now = Instant::now();
+    if let Some(last) = slot.last_spawn
+        && now.duration_since(last) < SPAWN_COOLDOWN
+    {
+        return;
+    }
+    slot.last_spawn = Some(now);
+    let dir = slot.dir.clone();
+    match find_engine_exe(&dir) {
+        Some(exe) => {
+            crate::log::log(format!(
+                "拉起引擎 {}（词库 {}）",
+                exe.display(),
+                dict_path(&dir).display()
+            ));
+            spawn_engine(&exe, &dir);
+        }
+        None => crate::log::log(format!("找不到 srf.exe，安装目录 {}", dir.display())),
+    }
 }
 
 /// 引擎可执行文件的位置。
@@ -198,11 +240,15 @@ fn spawn_engine(exe: &Path, install_dir: &Path) {
     use windows::core::{PCWSTR, PWSTR};
 
     let dict = dict_path(install_dir);
+    let idle_exit = std::env::var("SRF_IDLE_EXIT")
+        .ok()
+        .filter(|v| v.parse::<u64>().is_ok())
+        .unwrap_or_else(|| ENGINE_IDLE_EXIT_SECS.to_string());
     let mut cmdline: Vec<u16> = format!(
         "\"{}\" serve --dict \"{}\" --idle-exit {}",
         exe.display(),
         dict.display(),
-        ENGINE_IDLE_EXIT_SECS
+        idle_exit
     )
     .encode_utf16()
     .chain(std::iter::once(0))
@@ -233,6 +279,8 @@ fn spawn_engine(exe: &Path, install_dir: &Path) {
             // 引擎独立运行，句柄留着只会泄漏
             let _ = CloseHandle(info.hProcess);
             let _ = CloseHandle(info.hThread);
+        } else {
+            crate::log::log(format!("CreateProcessW 失败：{:?}", ok));
         }
     }
 }

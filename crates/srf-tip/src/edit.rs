@@ -14,8 +14,8 @@ use windows::Win32::Foundation::{E_FAIL, E_POINTER, RECT};
 use windows::Win32::System::Variant::VARIANT;
 use windows::Win32::UI::TextServices::{
     GUID_PROP_ATTRIBUTE, ITfComposition, ITfCompositionSink, ITfContext, ITfContextComposition,
-    ITfEditSession, ITfEditSession_Impl, ITfRange, TF_AE_END, TF_ANCHOR_END, TF_DEFAULT_SELECTION,
-    TF_SELECTION, TF_SELECTIONSTYLE,
+    ITfContextView, ITfEditSession, ITfEditSession_Impl, ITfRange, TF_AE_END, TF_ANCHOR_END,
+    TF_DEFAULT_SELECTION, TF_SELECTION, TF_SELECTIONSTYLE,
 };
 use windows::core::{BOOL, Error, Interface, Result, implement};
 
@@ -24,12 +24,24 @@ use crate::display;
 /// 一次编辑要做什么。
 pub enum EditOp {
     /// 在光标处插入拼音并开始组字。
-    /// 在光标处插入拼音并开始组字。第二个参数接收组字被应用终止的通知。
+    /// 第二个参数接收组字被应用终止的通知。
     Start(String, Option<ITfCompositionSink>),
     /// 组字内容换成新的拼音。
     Update(ITfComposition, String),
     /// 结束组字：`Some` 上屏这些字，`None` 撤销。
     End(Option<ITfComposition>, Option<String>),
+}
+
+impl EditOp {
+    /// 日志里用的名字。
+    fn name(&self) -> &'static str {
+        match self {
+            Self::Start(..) => "Start",
+            Self::Update(..) => "Update",
+            Self::End(Some(_), Some(_)) => "End+上屏",
+            Self::End(_, _) => "End+撤销",
+        }
+    }
 }
 
 /// 编辑会话的执行结果。
@@ -47,13 +59,20 @@ pub struct EditOutcome {
 pub struct EditSession {
     context: ITfContext,
     op: EditOp,
-    outcome: Rc<RefCell<Option<EditOutcome>>>,
+    outcome: EditSlot,
 }
+
+/// 编辑会话的执行结果格子。
+///
+/// 分三态：`None` = 会话还没跑（异步投递或投递失败），`Some(Err)` = 跑了但没改成，
+/// `Some(Ok)` = 成功。之前用 `Option<EditOutcome>` 把后两者混成一个 `default()`，
+/// 编辑失败被当成「成功但什么都没变」，候选窗于是永远拿不到光标位置。
+pub type EditSlot = Rc<RefCell<Option<Result<EditOutcome>>>>;
 
 impl EditSession {
     /// 返回会话对象和结果格子。调用方用完后读格子，拿不到就是没跑。
-    pub fn make(context: &ITfContext, op: EditOp) -> (Self, Rc<RefCell<Option<EditOutcome>>>) {
-        let outcome = Rc::new(RefCell::new(None));
+    pub fn make(context: &ITfContext, op: EditOp) -> (Self, EditSlot) {
+        let outcome: EditSlot = Rc::new(RefCell::new(None));
         (
             Self {
                 context: context.clone(),
@@ -69,11 +88,18 @@ impl ITfEditSession_Impl for EditSession_Impl {
     fn DoEditSession(&self, ec: u32) -> Result<()> {
         // 编辑会话跑在宿主的 TSF 线程里，panic 会终止整个应用。
         // 一遍算错最多是这次没改成功，不能让记事本跟着死。
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.run(ec)))
-            .ok()
-            .and_then(|r| r.ok())
-            .unwrap_or_default();
-        *self.outcome.borrow_mut() = Some(result);
+        let stored = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.run(ec))) {
+            Ok(Ok(outcome)) => Ok(outcome),
+            Ok(Err(err)) => {
+                crate::log::log(format!("编辑会话 {} 失败 {}", self.op.name(), err.code()));
+                Err(err)
+            }
+            Err(_) => {
+                crate::log::log(format!("编辑会话 {} panic", self.op.name()));
+                Err(Error::from_hresult(E_FAIL))
+            }
+        };
+        *self.outcome.borrow_mut() = Some(stored);
         Ok(())
     }
 }
@@ -170,12 +196,116 @@ impl EditSession {
     }
 
     /// 组字末尾的屏幕坐标，候选窗据此定位。
+    ///
+    /// 分四级退让：组字 range → 当前选区 → 整个文档视图 → 系统光标。
+    /// 不同应用的 TSF 视图能力差别很大：记事本（RichEdit）老老实实给 range 的
+    /// 版面矩形，浏览器和 Office 常常对组字 range 返回 E_FAIL 或空矩形。
+    /// 只要有一级拿到位置，候选窗就出得来。
     fn caret_of(&self, ec: u32, range: &ITfRange) -> Option<(i32, i32, i32)> {
-        let view = unsafe { self.context.GetActiveView() }.ok()?;
-        let mut rc = RECT::default();
+        let view = match unsafe { self.context.GetActiveView() } {
+            Ok(view) => Some(view),
+            Err(err) => {
+                crate::log::log(format!("GetActiveView 失败 {}", err.code()));
+                None
+            }
+        };
         let mut clipped = BOOL(0);
-        unsafe { view.GetTextExt(ec, range, &mut rc, &mut clipped) }.ok()?;
-        Some((rc.left, rc.bottom, (rc.bottom - rc.top).max(1)))
+        if let Some(view) = view.as_ref() {
+            if let Some(caret) = text_ext(view, ec, range, &mut clipped) {
+                return Some(caret);
+            }
+            crate::log::log("组字 range 的 GetTextExt 没给出位置，退到当前选区");
+            if let Some(sel) = self.selection_range(ec)
+                && let Some(caret) = text_ext(view, ec, &sel, &mut clipped)
+            {
+                crate::log::log("选区 GetTextExt 拿到位置");
+                return Some(caret);
+            }
+            if let Ok(rect) = unsafe { view.GetScreenExt() }
+                && rect.bottom > rect.top
+            {
+                crate::log::log("GetTextExt 全失败，候选窗退到文档窗口左下角");
+                return Some((rect.left + 16, rect.bottom - 12, 20));
+            }
+        }
+        if let Some(caret) = system_caret() {
+            crate::log::log("TSF 视图不可用，候选窗改用系统插入符");
+            return Some(caret);
+        }
+        None
+    }
+
+    /// 当前选区。`caret_of` 的二级退让用。
+    fn selection_range(&self, ec: u32) -> Option<ITfRange> {
+        let mut sel = [TF_SELECTION::default()];
+        let mut fetched = 0u32;
+        unsafe {
+            self.context
+                .GetSelection(ec, TF_DEFAULT_SELECTION, &mut sel, &mut fetched)
+                .ok()?
+        };
+        if fetched == 0 {
+            return None;
+        }
+        unsafe { ManuallyDrop::take(&mut sel[0].range) }
+    }
+}
+
+/// 一次 `GetTextExt`，成功时换算成「左、下、行高」。
+fn text_ext(
+    view: &ITfContextView,
+    ec: u32,
+    range: &ITfRange,
+    clipped: &mut BOOL,
+) -> Option<(i32, i32, i32)> {
+    let mut rc = RECT::default();
+    unsafe { view.GetTextExt(ec, range, &mut rc, clipped) }.ok()?;
+    // 高度为零说明应用没给版面（隐藏窗口、还没布局、或者根本不支持），当作拿不到
+    if rc.bottom <= rc.top {
+        return None;
+    }
+    Some((rc.left, rc.bottom, (rc.bottom - rc.top).max(1)))
+}
+
+/// 系统插入符位置：TSF 视图完全拿不到位置时的最后一级退让。
+///
+/// 先问前台线程的 GUI 信息（`GetGUIThreadInfo` 给出插入符所在窗口和客户区矩形），
+/// 换算到屏幕；拿不到就退到前台窗口左上角下方一点。浏览器、Electron 应用、终端
+/// 这类自带文本引擎的程序，插入符通常就是真实的系统插入符，比「窗口左下角」准得多。
+fn system_caret() -> Option<(i32, i32, i32)> {
+    use windows::Win32::Foundation::POINT;
+    use windows::Win32::Graphics::Gdi::ClientToScreen;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetForegroundWindow, GetGUIThreadInfo, GetWindowRect, GetWindowThreadProcessId, GUITHREADINFO,
+    };
+
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg.is_invalid() {
+            return None;
+        }
+        let tid = GetWindowThreadProcessId(fg, None);
+        if tid != 0 {
+            let mut info = GUITHREADINFO {
+                cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+                ..Default::default()
+            };
+            if GetGUIThreadInfo(tid, &mut info).is_ok() && !info.hwndCaret.is_invalid() {
+                let h = (info.rcCaret.bottom - info.rcCaret.top).max(1);
+                let mut pt = POINT {
+                    x: info.rcCaret.left,
+                    y: info.rcCaret.bottom,
+                };
+                if ClientToScreen(info.hwndCaret, &mut pt).as_bool() {
+                    return Some((pt.x, pt.y, h));
+                }
+            }
+        }
+        let mut rc = RECT::default();
+        if GetWindowRect(fg, &mut rc).is_ok() && rc.bottom > rc.top {
+            return Some((rc.left + 48, rc.top + 96, 24));
+        }
+        None
     }
 }
 

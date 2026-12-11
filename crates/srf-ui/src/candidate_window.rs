@@ -6,23 +6,27 @@
 //!
 //! 点击候选靠一个同线程回调：候选窗与 TIP 在同一个消息循环里，没必要为一次点击
 //! 引入跨进程消息。UI 进程化时把回调换成 PostMessage 即可。
+//!
+//! 打字时每按一个键都要重排一次，所以这里所有能缓存的东西都缓存了：字体跟着
+//! (字号, 字体名) 建一次，圆角区域只在尺寸变化时重建，位置没变就不调
+//! `SetWindowPos`。一个键省下的几十微秒，落在手感上就是「跟不跟手」。
 
 use srf_config::Appearance;
 use srf_config::color::Color;
 use std::sync::{Mutex, OnceLock};
-use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, SIZE, WPARAM};
+use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, CreateFontW, CreateRoundRectRgn,
     CreateSolidBrush, DEFAULT_CHARSET, DEFAULT_PITCH, DeleteObject, DrawTextW, EndPaint,
-    FF_DONTCARE, FW_NORMAL, FillRect, GetDC, GetTextExtentPoint32W, HFONT, HGDIOBJ, InvalidateRect,
-    OUT_DEFAULT_PRECIS, PAINTSTRUCT, ReleaseDC, SelectObject, SetBkMode, SetTextColor,
-    SetWindowRgn, TRANSPARENT,
+    FF_DONTCARE, FW_NORMAL, FillRect, GetDC, GetMonitorInfoW, GetTextExtentPoint32W, HFONT, HGDIOBJ,
+    InvalidateRect, MONITORINFO, MONITOR_DEFAULTTONEAREST, MonitorFromPoint, OUT_DEFAULT_PRECIS,
+    PAINTSTRUCT, ReleaseDC, SelectObject, SetBkMode, SetTextColor, SetWindowRgn, TRANSPARENT,
 };
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
     CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA,
-    GetWindowLongPtrW, HTCLIENT, HWND_TOPMOST, MA_NOACTIVATE, RegisterClassW, SW_HIDE,
-    SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SetWindowLongPtrW, SetWindowPos, ShowWindow, WM_ERASEBKGND,
+    GetWindowLongPtrW, HTCLIENT, MA_NOACTIVATE, RegisterClassW, SW_HIDE, SW_SHOWNOACTIVATE,
+    SWP_NOACTIVATE, SWP_NOZORDER, SetWindowLongPtrW, SetWindowPos, ShowWindow, WM_ERASEBKGND,
     WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCHITTEST, WM_PAINT, WNDCLASSW,
     WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
@@ -60,11 +64,22 @@ struct WindowState {
     corner: i32,
     font_size: i32,
     font_family: Vec<u16>,
+    /// 缓存字体：只在字号/字体名变化时重建
+    font: HFONT,
+    font_size_built: i32,
+    /// 字号或字体名变了，下一帧要重建字体
+    font_dirty: bool,
     bg: Color,
     fg: Color,
     accent: Color,
     /// 当前光标在屏幕上的高度，翻到光标上方时要用
     caret_h: i32,
+    /// 窗口此刻是否可见，避免每次都 ShowWindow
+    visible: bool,
+    /// 圆角区域是按什么尺寸建的，尺寸没变就不重建
+    rgn_size: (i32, i32),
+    /// 窗口当前矩形，位置没变就不调 SetWindowPos
+    pos: RECT,
 }
 
 impl CandidateWindow {
@@ -92,10 +107,16 @@ impl CandidateWindow {
                 corner: 10,
                 font_size: 18,
                 font_family: "Microsoft YaHei UI".encode_utf16().collect(),
+                font: HFONT::default(),
+                font_size_built: 0,
+                font_dirty: true,
                 bg: Color::rgba(28, 28, 30, 1.0),
                 fg: Color::rgb(236, 236, 241),
                 accent: Color::rgb(10, 132, 255),
                 caret_h: 0,
+                visible: false,
+                rgn_size: (0, 0),
+                pos: RECT::default(),
             }));
 
             let hwnd = CreateWindowExW(
@@ -125,11 +146,18 @@ impl CandidateWindow {
     pub fn update(&mut self, items: &[String], hint: &str, appearance: &Appearance) {
         unsafe {
             let st = &mut *self.state;
-            st.items = items.to_vec();
-            st.hint = hint.to_string();
+            // 复用缓冲：每按一个键都重新分配一批 String,GC 压力全落在打字线程上
+            st.items.clear();
+            st.items.extend(items.iter().cloned());
+            if st.hint != hint {
+                st.hint.clear();
+                st.hint.push_str(hint);
+            }
             st.corner = appearance.corner_radius.round() as i32;
-            let theme = appearance.theme(is_system_dark());
-            let bg = appearance.background(is_system_dark());
+            // 系统深浅色查一次注册表，别在两个键之间反复查
+            let dark = system_dark();
+            let theme = appearance.theme(dark);
+            let bg = appearance.background(dark);
             // GDI 没有逐像素 alpha。底色按 alpha 与假定背景混合，视觉上接近半透明，
             // 真正的模糊/透明要等 GPU 那条路。
             st.bg = blend_over(bg, if theme.is_dark() { 18 } else { 246 });
@@ -141,9 +169,17 @@ impl CandidateWindow {
                 }
             });
             st.accent = theme.accent;
-            st.font_family = appearance.font_family.encode_utf16().collect();
+            let family: Vec<u16> = appearance.font_family.encode_utf16().collect();
+            if st.font_family != family {
+                st.font_family = family;
+                st.font_dirty = true;
+            }
             let dpi = GetDpiForWindow(self.hwnd).max(96);
-            st.font_size = (appearance.font_size * dpi as f32 / 96.0).round() as i32;
+            let size = (appearance.font_size * dpi as f32 / 96.0).round().max(8.0) as i32;
+            if st.font_size != size {
+                st.font_size = size;
+                st.font_dirty = true;
+            }
             layout(self.hwnd);
         }
     }
@@ -155,36 +191,50 @@ impl CandidateWindow {
             st.caret_h = caret_h;
             let mut x = caret_x;
             let mut y = caret_y + caret_h + 6;
-            let screen_w = windows::Win32::UI::WindowsAndMessaging::GetSystemMetrics(
-                windows::Win32::UI::WindowsAndMessaging::SM_CXSCREEN,
-            );
-            let screen_h = windows::Win32::UI::WindowsAndMessaging::GetSystemMetrics(
-                windows::Win32::UI::WindowsAndMessaging::SM_CYSCREEN,
-            );
-            // 贴右边就左移，贴底就翻到光标上方
-            if x + st.width > screen_w {
-                x = (screen_w - st.width).max(0);
+            // 贴右边就左移，贴底就翻到光标上方。边界按**光标所在那块屏幕**算：
+            // 多屏下用主屏尺寸会把副屏上的候选窗硬拽回主屏。
+            let work = work_area(caret_x, caret_y);
+            if x + st.width > work.right {
+                x = (work.right - st.width).max(work.left);
             }
-            if y + st.height > screen_h {
-                y = (caret_y - st.height - 4).max(0);
+            if y + st.height > work.bottom {
+                y = (caret_y - st.height - 4).max(work.top);
             }
-            let _ = SetWindowPos(
-                self.hwnd,
-                Some(HWND_TOPMOST),
-                x,
-                y,
-                st.width,
-                st.height,
-                SWP_NOACTIVATE,
-            );
-            let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
-            let _ = InvalidateRect(Some(self.hwnd), None, true);
+            let rect = RECT {
+                left: x,
+                top: y,
+                right: x + st.width,
+                bottom: y + st.height,
+            };
+            if rect != st.pos {
+                // 置顶靠 WS_EX_TOPMOST 属性，不靠每次插入 z 序：
+                // SWP_NOZORDER 省掉一次跨进程的窗口管理器操作
+                let _ = SetWindowPos(
+                    self.hwnd,
+                    None,
+                    x,
+                    y,
+                    st.width,
+                    st.height,
+                    SWP_NOACTIVATE | SWP_NOZORDER,
+                );
+                st.pos = rect;
+            }
+            if !st.visible {
+                let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+                st.visible = true;
+            }
+            let _ = InvalidateRect(Some(self.hwnd), None, false);
         }
     }
 
     pub fn hide(&self) {
         unsafe {
-            let _ = ShowWindow(self.hwnd, SW_HIDE);
+            let st = &mut *self.state;
+            if st.visible {
+                let _ = ShowWindow(self.hwnd, SW_HIDE);
+                st.visible = false;
+            }
         }
     }
 }
@@ -194,9 +244,33 @@ impl Drop for CandidateWindow {
         unsafe {
             let _ = DestroyWindow(self.hwnd);
             if !self.state.is_null() {
-                drop(Box::from_raw(self.state));
+                let st = Box::from_raw(self.state);
+                if !st.font.is_invalid() {
+                    let _ = DeleteObject(HGDIOBJ(st.font.0));
+                }
+                drop(st);
                 self.state = std::ptr::null_mut();
             }
+        }
+    }
+}
+
+/// 取光标所在显示器的可用区域（不含任务栏）。
+fn work_area(x: i32, y: i32) -> RECT {
+    unsafe {
+        let monitor = MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST);
+        let mut info = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if GetMonitorInfoW(monitor, &mut info).as_bool() {
+            return info.rcWork;
+        }
+        RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1080,
         }
     }
 }
@@ -205,44 +279,56 @@ impl Drop for CandidateWindow {
 unsafe fn layout(hwnd: HWND) {
     unsafe {
         let st = &mut *state_of(hwnd);
+        // 字体只在字号/字体名变化时重建。每键 CreateFontW + DeleteObject 是几十到几百微秒，
+        // 落在打字线程上就是可感的顿挫。
+        if st.font_dirty || st.font.is_invalid() {
+            if !st.font.is_invalid() {
+                let _ = DeleteObject(HGDIOBJ(st.font.0));
+            }
+            st.font = create_font(st.font_size, &st.font_family);
+            st.font_size_built = st.font_size;
+            st.font_dirty = false;
+        }
+
         let hdc = GetDC(Some(hwnd));
-        let font = create_font(st.font_size, &st.font_family);
-        let old = SelectObject(hdc, HGDIOBJ(font.0));
+        let old = SelectObject(hdc, HGDIOBJ(st.font.0));
         SetBkMode(hdc, TRANSPARENT);
 
         let pad = (st.font_size / 3).max(5);
         let gap = pad;
         let mut x = pad;
         st.rects.clear();
+        let mut widest = 0;
         for (i, item) in st.items.iter().enumerate() {
             let label = format!("{}.{}", i + 1, item);
-            let mut wide: Vec<u16> = label.encode_utf16().collect();
+            let wide: Vec<u16> = label.encode_utf16().collect();
             let mut size = SIZE::default();
-            let _ = GetTextExtentPoint32W(hdc, wide.as_slice(), &mut size);
+            let _ = GetTextExtentPoint32W(hdc, &wide, &mut size);
             st.rects.push(RECT {
                 left: x,
                 top: pad,
                 right: x + size.cx,
                 bottom: pad + size.cy,
             });
+            widest = widest.max(size.cy);
             x += size.cx + gap;
-            wide.clear();
         }
         let mut hint_w = 0;
         if !st.hint.is_empty() {
-            let mut wide: Vec<u16> = st.hint.encode_utf16().collect();
+            let wide: Vec<u16> = st.hint.encode_utf16().collect();
             let mut size = SIZE::default();
-            let _ = GetTextExtentPoint32W(hdc, wide.as_slice(), &mut size);
+            let _ = GetTextExtentPoint32W(hdc, &wide, &mut size);
             hint_w = size.cx + gap;
-            wide.clear();
         }
 
         SelectObject(hdc, old);
         ReleaseDC(Some(hwnd), hdc);
-        let _ = DeleteObject(HGDIOBJ(font.0));
 
-        st.width = (x + hint_w + pad).max(st.font_size * 4);
-        st.height = (st.font_size * 5 / 3).max(pad * 2 + st.font_size) + pad;
+        // 只有一两个候选时窗口会窄到几十像素，看着像闪一下。
+        // 给个最小宽度，让它在拼音还没敲全的时候也稳得住。
+        let min_width = st.font_size * 7;
+        st.width = (x + hint_w + pad).max(min_width);
+        st.height = (widest.max(st.font_size)).max(pad * 2) + pad * 2;
     }
 }
 
@@ -285,15 +371,20 @@ unsafe fn paint(hwnd: HWND) {
         let mut ps = PAINTSTRUCT::default();
         let hdc = BeginPaint(hwnd, &mut ps);
 
-        let rgn = CreateRoundRectRgn(
-            0,
-            0,
-            st.width + 1,
-            st.height + 1,
-            st.corner * 2,
-            st.corner * 2,
-        );
-        SetWindowRgn(hwnd, Some(rgn), true);
+        // 圆角只在尺寸变化时重建：SetWindowRgn 会让整个窗口重算形状，
+        // 每帧都做等于每帧强制一次额外的窗口更新
+        if st.rgn_size != (st.width, st.height) {
+            let rgn = CreateRoundRectRgn(
+                0,
+                0,
+                st.width + 1,
+                st.height + 1,
+                st.corner * 2,
+                st.corner * 2,
+            );
+            SetWindowRgn(hwnd, Some(rgn), true);
+            st.rgn_size = (st.width, st.height);
+        }
 
         let bg = CreateSolidBrush(colorref(st.bg));
         let rect = RECT {
@@ -305,7 +396,11 @@ unsafe fn paint(hwnd: HWND) {
         FillRect(hdc, &rect, bg);
         let _ = DeleteObject(HGDIOBJ(bg.0));
 
-        let font = create_font(st.font_size, &st.font_family);
+        let font = if st.font.is_invalid() || st.font_size_built != st.font_size {
+            create_font(st.font_size, &st.font_family)
+        } else {
+            st.font
+        };
         let old_font = SelectObject(hdc, HGDIOBJ(font.0));
         SetBkMode(hdc, TRANSPARENT);
 
@@ -344,7 +439,9 @@ unsafe fn paint(hwnd: HWND) {
         }
 
         SelectObject(hdc, old_font);
-        let _ = DeleteObject(HGDIOBJ(font.0));
+        if font != st.font {
+            let _ = DeleteObject(HGDIOBJ(font.0));
+        }
         let _ = EndPaint(hwnd, &ps);
     }
 }
@@ -385,8 +482,27 @@ fn blend_over(c: Color, base: u8) -> Color {
     Color::rgb(mix(c.r), mix(c.g), mix(c.b))
 }
 
-/// 读系统深浅色。读不到按浅色处理。
-fn is_system_dark() -> bool {
+/// 读系统深浅色。结果缓存 3 秒：这个值只在用户手动切换主题时变，
+/// 而每次按键都要用它算配色，每键两次开注册表太贵。
+fn system_dark() -> bool {
+    static CACHE: OnceLock<Mutex<(i64, bool)>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new((0, false)));
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    if let Ok(mut slot) = cache.lock() {
+        if slot.0 != 0 && now - slot.0 < 3 {
+            return slot.1;
+        }
+        let dark = read_system_dark();
+        *slot = (now, dark);
+        return dark;
+    }
+    read_system_dark()
+}
+
+fn read_system_dark() -> bool {
     use windows::Win32::System::Registry::{
         HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE, REG_DWORD, RegCloseKey, RegOpenKeyExW,
         RegQueryValueExW,

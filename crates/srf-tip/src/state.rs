@@ -51,6 +51,13 @@ pub struct TipState {
     pub settings: Settings,
     pub window: Option<CandidateWindow>,
     pub engine: EngineHandle,
+    /// Shift 单独按下、还没被别的键"用掉"。松开时若仍为真就切换中英文。
+    pub shift_alone: bool,
+    /// 上一键各阶段耗时（微秒），只用于诊断日志
+    pub last_engine_us: u128,
+    pub last_edit_us: u128,
+    pub last_window_us: u128,
+    pub last_log_us: u128,
 }
 
 impl TipState {
@@ -79,12 +86,54 @@ impl TipState {
             settings,
             window: None,
             engine: EngineHandle::new(install_dir),
+            shift_alone: false,
+            last_engine_us: 0,
+            last_edit_us: 0,
+            last_window_us: 0,
+            last_log_us: 0,
         }
     }
 
     /// 按键入口，返回是否吃掉这个键。
     pub fn handle_vk(&mut self, ctx: &ITfContext, vk: u32) -> bool {
+        let started = std::time::Instant::now();
+        self.last_engine_us = 0;
+        self.last_edit_us = 0;
+        self.last_window_us = 0;
+        let eat = self.handle_vk_inner(ctx, vk);
+        let total = started.elapsed().as_micros();
+        // 每个键一行：能一眼看出「键进没进 TIP」「输入串攒到哪」「时间花在哪一段」
+        let line = format!(
+            "键 0x{vk:02X} → {} 输入=[{}] 候选 {} 用时 {total}µs（引擎 {} 文档 {} 窗口 {}）",
+            if eat { "吃掉" } else { "放行" },
+            self.session.input(),
+            self.session.candidates().len(),
+            self.last_engine_us,
+            self.last_edit_us,
+            self.last_window_us,
+        );
+        let log_started = std::time::Instant::now();
+        crate::log::log(line);
+        self.last_log_us = log_started.elapsed().as_micros();
+        eat
+    }
+
+    fn handle_vk_inner(&mut self, ctx: &ITfContext, vk: u32) -> bool {
         self.context = Some(ctx.clone());
+
+        // Shift 单击切换中英文，是搜狗用户最根深蒂固的手感。
+        // Shift 本身不能被吃掉（应用还要用 Shift 选字、组合快捷键），所以这里只记账：
+        // 按下时标记「单独按下」，中间按了别的键就作废，松开时统一结算。
+        if vk == 0x10 {
+            if !self.session.is_active() && !keys::is_control_held() {
+                self.shift_alone = true;
+            }
+            return false;
+        }
+        // 任何其他键都把这次 Shift 变成"组合键的一部分"
+        if !matches!(vk, 0x11 | 0x12 | 0x5B | 0x5C) {
+            self.shift_alone = false;
+        }
 
         // Ctrl / Alt 组合留给应用
         if keys::is_control_held() {
@@ -93,6 +142,18 @@ impl TipState {
         // 英文状态下只放行，不组字
         if !self.open {
             return false;
+        }
+
+        // 中文标点：组字中先上屏首选，再把全角符号插到光标处。
+        // 搜狗就是这个顺序——打 `nihao` 再敲逗号，出的是「你好，」。
+        if self.settings.engine.chinese_punct
+            && let Some(punct) = keys::chinese_punct(vk, self.session.is_active())
+        {
+            if self.session.is_active() {
+                self.commit_best(ctx);
+            }
+            self.insert_text(ctx, punct);
+            return true;
         }
 
         // 组字中敲了标点、或 Shift+数字（出符号）：先把首选上屏，按键本身交还应用
@@ -113,13 +174,21 @@ impl TipState {
         }
 
         let was_composing = self.session.is_active();
+        if !was_composing {
+            // 每次开始组字记一行：这是「按键到底有没有进 TIP」的第一手证据
+            crate::log::log(format!("开始组字 vk=0x{vk:02X}"));
+        }
         let mut src = self.engine.source();
-        match self.session.handle(key, &mut src) {
+        let t = std::time::Instant::now();
+        let outcome = self.session.handle(key, &mut src);
+        self.last_engine_us += t.elapsed().as_micros();
+        match outcome {
             Outcome::Updated => {
                 if self.refresh(ctx) {
                     true
                 } else {
                     // 文档改不了（只读区域、受限的应用）：把会话退回去，按键原样交给应用
+                    crate::log::log(format!("组字写不进文档 vk=0x{vk:02X}"));
                     if !was_composing {
                         self.session.cancel();
                     }
@@ -134,7 +203,10 @@ impl TipState {
                 self.end_composition(ctx, None);
                 true
             }
-            Outcome::PassThrough => false,
+            Outcome::PassThrough => {
+                // 翻页键到头了：键照样吃掉，别让 `-` 插进组字中间
+                matches!(key, Key::PageUp | Key::PageDown)
+            }
         }
     }
 
@@ -143,11 +215,50 @@ impl TipState {
         if keys::is_control_held() || !self.open {
             return false;
         }
+        // 中文标点会直接上屏，必须提前告诉应用「这个键我要了」，
+        // 否则 Chrome / Electron 会先把它当输入字符处理掉，出现两个逗号
+        if self.settings.engine.chinese_punct
+            && keys::chinese_punct(vk, self.session.is_active()).is_some()
+        {
+            return true;
+        }
         match keys::key_from_vk(vk) {
             Some(Key::Char(_)) => true,
             Some(_) => self.session.is_active(),
             None => self.session.is_active() && keys::printable_from_vk(vk),
         }
+    }
+
+    /// 按键松开。只关心 Shift：单独按下再松开就切换中英文。
+    ///
+    /// 返回是否吃掉这个 key up。吃掉能让应用看不到"只按了一下 Shift"，
+    /// 避免某些软件（比如 Photoshop）把空按 Shift 当成状态切换。
+    pub fn handle_key_up(&mut self, vk: u32) -> bool {
+        if vk != 0x10 {
+            return false;
+        }
+        let alone = std::mem::take(&mut self.shift_alone);
+        if !alone {
+            return false;
+        }
+        let open = !self.open;
+        if let Some(comp) = self.compartment.clone() {
+            crate::compartment::set_open(&comp, open);
+        }
+        self.open = open;
+        if !open {
+            // 切到英文：没上屏的拼音撤掉
+            if let Some(ctx) = self.context.clone() {
+                self.end_composition(&ctx, None);
+            }
+            self.session.cancel();
+            self.hide_window();
+        }
+        crate::log::log(format!(
+            "Shift 单击切换 → {}",
+            if open { "中文" } else { "英文" }
+        ));
+        true
     }
 
     /// 点击候选窗。
@@ -175,7 +286,9 @@ impl TipState {
         };
         self.composition = outcome.composition.or(self.composition.take());
         self.caret = outcome.caret.or(self.caret);
+        let t = std::time::Instant::now();
         self.update_window();
+        self.last_window_us += t.elapsed().as_micros();
         true
     }
 
@@ -195,22 +308,43 @@ impl TipState {
         }
     }
 
+    /// 直接往光标处插入一段文字（不走组字）。中文标点用。
+    fn insert_text(&mut self, ctx: &ITfContext, text: &str) {
+        let _ = self.apply(ctx, EditOp::End(None, Some(text.to_string())));
+        self.caret = None;
+        self.hide_window();
+    }
+
     /// 跑一次编辑会话，拿回执行结果。
     fn apply(&mut self, ctx: &ITfContext, op: EditOp) -> Option<EditOutcome> {
+        let t = std::time::Instant::now();
         let (session, slot) = EditSession::make(ctx, op);
         let session: ITfEditSession = session.into();
         let hr = unsafe {
             ctx.RequestEditSession(self.client_id, &session, TF_ES_SYNC | TF_ES_READWRITE)
         };
-        if hr.is_err() {
+        self.last_edit_us += t.elapsed().as_micros();
+        if let Err(err) = hr {
+            crate::log::log(format!("RequestEditSession 失败 {}", err.code()));
             return None;
         }
         // 同步会话在这里已经跑完；异步的话格子还是空的，本次就当没变化
-        slot.borrow_mut().take()
+        match slot.borrow_mut().take() {
+            None => {
+                crate::log::log("编辑会话没有同步执行（TF_ES_SYNC 未生效）");
+                None
+            }
+            Some(Ok(outcome)) => Some(outcome),
+            // 具体原因已经在 edit.rs 记过，这里只让上层知道「没改成」
+            Some(Err(_)) => None,
+        }
     }
 
     fn update_window(&mut self) {
         if !self.session.is_active() || self.session.page_candidates().is_empty() {
+            if self.session.is_active() {
+                crate::log::log("候选窗不显示：这次没有候选");
+            }
             self.hide_window();
             return;
         }
@@ -227,15 +361,41 @@ impl TipState {
         };
 
         if self.window.is_none() {
-            self.window = CandidateWindow::new().ok();
+            match CandidateWindow::new() {
+                Ok(win) => self.window = Some(win),
+                Err(err) => {
+                    crate::log::log(format!("候选窗建不出来 {}", err.code()));
+                    return;
+                }
+            }
         }
         let appearance = self.settings.appearance.clone();
         let Some(win) = self.window.as_mut() else {
             return;
         };
         win.update(&items, &hint, &appearance);
-        if let Some((x, y, h)) = self.caret {
-            win.show_at(x, y, h);
+        match self.caret {
+            Some((x, y, h)) => {
+                win.show_at(x, y, h);
+                // 窗口是否真的可见、落在哪块屏幕上：候选窗「显示了却看不见」时靠这行定位
+                let mut rc = windows::Win32::Foundation::RECT::default();
+                let visible = unsafe {
+                    windows::Win32::UI::WindowsAndMessaging::IsWindowVisible(win.hwnd())
+                }
+                .as_bool();
+                let _ = unsafe {
+                    windows::Win32::UI::WindowsAndMessaging::GetWindowRect(win.hwnd(), &mut rc)
+                };
+                crate::log::log(format!(
+                    "候选窗显示 {} 个，锚点 ({x},{y}) 行高 {h}；窗口可见={visible} 实际 ({},{})-({},{})",
+                    items.len(),
+                    rc.left,
+                    rc.top,
+                    rc.right,
+                    rc.bottom
+                ));
+            }
+            None => crate::log::log("候选窗不显示：拿不到光标位置"),
         }
     }
 
