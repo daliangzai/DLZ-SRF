@@ -319,7 +319,7 @@ impl Engine {
             // 简拼与混拼都走索引：导入时为每个多字词建了「全拼前缀 + 首字母后缀」的
             // 全部变体，查询是一次哈希。`nh` → 女孩、`zg` → 这个、
             // `zhongg` → 中国、`beijdx` → 北京大学 都从这里出。
-            let extra = self.index_candidates(&normalized, limit);
+            let extra = self.index_candidates(&normalized, !lattice.complete, limit);
             merge_unique(&mut out, extra, limit);
         }
         if out.is_empty() && !lattice.complete && !lattice.separator_beyond_prefix() {
@@ -477,14 +477,23 @@ impl Engine {
     /// 两种输入的共同点：都是「音节没打全」，所以按音节数扣缩写分。
     /// 扣完之后，只要有全拼切法，它就一定排在这些候选前面——「能打全就打全」
     /// 是搜狗手感的底线。
-    fn index_candidates(&self, input: &str, limit: usize) -> Vec<Candidate> {
-        let ids = self.lexicon.by_initials(input);
-        let ids = if ids.is_empty() {
+    ///
+    /// `partial` 表示输入末尾还有半个音节（`zheg` 的 `g`）。这时纯简拼索引是错的：
+    /// `zheg` 会被当成 `zh e g` 的首字母串，命中「找活儿干」（zhao huo **e**r gan）
+    /// 这种八竿子打不着的词；而混拼索引恰好是对的——「zhe」+「g」开头的第二个音节，
+    /// 命中「这个」「这股」「遮盖」。所以半个音节只查混拼。
+    fn index_candidates(&self, input: &str, partial: bool, limit: usize) -> Vec<Candidate> {
+        let ids = if partial {
             self.lexicon.by_mixed(input)
         } else {
-            // 纯简拼命中就不再查混拼：`nh` 既是「女孩」的首字母串，
-            // 也可能是「你哈」这种混拼，前者才是用户要的
-            ids
+            let ids = self.lexicon.by_initials(input);
+            if ids.is_empty() {
+                self.lexicon.by_mixed(input)
+            } else {
+                // 纯简拼命中就不再查混拼：`nh` 既是「女孩」的首字母串，
+                // 也可能是「你哈」这种混拼，前者才是用户要的
+                ids
+            }
         };
         if ids.is_empty() {
             return Vec::new();
@@ -914,6 +923,32 @@ mod tests {
             c.iter().any(|x| x.text == "你好"),
             "应把尾部 h 展开成音节给出「你好」: {c:?}"
         );
+    }
+
+    #[test]
+    fn half_syllable_does_not_match_a_distant_initials_string() {
+        let table = SyllableTable::new(&[]);
+        let mut lex = Lexicon::new();
+        lex.insert("这", &["zhe"], 900.0, &table);
+        lex.insert("个", &["ge"], 900.0, &table);
+        lex.insert("这个", &["zhe", "ge"], 500.0, &table);
+        // 首字母串恰好也是 zheg：zhao huo er gan
+        lex.insert("找活儿干", &["zhao", "huo", "er", "gan"], 700.0, &table);
+        let eng = Engine::new(
+            table,
+            lex,
+            Bigram::new(),
+            Learning::new(),
+            EngineConfig::default(),
+        );
+        // `zheg` 的 g 是半个音节，只能按「zhe + g 开头的音节」找，
+        // 不能当成四字词的简拼——那会给出和输入毫无关系的长词
+        let c = eng.candidates("zheg", 9);
+        assert!(
+            !c.iter().any(|x| x.text == "找活儿干"),
+            "半截音节不该命中四字简拼: {c:?}"
+        );
+        assert_eq!(c[0].text, "这个", "{c:?}");
     }
 
     #[test]

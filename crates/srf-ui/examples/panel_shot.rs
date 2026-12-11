@@ -113,11 +113,14 @@ fn main() {
     panel.open(&srf_config::Appearance::default(), 9);
 
     // 键串约定：普通字母直接打，`@` 当空格上屏首选，`!` 当回车（复制并关窗），
+    // `<` / `>` 当左右方向键（挪组字区里的插入点），
     // 其余标点按 Windows 虚拟键码送（这样 `'`、`` ` ``、`,` 走的是真正的 OEM 键）
     for ch in keys.chars() {
         let msg = match ch {
             '@' => 0x20usize,
             '!' => 0x0D,
+            '<' => 0x25,
+            '>' => 0x27,
             c => vk_of(c) as usize,
         };
         unsafe { SendMessageW(panel.hwnd().0, 0x0100, msg, 0) };
