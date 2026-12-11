@@ -64,6 +64,12 @@ struct Header {
     /// TIP 靠它判断「共享内存还在、但引擎已经退出」：内核对象会被任何一个
     /// 还持有句柄的宿主进程续命，光 `OpenFileMapping` 成功并不能说明引擎活着。
     engine_pid: AtomicU32,
+    /// 全角模式（0 半角 / 1 全角）。
+    ///
+    /// 放在共享区而不是每个 TIP 实例各存一份：浏览器、记事本、终端各自加载一个
+    /// TIP，`Shift+Space` 切完全角，换到另一个窗口应该仍然是全角。搜狗就是这个
+    /// 行为，用户按完切窗口发现又变回半角会觉得坏了。
+    full_width: AtomicU32,
 }
 
 /// 一端通道。持有映射视图和两个事件句柄，`Drop` 时全部关闭。
@@ -206,6 +212,20 @@ impl Channel {
             CloseHandle(handle);
             alive
         }
+    }
+
+    /// 读全局全角开关。
+    pub fn full_width(&self) -> bool {
+        unsafe { (*self.header()).full_width.load(Ordering::Acquire) != 0 }
+    }
+
+    /// 写全局全角开关。任何 TIP 实例切了全角，其他窗口下一次按键就能看到。
+    pub fn set_full_width(&self, on: bool) {
+        unsafe {
+            (*self.header())
+                .full_width
+                .store(u32::from(on), Ordering::Release)
+        };
     }
 
     fn request_ptr(&self) -> *mut Request {

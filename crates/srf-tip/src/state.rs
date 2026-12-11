@@ -53,6 +53,8 @@ pub struct TipState {
     pub engine: EngineHandle,
     /// Shift 单独按下、还没被别的键"用掉"。松开时若仍为真就切换中英文。
     pub shift_alone: bool,
+    /// 全角模式。`Shift+Space` 切换，和搜狗一致。
+    pub full_width: bool,
     /// 上一键各阶段耗时（微秒），只用于诊断日志
     pub last_engine_us: u128,
     pub last_edit_us: u128,
@@ -69,6 +71,7 @@ impl TipState {
             .unwrap_or_else(|| PathBuf::from("."));
         let mut settings = Settings::load_or_create(&path).unwrap_or_default();
         settings.sanitize();
+        let full_width = settings.engine.full_width;
         Self {
             thread_mgr: None,
             client_id: 0,
@@ -87,6 +90,7 @@ impl TipState {
             window: None,
             engine: EngineHandle::new(install_dir),
             shift_alone: false,
+            full_width,
             last_engine_us: 0,
             last_edit_us: 0,
             last_window_us: 0,
@@ -121,6 +125,12 @@ impl TipState {
     fn handle_vk_inner(&mut self, ctx: &ITfContext, vk: u32) -> bool {
         self.context = Some(ctx.clone());
 
+        // 全角状态是全局的（共享内存里那份），别的窗口刚切过就跟着变。
+        // 一次原子读，不重连、不起进程。
+        if let Some(on) = self.engine.peek_full_width() {
+            self.full_width = on;
+        }
+
         // Shift 单击切换中英文，是搜狗用户最根深蒂固的手感。
         // Shift 本身不能被吃掉（应用还要用 Shift 选字、组合快捷键），所以这里只记账：
         // 按下时标记「单独按下」，中间按了别的键就作废，松开时统一结算。
@@ -139,6 +149,40 @@ impl TipState {
         if keys::is_control_held() {
             return false;
         }
+
+        // Shift+Space 切换全角/半角，搜狗的默认组合。组字中按它先把首选上屏，
+        // 免得一串拼音被吞在输入框里。
+        if vk == 0x20 && keys::is_shift_held() {
+            if self.session.is_active() {
+                self.commit_best(ctx);
+            }
+            self.full_width = !self.full_width;
+            self.engine.set_full_width(self.full_width);
+            crate::log::log(format!(
+                "Shift+Space 切换 → {}",
+                if self.full_width { "全角" } else { "半角" }
+            ));
+            return true;
+        }
+
+        // 全角模式：英文状态的字母数字符号、中文状态空闲时的数字和 Shift+字母，
+        // 都直接出全角字符。中文状态打普通字母仍然是拼音，这是搜狗的规矩。
+        if let Some(ch) = self.width_char_for(vk) {
+            if self.session.is_active() {
+                self.commit_best(ctx);
+            }
+            self.insert_text(ctx, &ch.to_string());
+            return true;
+        }
+
+        // 半角模式下，中文状态空闲时按 Shift+字母出大写英文，不开始组字
+        if !self.session.is_active()
+            && keys::is_shift_held()
+            && matches!(vk, 0x41..=0x5A)
+        {
+            return false;
+        }
+
         // 英文状态下只放行，不组字
         if !self.open {
             return false;
@@ -210,9 +254,40 @@ impl TipState {
         }
     }
 
+    /// 全角模式下这个键该出的字符。条件与 `handle_vk_inner` 里完全一致，
+    /// 两处共用一份判断，否则会出现「测试时吃键、真正按下却放行」的双字。
+    fn width_char_for(&self, vk: u32) -> Option<char> {
+        if !self.full_width || !keys::is_width_key(vk) {
+            return None;
+        }
+        let letter = matches!(vk, 0x41..=0x5A);
+        let numeric = matches!(vk, 0x30..=0x39);
+        let shift = keys::is_shift_held();
+        let idle = !self.session.is_active();
+        // 英文状态：一切都转全角；中文状态：只有空闲时的数字和 Shift+字母
+        if self.open && !(idle && (numeric || (letter && shift))) {
+            return None;
+        }
+        keys::full_width_char(vk, shift, keys::is_caps_on())
+    }
+
     /// 这个键会不会被吃掉。`OnTestKeyDown` 用，不能有副作用。
     pub fn would_eat(&self, vk: u32) -> bool {
-        if keys::is_control_held() || !self.open {
+        if keys::is_control_held() {
+            return false;
+        }
+        // Shift+Space 切全半角：必须提前声明「我要」，否则空格先被应用吃掉
+        if vk == 0x20 && keys::is_shift_held() {
+            return true;
+        }
+        if self.width_char_for(vk).is_some() {
+            return true;
+        }
+        if !self.open {
+            return false;
+        }
+        // 半角模式下中文状态空闲按 Shift+字母：交给应用出大写
+        if !self.session.is_active() && keys::is_shift_held() && matches!(vk, 0x41..=0x5A) {
             return false;
         }
         // 中文标点会直接上屏，必须提前告诉应用「这个键我要了」，
@@ -227,6 +302,21 @@ impl TipState {
             Some(_) => self.session.is_active(),
             None => self.session.is_active() && keys::printable_from_vk(vk),
         }
+    }
+
+    /// 这个键的按下事件要不要交给 TIP 处理。
+    ///
+    /// 与 `would_eat` 的区别：Shift 不会被吃掉，但 `shift_alone` 的记账必须看到
+    /// 它的 key down。`OnTestKeyDown` 返回 false 时 TSF 根本不会调 `OnKeyDown`，
+    /// 所以 Shift 必须在这里单独放行一个「要看一眼」的通道。
+    pub fn wants_key_down(&self, vk: u32) -> bool {
+        vk == 0x10 && !self.session.is_active() && !keys::is_control_held()
+    }
+
+    /// 这个键的松开事件要不要交给 TIP 处理。同理，Shift 的 key up 是切中英文的
+    /// 结算点，`OnTestKeyUp` 不放行的话 `OnKeyUp` 永远收不到。
+    pub fn wants_key_up(&self, vk: u32) -> bool {
+        vk == 0x10 && self.shift_alone
     }
 
     /// 按键松开。只关心 Shift：单独按下再松开就切换中英文。

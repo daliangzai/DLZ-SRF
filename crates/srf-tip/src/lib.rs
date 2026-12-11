@@ -132,6 +132,18 @@ impl TextService {
             None => log::log("拿不到中英文隔间（不影响打字）"),
         }
 
+        // 全角状态跟着共享区走：别的窗口切过就是全局切过了
+        {
+            let mut st = self.state.borrow_mut();
+            if let Some(on) = st.engine.full_width() {
+                st.full_width = on;
+                log::log(format!(
+                    "全角状态同步为 {}",
+                    if on { "全角" } else { "半角" }
+                ));
+            }
+        }
+
         CURRENT.with(|slot| *slot.borrow_mut() = Some(self.state.clone()));
         srf_ui::set_pick_handler(Some(on_pick));
 
@@ -248,7 +260,7 @@ impl ITfKeyEventSink_Impl for KeySink_Impl {
             .get_impl()
             .state
             .try_borrow()
-            .map(|st| st.would_eat(vk))
+            .map(|st| st.would_eat(vk) || st.wants_key_down(vk))
             .unwrap_or(false);
         Ok(BOOL::from(eat))
     }
@@ -256,10 +268,17 @@ impl ITfKeyEventSink_Impl for KeySink_Impl {
     fn OnTestKeyUp(
         &self,
         _pic: Ref<ITfContext>,
-        _wparam: windows::Win32::Foundation::WPARAM,
+        wparam: windows::Win32::Foundation::WPARAM,
         _lparam: windows::Win32::Foundation::LPARAM,
     ) -> Result<BOOL> {
-        Ok(FALSE)
+        let vk = wparam.0 as u32;
+        let want = self
+            .get_impl()
+            .state
+            .try_borrow()
+            .map(|st| st.wants_key_up(vk))
+            .unwrap_or(false);
+        Ok(BOOL::from(want))
     }
 
     fn OnKeyDown(

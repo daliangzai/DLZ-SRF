@@ -206,6 +206,8 @@ pub struct Engine {
     pub shuangpin: Option<String>,
     /// 中文标点：中文状态下的 `,` `。` `；` 等直接出全角。搜狗默认开。
     pub chinese_punct: bool,
+    /// 全角模式：英文状态下字母数字符号都出全角。搜狗默认半角，`Shift+Space` 切换。
+    pub full_width: bool,
 }
 
 impl Default for Engine {
@@ -235,6 +237,7 @@ impl Default for Engine {
             enable_mixed_en: true,
             shuangpin: None,
             chinese_punct: true,
+            full_width: false,
         }
     }
 }
@@ -394,8 +397,10 @@ pub struct Hotkeys {
     /// 游戏/反作弊环境的兜底输入面板。
     pub paste_panel: Hotkey,
     pub paste_panel_enabled: bool,
-    /// 中英文切换。
+    /// 中英文切换。Shift 单击是主路径，这里留给「不要 Shift 单击」的场景。
     pub toggle_language: Hotkey,
+    /// 全角/半角切换。搜狗默认 `Shift+Space`。
+    pub toggle_width: Hotkey,
     /// 候选翻页。
     pub page_prev: Hotkey,
     pub page_next: Hotkey,
@@ -407,6 +412,11 @@ impl Default for Hotkeys {
             paste_panel: Hotkey::default(),
             paste_panel_enabled: true,
             toggle_language: Hotkey {
+                modifiers: Modifiers::CONTROL | Modifiers::SHIFT,
+                key: Vk(0x20),
+            },
+            // 搜狗用户按了十几年的组合：Shift+Space 切全角/半角
+            toggle_width: Hotkey {
                 modifiers: Modifiers::SHIFT,
                 key: Vk(0x20),
             },

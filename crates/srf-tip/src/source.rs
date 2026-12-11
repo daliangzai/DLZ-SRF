@@ -102,6 +102,28 @@ impl EngineHandle {
     pub fn connected(&self) -> bool {
         self.0.borrow().channel.is_some()
     }
+
+    /// 读全局全角开关。引擎没起时返回 `None`，调用方保持本地状态。
+    pub fn full_width(&self) -> Option<bool> {
+        self.ensure();
+        let slot = self.0.borrow();
+        slot.channel.as_ref().map(|c| c.full_width())
+    }
+
+    /// 只读已经建立的连接，不重连、不起进程。每次按键同步全局状态用。
+    pub fn peek_full_width(&self) -> Option<bool> {
+        let slot = self.0.borrow();
+        slot.channel.as_ref().map(|c| c.full_width())
+    }
+
+    /// 写全局全角开关。没连上引擎时是空操作：下一次 `full_width()` 会重连。
+    pub fn set_full_width(&self, on: bool) {
+        self.ensure();
+        let slot = self.0.borrow();
+        if let Some(c) = slot.channel.as_ref() {
+            c.set_full_width(on);
+        }
+    }
 }
 
 impl Clone for EngineHandle {
