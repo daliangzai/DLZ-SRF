@@ -351,6 +351,17 @@ impl Engine {
             });
         }
         out.truncate(limit);
+        // 中文输入里也给一个英文候选：搜狗把原样字母挂在候选表末尾，想打出这串
+        // 英文选它就行，不用切到英文再打回来。追加在 `limit` 之后，所以它永远
+        // 落在最后一个位置，不挤占中文候选。
+        if !out.iter().any(|c| c.text == input) {
+            out.push(Candidate {
+                text: input.to_string(),
+                score: 0.0,
+                kind: CandidateKind::English,
+                consumed: n,
+            });
+        }
         out
     }
 
@@ -952,19 +963,76 @@ mod tests {
     }
 
     #[test]
+    fn abbreviated_segment_between_separators_expands() {
+        let table = SyllableTable::new(&[]);
+        let mut lex = Lexicon::new();
+        for (text, syls, w) in [
+            ("这", &["zhe"][..], 900.0),
+            ("着", &["zhe"][..], 500.0),
+            ("是", &["shi"][..], 950.0),
+            ("时", &["shi"][..], 600.0),
+            ("好", &["hao"][..], 900.0),
+            ("事", &["shi"][..], 700.0),
+            ("这是", &["zhe", "shi"][..], 800.0),
+            ("好事", &["hao", "shi"][..], 800.0),
+            ("西安", &["xi", "an"][..], 800.0),
+            ("先", &["xian"][..], 900.0),
+        ] {
+            lex.insert(text, syls, w, &table);
+        }
+        let mut cfg = EngineConfig::default();
+        cfg.enable_fuzzy = false;
+        let eng = Engine::new(table, lex, Bigram::new(), Learning::new(), cfg);
+
+        // `zhe's'haoshi`：中间的 `s` 不是音节，但用户已经用分隔符圈定了它的
+        // 边界，应当当成「s 开头的音节」补全，整串才能拼出「这是好事」。
+        let c = eng.candidates("zhe's'haoshi", 9);
+        assert_eq!(c[0].text, "这是好事", "{c:?}");
+        // 打全的分隔符仍然是「只能这么切」的意思，不能靠缩写绕过
+        let c = eng.candidates("xi'an", 9);
+        assert_eq!(c[0].text, "西安", "{c:?}");
+    }
+
+    #[test]
+    fn raw_letters_are_offered_as_english_candidate() {
+        let e = build();
+        let c = e.candidates("nihao", 9);
+        let last = c.last().expect("至少有一个候选");
+        assert_eq!(last.text, "nihao", "原样字母要挂在候选表末尾: {c:?}");
+        assert_eq!(last.kind, CandidateKind::English);
+        // 中文候选照旧排在最前面
+        assert_eq!(c[0].text, "你好", "{c:?}");
+    }
+
+    #[test]
     fn single_letter_gives_characters_of_that_initial() {
         let e = build();
         // `n` / `h` 都不是完整音节，得靠「半个音节展开」出字。
         // 搜狗单打一个字母就是这样：`w` → 我 为 无，`h` → 好 会 和。
         let c = e.candidates("n", 9);
-        assert_eq!(c.len(), 2, "n 应给出 ni 下的两个字: {c:?}");
+        // 末尾那个原样字母是英文候选（见表尾），不算「序号候选」
+        let hits: Vec<_> = c
+            .iter()
+            .filter(|x| x.kind != CandidateKind::English)
+            .collect();
+        assert_eq!(hits.len(), 2, "n 应给出 ni 下的两个字: {c:?}");
         assert_eq!(c[0].text, "你", "{c:?}");
         assert!(c.iter().any(|x| x.text == "尼"), "{c:?}");
         let c = e.candidates("h", 9);
         assert_eq!(c[0].text, "好", "{c:?}");
         assert!(c.iter().any(|x| x.text == "耗"), "{c:?}");
-        // 序号候选是字而不是原样字母
-        assert!(c.iter().all(|x| x.kind != CandidateKind::English), "{c:?}");
+        // 原样字母只出现在最后一位，前面的候选都是字
+        assert_eq!(
+            c.last().map(|x| x.kind),
+            Some(CandidateKind::English),
+            "{c:?}"
+        );
+        assert!(
+            c[..c.len() - 1]
+                .iter()
+                .all(|x| x.kind != CandidateKind::English),
+            "{c:?}"
+        );
     }
 
     #[test]

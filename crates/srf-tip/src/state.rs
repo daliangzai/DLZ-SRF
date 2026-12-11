@@ -86,12 +86,10 @@ enum Plan {
     CommitAndPass,
     /// 切全角/半角
     Width,
-    /// 插入这段文字（组字中先上屏首选）
-    Text(&'static str),
     /// 插入全角字符
     Char(char),
-    /// 插入弯引号，开闭取决于光标前的字符
-    Quote { single: bool },
+    /// 中文标点：成对符号自动补全，弯引号看上下文
+    Punct(keys::Punct),
     /// 交给引擎会话
     Key(Key),
 }
@@ -219,13 +217,6 @@ impl TipState {
                 ));
                 true
             }
-            Plan::Text(text) => {
-                if composing {
-                    self.commit_best(ctx);
-                }
-                self.insert_text(ctx, text);
-                true
-            }
             Plan::Char(ch) => {
                 if composing {
                     self.commit_best(ctx);
@@ -233,16 +224,13 @@ impl TipState {
                 self.insert_text(ctx, &ch.to_string());
                 true
             }
-            Plan::Quote { single } => {
-                // 先上屏首选再读光标前一个字符：这时读到的是刚上屏的那个字，
-                // 引号开闭正好跟着它走（「你好‘」会变成「你好’」）
+            Plan::Punct(punct) => {
+                // 先上屏首选：这时光标前一个字符就是刚上屏的字，后面的引号
+                // 正好落在它右边
                 if composing {
                     self.commit_best(ctx);
                 }
-                let prev = self.prev_char(ctx);
-                let text = keys::smart_quote(single, prev);
-                crate::log::log(format!("引号配对：前一个字 {prev:?} → {text}"));
-                self.insert_text(ctx, text);
+                self.insert_punct(ctx, punct);
                 true
             }
             Plan::Key(key) => {
@@ -319,8 +307,8 @@ impl TipState {
         {
             return match p {
                 keys::Chinese::Separator => Plan::Key(Key::Char('\'')),
-                keys::Chinese::Quote { single } => Plan::Quote { single },
-                keys::Chinese::Text(text) => Plan::Text(text),
+                keys::Chinese::Quote { single } => Plan::Punct(keys::Punct::Quote { single }),
+                keys::Chinese::Text(text) => Plan::Punct(keys::classify(text)),
             };
         }
 
@@ -369,12 +357,6 @@ impl TipState {
                 }
             }
         }
-    }
-
-    /// 光标前一个字符。弯引号配对用，只在按引号时读一次。
-    fn prev_char(&mut self, ctx: &ITfContext) -> Option<char> {
-        self.apply_read(ctx, EditOp::PrevChar)
-            .and_then(|outcome| outcome.prev_char)
     }
 
     /// 配置文件变了就重新加载。每秒最多 stat 一次：`GetFileAttributesEx`
@@ -527,6 +509,80 @@ impl TipState {
         // 光标停在中间时也要整串上屏：标点不能插进还没上屏的拼音中间
         if let Outcome::Commit(text) = self.session.commit_whole(&mut src) {
             self.end_composition(ctx, Some(&text));
+        }
+    }
+
+    /// 中文标点：成对符号补全，弯引号看上下文。
+    ///
+    /// 两条规则，覆盖所有情况：
+    /// - 右边紧邻的字符就是要插入的那个（开符号右边是自己的闭符号，闭符号右边
+    ///   是自己），只把插入点挪过去——这是「收尾」，不再补一对。
+    /// - 其余开工符号时把闭符号一起补上，插入点退回两个符号之间。
+    fn insert_punct(&mut self, ctx: &ITfContext, punct: keys::Punct) {
+        let ahead = self.apply_read(ctx, EditOp::Peek).and_then(|o| o.next_char);
+        match punct {
+            keys::Punct::Plain(text) => self.insert_text(ctx, text),
+            keys::Punct::Open { open, close } => {
+                // 右边已经是配对的闭符号：说明这里有一对空的，光标穿过去
+                if ahead == close.chars().next() {
+                    self.skip_right(ctx, close.chars().count());
+                    return;
+                }
+                self.insert_pair(ctx, open, close, ahead);
+            }
+            keys::Punct::Close(open) => {
+                // 右边就是同一个闭符号：收尾，光标挪过去
+                let close = keys::pair_close(open).unwrap_or("");
+                if ahead == close.chars().next() {
+                    self.skip_right(ctx, close.chars().count());
+                    return;
+                }
+                self.insert_text(ctx, close);
+            }
+            keys::Punct::Quote { single } => {
+                let prev = self.apply_read(ctx, EditOp::Peek).and_then(|o| o.prev_char);
+                let (open, close) = if single {
+                    ("‘", "’")
+                } else {
+                    ("“", "”")
+                };
+                // 右边是闭引号 → 收尾
+                if ahead == close.chars().next() {
+                    self.skip_right(ctx, 1);
+                    return;
+                }
+                // 前一个是字母或汉字 → 这是闭引号
+                if matches!(prev, Some(c) if c.is_alphanumeric()) {
+                    self.insert_text(ctx, close);
+                    return;
+                }
+                self.insert_pair(ctx, open, close, ahead);
+            }
+        }
+    }
+
+    /// 补一对符号并把插入点退到中间。
+    fn insert_pair(&mut self, ctx: &ITfContext, open: &str, close: &str, ahead: Option<char>) {
+        let close_chars = close.chars().count().max(1);
+        let mut text = String::with_capacity(open.len() + close.len());
+        text.push_str(open);
+        text.push_str(close);
+        if self
+            .apply(ctx, EditOp::Pair(text.clone(), close_chars))
+            .is_none()
+        {
+            crate::log::log(format!("成对标点插入失败 {text}"));
+            return;
+        }
+        self.caret = None;
+        self.hide_window();
+        crate::log::log(format!("补全配对 {text}（右边是 {ahead:?}）"));
+    }
+
+    /// 只把插入点往右挪，右边已经有符号了。
+    fn skip_right(&mut self, ctx: &ITfContext, n: usize) {
+        if self.apply(ctx, EditOp::SkipRight(n)).is_none() {
+            crate::log::log("闭符号跳过失败（编辑会话没跑）");
         }
     }
 

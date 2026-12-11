@@ -330,6 +330,12 @@ impl SyllableTable {
                 }
             }
         }
+        // 手打的分隔符把输入切成若干段。段里那串字母如果不是一个完整音节
+        // （`zhe's'haoshi` 里的 `s`），就把它当成声母缩写，展开成以它开头的
+        // 全部音节。没有这一条，强制分词只能用在打全的音节上：`zhe's'` 会
+        // 整串切不通，于是退化成原样英文候选，「这是好事」就永远打不出来。
+        self.expand_abbreviated_segments(input, &separators, &mut edges);
+
         // 从 0 出发的可达位置（不要求走到终点）：剪枝会删掉死路，
         // 所以必须在剪枝前算，否则"打到一半"的位置信息就一起没了
         let mut forward = vec![false; bytes.len() + 1];
@@ -361,6 +367,49 @@ impl SyllableTable {
             complete,
             prefix_len: if complete { bytes.len() } else { prefix_len },
             separators,
+        }
+    }
+
+    /// 把「打出半个音节 + 分隔符」当成缩写补全。
+    ///
+    /// `zhe's'haoshi` 里的 `s` 单独不是音节，但用户的意思很清楚：这一段就是
+    /// 一个以 s 开头的音节。展开成 `shi`、`sha`、`sheng`…全部候选交给评分器，
+    /// 词频自然挑出「是」。展开只在分隔符划定的范围内进行，段长不超过一个
+    /// 音节（6 字母），所以不会把整串输入糊成一团。
+    ///
+    /// 只收「后面跟着分隔符」的段：末尾那一段还在打，用户没标记它的结束，
+    /// 把它当缩写会让 `zhon` 直接变成完整输入，丢掉「半个音节出候选」的手感。
+    fn expand_abbreviated_segments(
+        &self,
+        input: &str,
+        separators: &[usize],
+        edges: &mut [Vec<Edge>],
+    ) {
+        // 没有分隔符就是普通的连续输入，一个字都不展开
+        if separators.is_empty() {
+            return;
+        }
+        let mut start = 0;
+        for &sep in separators {
+            let (a, b) = (start, sep);
+            start = sep + 1;
+            // 空段（连着两个分隔符）和超过一个音节长度的段都不是缩写
+            if b <= a || b - a > 6 {
+                continue;
+            }
+            // 这一段本来就是完整音节：手打的分隔符已经表达了用户的意思，不再加料
+            if edges[a].iter().any(|e| !e.separator && e.end == b) {
+                continue;
+            }
+            let segment = &input[a..b];
+            for syl in self.expand_prefix(segment) {
+                edges[a].push(Edge {
+                    end: b,
+                    syl,
+                    text_len: (b - a) as u8,
+                    separator: false,
+                });
+            }
         }
     }
 }

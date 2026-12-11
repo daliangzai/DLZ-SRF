@@ -33,8 +33,14 @@ pub enum EditOp {
     Update(ITfComposition, String, usize),
     /// 结束组字：`Some` 上屏这些字，`None` 撤销。
     End(Option<ITfComposition>, Option<String>),
-    /// 读光标前一个字符，不改文档。弯引号配对用。
-    PrevChar,
+    /// 读光标前一个和右边一个字符，不改文档。自动补全闭符号用。
+    Peek,
+    /// 在光标处插入一段文字，再把插入点挪回「末尾往前 `usize` 个字符」。
+    /// 成对标点用：插入 `“”`，插入点退回一个字符，落在两个引号中间。
+    Pair(String, usize),
+    /// 只把插入点往右挪 `usize` 个字符，不插任何东西。
+    /// 右边已经是闭符号时用：再按一次引号就是「收尾」，不该补出第二对。
+    SkipRight(usize),
 }
 
 impl EditOp {
@@ -45,7 +51,9 @@ impl EditOp {
             Self::Update(..) => "Update",
             Self::End(Some(_), Some(_)) => "End+上屏",
             Self::End(_, _) => "End+撤销",
-            Self::PrevChar => "PrevChar",
+            Self::Peek => "Peek",
+            Self::Pair(..) => "Pair",
+            Self::SkipRight(_) => "SkipRight",
         }
     }
 }
@@ -59,8 +67,10 @@ pub struct EditOutcome {
     pub composition: Option<ITfComposition>,
     /// 光标位置（屏幕坐标，物理像素）：左、下、行高
     pub caret: Option<(i32, i32, i32)>,
-    /// 光标前一个字符，只有 `PrevChar` 会填
+    /// 光标前一个字符，只有 `Peek` 会填
     pub prev_char: Option<char>,
+    /// 光标右边一个字符，只有 `Peek` 会填
+    pub next_char: Option<char>,
 }
 
 #[implement(ITfEditSession)]
@@ -184,10 +194,29 @@ impl EditSession {
                 Ok(EditOutcome::default())
             }
             EditOp::End(None, None) => Ok(EditOutcome::default()),
-            EditOp::PrevChar => Ok(EditOutcome {
+            EditOp::Peek => Ok(EditOutcome {
                 prev_char: self.prev_char(ec),
+                next_char: self.next_char(ec),
                 ..Default::default()
             }),
+            EditOp::Pair(text, back) => {
+                let range = self.insert_at_selection(ec, text)?;
+                // 插入点落在「开头 + (总字数 - 回退)」处，正好在闭符号之前
+                let chars = text.chars().count().saturating_sub(*back);
+                if let Err(err) = set_selection_within(&self.context, ec, &range, chars as i32) {
+                    crate::log::log(format!("成对标点插入点回退失败 {}", err.code()));
+                }
+                Ok(EditOutcome::default())
+            }
+            EditOp::SkipRight(n) => {
+                // 选区塌到光标处，再往右挪 n 个字符：不插字，只把插入点移过闭符号
+                let Some(range) = self.selection_range(ec) else {
+                    return Err(Error::from_hresult(E_FAIL));
+                };
+                unsafe { range.Collapse(ec, TF_ANCHOR_END) }?;
+                set_selection_within(&self.context, ec, &range, *n as i32)?;
+                Ok(EditOutcome::default())
+            }
         }
     }
 
@@ -252,7 +281,7 @@ impl EditSession {
         None
     }
 
-    /// 光标前一个字符。弯引号配对用。
+    /// 光标前一个字符。引号开闭、自动补全的判断都用它。
     ///
     /// 从选区克隆一份、塌到起点、往前挪一个字符再读——直接动选区会把用户选中的
     /// 文字改掉。文档开头（挪不动）返回 `None`。
@@ -265,15 +294,20 @@ impl EditSession {
         if moved == 0 {
             return None;
         }
-        let mut buf = [0u16; 2];
-        let mut got = 0u32;
-        unsafe { probe.GetText(ec, 0, &mut buf, &mut got) }.ok()?;
-        if got == 0 {
+        read_char(ec, &probe)
+    }
+
+    /// 光标右边一个字符。右边的字已经是闭符号时，按同一个键只把插入点挪过去。
+    fn next_char(&self, ec: u32) -> Option<char> {
+        let range = self.selection_range(ec)?;
+        let probe = unsafe { range.Clone() }.ok()?;
+        unsafe { probe.Collapse(ec, TF_ANCHOR_END) }.ok()?;
+        let mut moved = 0i32;
+        unsafe { probe.ShiftEnd(ec, 1, &mut moved, std::ptr::null()) }.ok()?;
+        if moved == 0 {
             return None;
         }
-        char::decode_utf16(buf[..got as usize].iter().copied())
-            .next()?
-            .ok()
+        read_char(ec, &probe)
     }
 
     /// 当前选区。`caret_of` 的二级退让用。
@@ -290,6 +324,23 @@ impl EditSession {
         }
         unsafe { ManuallyDrop::take(&mut sel[0].range) }
     }
+}
+
+/// 读 range 里的第一个字符。
+///
+/// `GetText` 的 `pcch` 是 in/out：进去是缓冲区长度，出来才是实际写入的字数。
+/// 之前传 0，于是永远读到 0 个字符——Sublime 里每次按引号都拿到 `None`，
+/// 弯引号永远只会是开引号。
+fn read_char(ec: u32, range: &ITfRange) -> Option<char> {
+    let mut buf = [0u16; 2];
+    let mut got = buf.len() as u32;
+    unsafe { range.GetText(ec, 0, &mut buf, &mut got) }.ok()?;
+    if got == 0 {
+        return None;
+    }
+    char::decode_utf16(buf[..(got as usize).min(buf.len())].iter().copied())
+        .next()?
+        .ok()
 }
 
 /// 一次 `GetTextExt`，成功时换算成「左、下、行高」。

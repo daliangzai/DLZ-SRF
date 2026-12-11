@@ -257,10 +257,78 @@ fn punct_table(vk: u32, shift: bool) -> Option<(&'static str, &'static str)> {
     })
 }
 
-/// 弯引号配对：看光标前一个字符决定给开引号还是闭引号。
+/// 中文标点该按「开 / 闭 / 普通」怎么处理。
 ///
-/// 搜狗靠 `punctures.ini` 里「第一次 / 第二次」两条记录轮流输出；这里改成看
-/// 上下文，跟着光标走，改了光标位置也不会错位。
+/// 中文标点几乎都成对：`（）`、`【】`、`《》`、`“”`、`‘’`。用户按了开符号，
+/// 闭符号就该跟着出来，插入点落在中间；再按一次同一个键（或按对应的闭符号键）
+/// 就是把插入点挪过已经在那里的闭符号。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Punct {
+    /// 成对符号的开头，`close` 是它的闭符号
+    Open {
+        open: &'static str,
+        close: &'static str,
+    },
+    /// 成对符号的结尾
+    Close(&'static str),
+    /// 弯引号：同一个键既开又闭，看光标上下文
+    Quote { single: bool },
+    /// 不成对的单个字符
+    Plain(&'static str),
+}
+
+/// 把一个中文标点字符归类。
+pub fn classify(text: &'static str) -> Punct {
+    // 弯引号单独处理：开闭是同一个键
+    match text {
+        "“" | "”" => return Punct::Quote { single: false },
+        "‘" | "’" => return Punct::Quote { single: true },
+        _ => {}
+    }
+    if let Some(close) = pair_close(text) {
+        return Punct::Open { open: text, close };
+    }
+    if let Some(open) = pair_open(text) {
+        return Punct::Close(open);
+    }
+    Punct::Plain(text)
+}
+
+/// 中文标点里成对出现的那些：按下开符号时，闭符号一起补上。
+///
+/// 用户要的这一条：打 `“` 自动补 `”`，插入点落在中间，接着打的字就在引号里。
+/// 方括号、圆括号、书名号同理；`Shift+[` 出的 `｛` 也补 `｝`。
+pub fn pair_close(open: &str) -> Option<&'static str> {
+    Some(match open {
+        "“" => "”",
+        "‘" => "’",
+        "【" => "】",
+        "（" => "）",
+        "《" => "》",
+        "〈" => "〉",
+        "「" => "」",
+        "『" => "』",
+        "｛" => "｝",
+        _ => return None,
+    })
+}
+
+/// 反向查：这个闭符号属于哪个开符号。按闭符号键时用来配对。
+pub fn pair_open(close: &str) -> Option<&'static str> {
+    Some(match close {
+        "”" => "“",
+        "’" => "‘",
+        "】" => "【",
+        "）" => "（",
+        "》" => "《",
+        "〉" => "〈",
+        "」" => "「",
+        "』" => "『",
+        "｝" => "｛",
+        _ => return None,
+    })
+}
+
 pub fn smart_quote(single: bool, prev: Option<char>) -> &'static str {
     let opening = match prev {
         None => true,
@@ -387,6 +455,32 @@ mod tests {
             chinese_punct(0xBD, true, true, false),
             Some(Chinese::Text("——"))
         );
+    }
+
+    #[test]
+    fn bracket_pairs_are_classified_both_ways() {
+        use super::{Punct, classify};
+        assert_eq!(
+            classify("【"),
+            Punct::Open {
+                open: "【",
+                close: "】"
+            }
+        );
+        assert_eq!(classify("】"), Punct::Close("【"));
+        assert_eq!(
+            classify("《"),
+            Punct::Open {
+                open: "《",
+                close: "》"
+            }
+        );
+        assert_eq!(classify("）"), Punct::Close("（"));
+        assert_eq!(classify("。"), Punct::Plain("。"));
+        assert_eq!(classify("，"), Punct::Plain("，"));
+        // 弯引号单独归类，开闭取决于上下文
+        assert_eq!(classify("“"), Punct::Quote { single: false });
+        assert_eq!(classify("’"), Punct::Quote { single: true });
     }
 
     #[test]

@@ -62,6 +62,9 @@ struct PanelState {
     engine: EngineHandle,
     /// 已经上屏、等着一起复制的文字
     committed: String,
+    /// 成对标点的闭符号，从内到外压在这里。面板没有文档光标可挪，所以闭符号
+    /// 先欠着，最后拼到 `committed` 后面——中间打的字自然落在两个符号之间。
+    pending_close: Vec<&'static str>,
     width: i32,
     height: i32,
     corner: i32,
@@ -89,6 +92,36 @@ struct PanelState {
     display_table: srf_engine::syllable::SyllableTable,
 }
 
+impl PanelState {
+    /// 落一个开符号，闭符号压进栈里欠着；同一个开符号再按一次就把最内层收掉。
+    fn push_pair(&mut self, open: &'static str, close: &'static str) {
+        if self.pending_close.last() == Some(&close) {
+            self.pending_close.pop();
+            self.committed.push_str(close);
+            return;
+        }
+        self.committed.push_str(open);
+        self.pending_close.push(close);
+    }
+
+    /// 落一个闭符号：栈顶正好欠着它就收尾，否则直接追加。
+    fn push_close(&mut self, close: &'static str) {
+        if self.pending_close.last() == Some(&close) {
+            self.pending_close.pop();
+        }
+        self.committed.push_str(close);
+    }
+
+    /// 最终要交给剪贴板的文字：已上屏 + 欠着的闭符号（从内到外）。
+    fn text(&self) -> String {
+        let mut out = self.committed.clone();
+        for c in self.pending_close.iter().rev() {
+            out.push_str(c);
+        }
+        out
+    }
+}
+
 impl PastePanel {
     pub fn new(engine: EngineHandle, page_size: usize) -> Result<Self> {
         unsafe {
@@ -107,6 +140,7 @@ impl PastePanel {
                 session: Session::new(page_size),
                 engine,
                 committed: String::new(),
+                pending_close: Vec::new(),
                 width: 420,
                 height: 160,
                 corner: 12,
@@ -166,6 +200,7 @@ impl PastePanel {
             let st = &mut *self.state;
             st.session = Session::new(page_size);
             st.committed.clear();
+            st.pending_close.clear();
             apply_theme(self.hwnd, st, appearance);
             layout(self.hwnd);
             place(self.hwnd);
@@ -361,20 +396,20 @@ unsafe fn handle_key(hwnd: HWND, vk: u32) -> Handled {
                 {
                     st.committed.push_str(&text);
                 }
-                return Handled::Close(st.committed.clone());
+                return Handled::Close(st.text());
             }
             v if v == VK_BACK.0 as u32 => {
                 if st.session.is_active() {
                     let mut src = st.engine.source();
                     if let Outcome::Cancelled = st.session.handle(Key::Backspace, &mut src) {
                         // 退到空了就回退一格已上屏的文字，整句输入里这是最顺手的行为
-                        if st.committed.pop().is_none() {
+                        if st.committed.pop().is_none() && st.pending_close.pop().is_none() {
                             return Handled::Redraw;
                         }
                     }
                     return Handled::Redraw;
                 }
-                if st.committed.pop().is_none() {
+                if st.committed.pop().is_none() && st.pending_close.pop().is_none() {
                     return Handled::Ignore;
                 }
                 return Handled::Redraw;
@@ -402,14 +437,34 @@ unsafe fn handle_key(hwnd: HWND, vk: u32) -> Handled {
                     if composing {
                         let _ = self_commit(st);
                     }
+                    // 面板没有文档光标，闭符号先欠在 `pending_close` 里。
+                    // 前一个字是字母/汉字时这是闭引号，否则是开引号。
                     let prev = st.committed.chars().last();
-                    st.committed.push_str(keys::smart_quote(single, prev));
+                    let (open, close) = if single {
+                        ("‘", "’")
+                    } else {
+                        ("“", "”")
+                    };
+                    if matches!(prev, Some(c) if c.is_alphanumeric()) {
+                        st.push_close(close);
+                    } else if st.pending_close.last() == Some(&close) {
+                        // 引号还空着：再按一次就是收尾
+                        st.push_close(close);
+                    } else {
+                        st.push_pair(open, close);
+                    }
                 }
                 keys::Chinese::Text(text) => {
                     if composing {
                         let _ = self_commit(st);
                     }
-                    st.committed.push_str(text);
+                    match keys::classify(text) {
+                        keys::Punct::Open { open, close } => st.push_pair(open, close),
+                        keys::Punct::Close(open) => {
+                            st.push_close(keys::pair_close(open).unwrap_or(text))
+                        }
+                        _ => st.committed.push_str(text),
+                    }
                 }
             }
             return Handled::Redraw;
@@ -608,8 +663,9 @@ unsafe fn paint(hwnd: HWND) {
             right: st.width - pad,
             bottom: st.text_top + st.row_gap,
         };
-        if !st.committed.is_empty() {
-            let mut wide: Vec<u16> = st.committed.encode_utf16().collect();
+        let composed = st.text();
+        if !composed.is_empty() {
+            let mut wide: Vec<u16> = composed.encode_utf16().collect();
             let mut size = SIZE::default();
             let _ = GetTextExtentPoint32W(hdc, &wide, &mut size);
             SetTextColor(hdc, colorref(st.fg));
@@ -676,7 +732,7 @@ unsafe fn paint(hwnd: HWND) {
                 );
             }
         }
-        if st.committed.is_empty() && st.session.input().is_empty() {
+        if composed.is_empty() && st.session.input().is_empty() {
             let mut wide: Vec<u16> = "输入拼音，回车把文字放进剪贴板".encode_utf16().collect();
             SetTextColor(hdc, colorref(st.dim));
             DrawTextW(hdc, &mut wide, &mut r, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
@@ -736,8 +792,8 @@ unsafe fn paint(hwnd: HWND) {
             &mut rc,
             DT_LEFT | DT_SINGLELINE | DT_VCENTER,
         );
-        if !st.committed.is_empty() {
-            let mut wide: Vec<u16> = format!("{} 字", st.committed.chars().count())
+        if !composed.is_empty() {
+            let mut wide: Vec<u16> = format!("{} 字", composed.chars().count())
                 .encode_utf16()
                 .collect();
             SetTextColor(hdc, colorref(st.accent));
