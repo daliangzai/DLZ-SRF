@@ -19,13 +19,20 @@ use srf_ipc::shm::Channel;
 /// 引擎应答超时。超过就当作这次没有候选，绝不让按键卡住。
 const RESPONSE_TIMEOUT_MS: u32 = 80;
 
+/// 引擎空闲多久自己退出（秒）。半小时内没人打字就放开 147 MB 词库内存。
+const ENGINE_IDLE_EXIT_SECS: &str = "1800";
+
+/// 两次拉起引擎之间的最短间隔。引擎启动失败（词库缺失、路径不对）时
+/// 别每次按键都起一个进程，那样会把系统拖垮。
+const SPAWN_COOLDOWN: Duration = Duration::from_secs(5);
+
 /// 引擎连接槽。整个 TIP 每线程一份。
 pub struct EngineHandle(Rc<RefCell<EngineSlot>>);
 
 struct EngineSlot {
     channel: Option<Channel>,
-    /// 已经尝试拉起过引擎，别每次按键都 spawn 一个进程
-    spawned: bool,
+    /// 上次尝试拉起引擎的时间
+    last_spawn: Option<Instant>,
     dir: PathBuf,
 }
 
@@ -33,7 +40,7 @@ impl Default for EngineSlot {
     fn default() -> Self {
         Self {
             channel: None,
-            spawned: false,
+            last_spawn: None,
             dir: PathBuf::from("."),
         }
     }
@@ -66,12 +73,18 @@ impl EngineHandle {
             slot.channel = Some(ch);
             return;
         }
-        if !slot.spawned {
-            slot.spawned = true;
-            let dir = slot.dir.clone();
-            if let Some(exe) = find_engine_exe(&dir) {
-                spawn_engine(&exe, &dir);
-            }
+        let now = Instant::now();
+        let due = slot
+            .last_spawn
+            .map(|t| now.duration_since(t) >= SPAWN_COOLDOWN)
+            .unwrap_or(true);
+        if !due {
+            return;
+        }
+        slot.last_spawn = Some(now);
+        let dir = slot.dir.clone();
+        if let Some(exe) = find_engine_exe(&dir) {
+            spawn_engine(&exe, &dir);
         }
     }
 
@@ -170,23 +183,58 @@ fn dict_path(install_dir: &Path) -> PathBuf {
     installed
 }
 
+/// 拉起引擎进程。
+///
+/// 用 `CreateProcessW` 而不是 `std::process::Command`：后者创建子进程时允许句柄继承，
+/// 引擎会顺带拿到宿主进程的 stdout 管道和一堆 COM 相关句柄。管道握在引擎手里，
+/// 宿主那边就永远等不到 EOF（命令行测试卡住、父进程退出变慢）。这里显式
+/// `bInheritHandles = FALSE`，再加 `CREATE_NO_WINDOW`，引擎彻底独立。
 fn spawn_engine(exe: &Path, install_dir: &Path) {
-    use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{
+        CREATE_NO_WINDOW, CreateProcessW, PROCESS_INFORMATION, STARTUPINFOW, STARTUPINFOW_FLAGS,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
+    use windows::core::{PCWSTR, PWSTR};
+
     let dict = dict_path(install_dir);
-    let mut cmd = std::process::Command::new(exe);
-    cmd.args([
-        "serve",
-        "--dict",
-        &dict.to_string_lossy(),
-        "--idle-exit",
-        "0",
-    ])
-    .creation_flags(CREATE_NO_WINDOW)
-    .stdin(std::process::Stdio::null())
-    .stdout(std::process::Stdio::null())
-    .stderr(std::process::Stdio::null());
-    let _ = cmd.spawn();
+    let mut cmdline: Vec<u16> = format!(
+        "\"{}\" serve --dict \"{}\" --idle-exit {}",
+        exe.display(),
+        dict.display(),
+        ENGINE_IDLE_EXIT_SECS
+    )
+    .encode_utf16()
+    .chain(std::iter::once(0))
+    .collect();
+
+    let startup = STARTUPINFOW {
+        cb: std::mem::size_of::<STARTUPINFOW>() as u32,
+        dwFlags: STARTUPINFOW_FLAGS(0x0000_0001), // STARTF_USESHOWWINDOW
+        wShowWindow: SW_HIDE.0 as u16,
+        ..Default::default()
+    };
+    let mut info = PROCESS_INFORMATION::default();
+
+    unsafe {
+        let ok = CreateProcessW(
+            PCWSTR::null(),
+            Some(PWSTR(cmdline.as_mut_ptr())),
+            None,
+            None,
+            false,
+            CREATE_NO_WINDOW,
+            None,
+            PCWSTR::null(),
+            &startup,
+            &mut info,
+        );
+        if ok.is_ok() {
+            // 引擎独立运行，句柄留着只会泄漏
+            let _ = CloseHandle(info.hProcess);
+            let _ = CloseHandle(info.hThread);
+        }
+    }
 }
 
 /// 本 DLL 所在目录。

@@ -34,9 +34,10 @@ mod edit;
 mod keys;
 mod register;
 mod sinks;
-mod source;
+pub mod source;
 mod state;
 
+pub use display::GUID_ATTR;
 pub use register::{clsid_string, module_path, register, unregister};
 
 /// TIP 的 CLSID。

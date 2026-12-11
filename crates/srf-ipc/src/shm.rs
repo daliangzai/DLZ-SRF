@@ -239,6 +239,39 @@ impl Drop for Channel {
     }
 }
 
+/// 引擎进程的单实例锁。
+///
+/// TIP 可能在多个宿主进程里同时发现引擎没起（浏览器刚启动、输入法刚切过来），
+/// 各自 `spawn` 一个。两个引擎读同一份请求，一个应答被另一个覆盖，排到一半的
+/// 候选会莫名其妙变回上次的结果。用命名互斥量把后面那些挡在门外。
+///
+/// 拿不到锁说明已经有引擎在跑，调用方直接退出即可。
+pub struct InstanceGuard {
+    mutex: HANDLE,
+}
+
+impl InstanceGuard {
+    /// 尝试成为唯一实例。已有实例在跑时返回 `None`。
+    pub fn try_acquire() -> Option<Self> {
+        let name = wide(&format!("{NS}.engine"));
+        let mutex = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
+        if mutex.is_null() {
+            return None;
+        }
+        if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+            close(mutex);
+            return None;
+        }
+        Some(Self { mutex })
+    }
+}
+
+impl Drop for InstanceGuard {
+    fn drop(&mut self) {
+        close(self.mutex);
+    }
+}
+
 fn close(h: HANDLE) {
     if !h.is_null() {
         unsafe {
@@ -255,12 +288,15 @@ fn wide(s: &str) -> Vec<u16> {
 // windows-sys 的最小封装。只用到这几个调用，直接写签名比引一个抽象层省事。
 // ---------------------------------------------------------------------------
 
+#[allow(clippy::upper_case_acronyms)]
 type HANDLE = *mut std::ffi::c_void;
 
 const INVALID_HANDLE_VALUE: HANDLE = -1isize as HANDLE;
 const PAGE_READWRITE: u32 = 0x04;
 const FILE_MAP_ALL_ACCESS: u32 = 0xF001F;
 const WAIT_OBJECT_0: u32 = 0;
+/// `CreateMutexW` 报告「同名对象已存在」的错误码。
+const ERROR_ALREADY_EXISTS: u32 = 183;
 
 #[link(name = "kernel32")]
 unsafe extern "system" {
@@ -291,6 +327,8 @@ unsafe extern "system" {
     fn SetEvent(event: HANDLE) -> i32;
     fn WaitForSingleObject(handle: HANDLE, millis: u32) -> u32;
     fn CloseHandle(handle: HANDLE) -> i32;
+    fn CreateMutexW(attributes: *const std::ffi::c_void, owner: i32, name: *const u16) -> HANDLE;
+    fn GetLastError() -> u32;
 }
 
 fn create_event(name: &str, manual: bool, initial: bool) -> io::Result<HANDLE> {
@@ -401,3 +439,4 @@ mod tests {
         assert!(h.is_null(), "不存在的映射必须返回 NULL");
     }
 }
+

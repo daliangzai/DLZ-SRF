@@ -334,7 +334,17 @@ fn type_input(input: &str, dict: &Path, limit: usize, fuzzy: bool, verbose: bool
 /// 引擎进程没有窗口、不碰 UI，崩溃了也不会带走正在打字的程序。
 fn serve(dict: &Path, idle_exit: u64, max_requests: u64) -> Result<()> {
     use srf_ipc::Response;
-    use srf_ipc::shm::Channel;
+    use srf_ipc::shm::{Channel, InstanceGuard};
+
+    // 先抢单实例锁，再读词库：同时被几个宿主进程拉起时，只留一个，
+    // 其余立刻退出，省下这几百毫秒和 147 MB
+    let _guard = match InstanceGuard::try_acquire() {
+        Some(guard) => guard,
+        None => {
+            println!("已有引擎在运行，本次启动退出");
+            return Ok(());
+        }
+    };
 
     let table = SyllableTable::new(&fuzzy_rules());
     let started = Instant::now();
