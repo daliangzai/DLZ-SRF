@@ -531,6 +531,7 @@ dependencies = [
  "srf-engine",
  "srf-ipc",
  "srf-tip",
+ "srf-ui",
  "tracing",
  "tracing-subscriber",
  "windows",

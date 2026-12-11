@@ -59,6 +59,8 @@ struct WindowState {
     items: Vec<String>,
     rects: Vec<RECT>,
     hint: String,
+    /// 本页里被高亮的候选下标，方向键移动它
+    highlight: usize,
     width: i32,
     height: i32,
     corner: i32,
@@ -102,6 +104,7 @@ impl CandidateWindow {
                 items: Vec::new(),
                 rects: Vec::new(),
                 hint: String::new(),
+                highlight: 0,
                 width: 240,
                 height: 40,
                 corner: 10,
@@ -143,12 +146,21 @@ impl CandidateWindow {
     }
 
     /// 换一批候选并重新排版。窗口大小按实测文字宽度算，不会截断。
-    pub fn update(&mut self, items: &[String], hint: &str, appearance: &Appearance) {
+    ///
+    /// `highlight` 是本页里要强调的那个，空格上屏的就是它。
+    pub fn update(
+        &mut self,
+        items: &[String],
+        hint: &str,
+        highlight: usize,
+        appearance: &Appearance,
+    ) {
         unsafe {
             let st = &mut *self.state;
             // 复用缓冲：每按一个键都重新分配一批 String,GC 压力全落在打字线程上
             st.items.clear();
             st.items.extend(items.iter().cloned());
+            st.highlight = highlight.min(st.items.len().saturating_sub(1));
             if st.hint != hint {
                 st.hint.clear();
                 st.hint.push_str(hint);
@@ -406,8 +418,11 @@ unsafe fn paint(hwnd: HWND) {
 
         for (i, item) in st.items.iter().enumerate() {
             let Some(rc) = st.rects.get(i) else { continue };
-            // 首选是空格会上的那个，给它强调色
-            SetTextColor(hdc, colorref(if i == 0 { st.accent } else { st.fg }));
+            // 高亮那个是空格会上的，给它强调色
+            SetTextColor(
+                hdc,
+                colorref(if i == st.highlight { st.accent } else { st.fg }),
+            );
             let label = format!("{}.{}", i + 1, item);
             let mut wide: Vec<u16> = label.encode_utf16().collect();
             let mut r = *rc;

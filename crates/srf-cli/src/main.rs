@@ -99,6 +99,8 @@ enum Command {
     },
     /// 查看安装、注册表、引擎进程状态
     Status,
+    /// 打开设置界面（原生窗口，改完保存即生效）
+    Settings,
 }
 
 #[derive(Subcommand)]
@@ -170,6 +172,7 @@ fn main() -> Result<()> {
         Command::Install { dict, stage_only } => install(&dict, stage_only),
         Command::Uninstall { keep_files } => uninstall(keep_files),
         Command::Status => install::status(),
+        Command::Settings => srf_ui::settings_window::show().context("设置窗口启动失败"),
     }
 }
 
