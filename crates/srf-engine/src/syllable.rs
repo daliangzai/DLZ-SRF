@@ -53,7 +53,14 @@ pub struct Edge {
     pub end: usize,
     pub syl: Syl,
     pub text_len: u8,
+    /// 强制分词符（`'`）边。它不产生音节，只表示「这里必须断开」，
+    /// 切分器见到它照常前进，但不允许任何音节跨过它。
+    pub separator: bool,
 }
+
+/// 用户手打的强制分词符。搜狗用单引号：`xi'an` 只能切成 `xi` + `an`，
+/// 不会合成「现」；`fang'an` 同理只出「方案」不出「反感」。
+pub const SEPARATOR: u8 = b'\'';
 
 /// 切分结果。`edges[i]` 是从第 `i` 个字符出发的所有可行音节。
 #[derive(Debug, Clone)]
@@ -172,6 +179,9 @@ impl SyllableTable {
 
     /// 切分。非 ASCII 输入直接返回空 lattice（交给英文通道）。
     pub fn split(&self, input: &str) -> Lattice {
+        // 末尾的分隔符没有语义：用户打完最后一个音节顺手按了 `'`，
+        // 不该因为「多一个分隔符」把整串判成切不完。
+        let input = input.trim_end_matches(SEPARATOR as char);
         if !input.is_ascii() {
             return Lattice {
                 edges: vec![Vec::new(); 1],
@@ -183,15 +193,31 @@ impl SyllableTable {
         let bytes = input.as_bytes();
         let mut edges: Vec<Vec<Edge>> = vec![Vec::new(); bytes.len() + 1];
         for start in 0..bytes.len() {
+            // 强制分词符自己占一条边：切分器可以走过去，但不能在这里合成音节
+            if bytes[start] == SEPARATOR {
+                edges[start].push(Edge {
+                    end: start + 1,
+                    syl: Syl(u16::MAX),
+                    text_len: 1,
+                    separator: true,
+                });
+                continue;
+            }
             // 最长音节 6 字母：zhuang / chuang
             for len in 1..=6.min(bytes.len() - start) {
                 let end = start + len;
                 let slice = &input[start..end];
+                // 音节不能跨过分隔符：`xi'an` 里的 `xia`、`xian` 都必须被禁止，
+                // 否则手打的分隔符等于白打
+                if slice.as_bytes().contains(&SEPARATOR) {
+                    break;
+                }
                 for &syl in self.variants(slice) {
                     edges[start].push(Edge {
                         end,
                         syl,
                         text_len: len as u8,
+                        separator: false,
                     });
                 }
             }
@@ -258,8 +284,7 @@ mod tests {
     }
 
     #[test]
-    fn syllable_table_covers_standard_pinyin() {
-        let t = table();
+    fn syllable_table_covers_standard_pinyin() {        let t = table();
         assert!(
             t.len() >= 410,
             "无调拼音音节表至少 410 条（含 lv/lve 与 lue/nue 两种 ü 写法），实际 {}",
@@ -380,5 +405,38 @@ mod tests {
         let l = table().split("你好");
         assert!(l.is_empty());
         assert!(!l.complete);
+    }
+
+    #[test]
+    fn separator_forbids_syllables_spanning_it() {
+        let t = table();
+        // `xian` 同时能切出「现」和「西」+「安」；`xi'an` 只允许后者
+        let l = t.split("xi'an");
+        assert!(l.complete, "xi'an 应该能切完");
+        let starts: Vec<&str> = l.edges[0].iter().map(|e| t.name(e.syl)).collect();
+        assert!(
+            starts.iter().all(|s| *s == "xi" || *s == "x"),
+            "pos 0 不该出现 xia/xian：{starts:?}"
+        );
+        assert!(
+            !l.edges[0].iter().any(|e| e.separator),
+            "分隔符不在第 0 个位置"
+        );
+        assert!(
+            l.edges[2].iter().any(|e| e.separator && e.end == 3),
+            "第 2 个字节 `'` 必须有一条前进边"
+        );
+    }
+
+    #[test]
+    fn separator_does_not_break_completeness() {
+        let t = table();
+        // 打 `fang'an` 时用户是在说「方案」，不是「反感」
+        let l = t.split("fang'an");
+        assert!(l.complete);
+        // 末尾多余的分隔符不该把整串判成切不完
+        let l = t.split("nihao'");
+        assert!(l.complete);
+        assert_eq!(l.len, 5, "末尾分隔符不计入长度");
     }
 }

@@ -344,8 +344,8 @@ fn type_input(input: &str, dict: &Path, limit: usize, fuzzy: bool, verbose: bool
 /// 这里只做一件事——把请求翻译成候选。分词、上屏、光标跟随都在 TIP 那边；
 /// 引擎进程没有窗口、不碰 UI，崩溃了也不会带走正在打字的程序。
 fn serve(dict: &Path, idle_exit: u64, max_requests: u64) -> Result<()> {
-    use srf_ipc::Response;
     use srf_ipc::shm::{Channel, InstanceGuard};
+    use srf_ipc::{Op, Response};
 
     // 先抢单实例锁，再读词库：同时被几个宿主进程拉起时，只留一个，
     // 其余立刻退出，省下这几百毫秒和 147 MB
@@ -363,36 +363,77 @@ fn serve(dict: &Path, idle_exit: u64, max_requests: u64) -> Result<()> {
     // 引擎 PID，TIP 每次按键都会误判「引擎已退出」而重复拉起进程。
     channel.publish_engine_pid(std::process::id());
 
-    let table = SyllableTable::new(&fuzzy_rules());
+    // 设置界面保存后发这个事件让引擎自己退出，下一次按键 TIP 会用新配置重新拉起。
+    let shutdown = srf_ipc::shm::create_shutdown_event().ok();
+    if let Some(h) = shutdown {
+        srf_ipc::shm::clear_shutdown(h);
+    }
+    // 引擎必须读和 TIP 同一份配置。以前这里写的是 `Settings::default()`，
+    // 结果是「TIP 里改的模糊音、每页候选数、纠错在引擎这边完全不生效」。
+    let settings = load_settings();
+    let learn_path = settings.dict.user_dir.join("learning.txt");
+
+    // 模糊音与纠错本质上是同一件事：把两个写法的音节归成一个等价类
+    // （`zong` ↔ `zhong`，`gn` → `ng`），所以合成一张表交给音节表。
+    let mut rules = settings.engine.fuzzy_pairs();
+    rules.extend(settings.engine.correction_pairs());
+    let table = SyllableTable::new(&rules);
     let started = Instant::now();
     let mut lex = Lexicon::new();
     let (added, skipped) = lex
         .load_file(dict, &table)
         .with_context(|| format!("读取词库 {} 失败", dict.display()))?;
-    let engine = Engine::new(
-        table,
-        lex,
-        Bigram::new(),
-        Learning::new(),
-        Settings::default().engine,
-    );
+
+    let learning = match Learning::load(&learn_path) {
+        Ok(l) => l,
+        Err(err) => {
+            emit!("学习记录读不出来（{}），按空记录启动", err);
+            Learning::new()
+        }
+    };
+    let learned_words = learning.word_count();
+    let mut engine = Engine::new(table, lex, Bigram::new(), learning, settings.engine.clone());
     emit!(
-        "词库 {added} 条（跳过 {skipped}），加载 {:.0?}",
+        "词库 {added} 条（跳过 {skipped}），加载 {:.0?}；学习记录 {learned_words} 词",
         started.elapsed()
     );
 
     emit!("引擎就绪，等 TIP 请求（Ctrl+C 退出）");
 
-    // 一次请求最多给这么多候选，够翻三页
-    const SERVE_LIMIT: usize = 32;
+    // 一次请求最多给这么多候选。共享区现在放得下 64 个，够翻七页；
+    // 再往后的翻页由 TIP 带 `page_start` 续拉，不必一次全给。
+    const SERVE_LIMIT: usize = srf_ipc::MAX_CANDIDATES;
     let mut handled: u64 = 0;
     let mut idle_ms: u64 = 0;
     let wait_ms: u32 = 500;
+    let mut last_save = Instant::now();
+    // 学习记录最多 10 秒落一次盘：学到的词不至于因为引擎被强杀全丢，
+    // 也不至于每敲一个字就写一次磁盘。
+    const SAVE_EVERY: std::time::Duration = std::time::Duration::from_secs(10);
 
     loop {
+        // 设置界面要求重启：这一轮可能刚答完，干净退出
+        if let Some(h) = shutdown
+            && srf_ipc::shm::shutdown_requested(h)
+        {
+            emit!("收到重启请求，退出");
+            break;
+        }
         match channel.wait_request(wait_ms) {
             Some(req) => {
                 idle_ms = 0;
+                if req.op == Op::Learn as u8 {
+                    // 上屏记录：更新词频与搭配，不产生候选
+                    engine.observe(req.composition_text(), req.previous_text());
+                    channel.publish(&Response::empty(req.seq));
+                    handled += 1;
+                    if last_save.elapsed() >= SAVE_EVERY && engine.learning().is_dirty() {
+                        let _ = engine.learning_mut().save(&learn_path);
+                        last_save = Instant::now();
+                    }
+                    continue;
+                }
+
                 let input = req.composition_text().to_ascii_lowercase();
                 let page_size = req.page_size.max(1) as usize;
                 let page_start = req.page_start as usize;
@@ -421,16 +462,52 @@ fn serve(dict: &Path, idle_exit: u64, max_requests: u64) -> Result<()> {
                 handled += 1;
                 if max_requests > 0 && handled >= max_requests {
                     emit!("已处理 {handled} 个请求，退出");
-                    return Ok(());
+                    break;
+                }
+                if last_save.elapsed() >= SAVE_EVERY && engine.learning().is_dirty() {
+                    let _ = engine.learning_mut().save(&learn_path);
+                    last_save = Instant::now();
                 }
             }
             None => {
                 idle_ms += wait_ms as u64;
                 if idle_exit > 0 && idle_ms >= idle_exit * 1000 {
                     emit!("空闲 {idle_exit}s，退出");
-                    return Ok(());
+                    break;
                 }
             }
+        }
+    }
+
+    // 退出前一定落盘：这些是用户敲出来的词频，丢了要重新「教」一遍
+    if let Err(err) = engine.learning_mut().save(&learn_path) {
+        emit!("学习记录保存失败：{err}");
+    } else {
+        emit!(
+            "学习记录已保存（{} 词）→ {}",
+            engine.learning().word_count(),
+            learn_path.display()
+        );
+    }
+    // 退出信号是手动重置事件，不清掉的话下一个引擎一启动就会被立刻打死
+    if let Some(h) = shutdown {
+        srf_ipc::shm::clear_shutdown(h);
+        unsafe { windows::Win32::Foundation::CloseHandle(windows::Win32::Foundation::HANDLE(h)) }
+            .ok();
+    }
+    Ok(())
+}
+
+/// 读配置，读不出来就用默认值并能跑。
+///
+/// 引擎进程由 TIP 拉起，没有控制台给人看报错，所以这里任何失败都必须降级而不是退出。
+fn load_settings() -> Settings {
+    let path = Settings::default_path();
+    match Settings::load_or_create(&path) {
+        Ok(s) => s,
+        Err(err) => {
+            emit!("配置读不出来（{err}），按默认值启动");
+            Settings::default()
         }
     }
 }
@@ -442,20 +519,7 @@ fn probe(input: &str, timeout: u32) -> Result<()> {
 
     let channel = Channel::connect().context("连不上引擎进程：先运行 `srf serve`")?;
 
-    let mut req = srf_ipc::Request {
-        seq: 0,
-        composition: [0; srf_ipc::MAX_COMPOSITION],
-        composition_len: 0,
-        page_start: 0,
-        page_size: 9,
-        _pad0: 0,
-        caret_x: 0,
-        caret_y: 0,
-        caret_h: 0,
-        _pad1: 0,
-        target_hwnd: 0,
-    };
-    req.set_composition(input);
+    let req = srf_ipc::Request::candidates(input, 0, 9);
 
     let started = Instant::now();
     let seq = channel.submit(&req);

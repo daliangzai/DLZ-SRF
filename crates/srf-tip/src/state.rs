@@ -49,6 +49,11 @@ pub struct TipState {
     pub doc_sink: Option<ITfThreadMgrEventSink>,
     pub doc_cookie: Option<u32>,
     pub settings: Settings,
+    /// 配置文件路径与上次读到的时间戳。设置界面保存后靠它热更新，
+    /// 不必让用户为了改个字号把 Chrome 重启一遍。
+    pub settings_path: PathBuf,
+    pub settings_mtime: Option<std::time::SystemTime>,
+    pub last_settings_check: std::time::Instant,
     pub window: Option<CandidateWindow>,
     pub engine: EngineHandle,
     /// Shift 单独按下、还没被别的键"用掉"。松开时若仍为真就切换中英文。
@@ -72,6 +77,9 @@ impl TipState {
         let mut settings = Settings::load_or_create(&path).unwrap_or_default();
         settings.sanitize();
         let full_width = settings.engine.full_width;
+        let settings_mtime = std::fs::metadata(&path)
+            .and_then(|m| m.modified())
+            .ok();
         Self {
             thread_mgr: None,
             client_id: 0,
@@ -87,6 +95,9 @@ impl TipState {
             doc_sink: None,
             doc_cookie: None,
             settings,
+            settings_path: path,
+            settings_mtime,
+            last_settings_check: std::time::Instant::now(),
             window: None,
             engine: EngineHandle::new(install_dir),
             shift_alone: false,
@@ -124,6 +135,10 @@ impl TipState {
 
     fn handle_vk_inner(&mut self, ctx: &ITfContext, vk: u32) -> bool {
         self.context = Some(ctx.clone());
+
+        // 设置界面保存后配置会变。每秒最多查一次文件时间戳，变了就整份换掉：
+        // 字号、每页候选数、中文标点这些设置按下一次键就生效，不用重启宿主。
+        self.reload_settings_if_changed();
 
         // 全角状态是全局的（共享内存里那份），别的窗口刚切过就跟着变。
         // 一次原子读，不重连、不起进程。
@@ -254,10 +269,35 @@ impl TipState {
         }
     }
 
+    /// 配置文件变了就重新加载。每秒最多 stat 一次：`GetFileAttributesEx`
+    /// 级别的开销，落在每键路径上几乎测不出来。
+    fn reload_settings_if_changed(&mut self) {
+        const CHECK_EVERY: std::time::Duration = std::time::Duration::from_millis(1000);
+        if self.last_settings_check.elapsed() < CHECK_EVERY {
+            return;
+        }
+        self.last_settings_check = std::time::Instant::now();
+        let Ok(meta) = std::fs::metadata(&self.settings_path) else {
+            return;
+        };
+        let mtime = meta.modified().ok();
+        if mtime == self.settings_mtime {
+            return;
+        }
+        let Ok(mut fresh) = Settings::load_or_create(&self.settings_path) else {
+            return;
+        };
+        fresh.sanitize();
+        self.settings_mtime = mtime;
+        // 页长只影响排版，不需要重查候选
+        self.session.set_page_size(fresh.engine.page_size);
+        self.settings = fresh;
+        crate::log::log("配置已更新（设置界面保存）");
+    }
+
     /// 全角模式下这个键该出的字符。条件与 `handle_vk_inner` 里完全一致，
     /// 两处共用一份判断，否则会出现「测试时吃键、真正按下却放行」的双字。
-    fn width_char_for(&self, vk: u32) -> Option<char> {
-        if !self.full_width || !keys::is_width_key(vk) {
+    fn width_char_for(&self, vk: u32) -> Option<char> {        if !self.full_width || !keys::is_width_key(vk) {
             return None;
         }
         let letter = matches!(vk, 0x41..=0x5A);
@@ -463,7 +503,7 @@ impl TipState {
         let Some(win) = self.window.as_mut() else {
             return;
         };
-        win.update(&items, &hint, &appearance);
+        win.update(&items, &hint, self.session.highlight(), &appearance);
         match self.caret {
             Some((x, y, h)) => {
                 win.show_at(x, y, h);

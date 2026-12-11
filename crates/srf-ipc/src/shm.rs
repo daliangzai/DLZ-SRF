@@ -28,7 +28,7 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 ///
 /// v2：头部多了引擎 PID。旧版残留的共享内存会被任何还活着的宿主进程续命，
 /// 换名字才能让新 TIP 彻底不去碰那些「没有引擎的空壳」。
-const NS: &str = r"Local\DLZSRF.v2";
+const NS: &str = r"Local\DLZSRF.v3";
 
 /// 运行时命名空间。默认就是 [`NS`]，测试可以用 `SRF_NS` 换成另一个名字。
 ///
@@ -39,14 +39,17 @@ fn namespace() -> String {
     std::env::var("SRF_NS").unwrap_or_else(|_| NS.to_string())
 }
 
-/// 头部偏移 0，请求 64，响应 256，整块 4 KiB。
+/// 头部偏移 0，请求 64，响应 384，整块 16 KiB。
+///
+/// 响应区要放 64 个候选（64 × 104 + 16 = 6672 字节），所以映射区从 4 KiB
+/// 扩到 16 KiB。请求区也从 64 起占 272 字节，必须落在响应区之前。
 const HEADER_OFF: usize = 0;
 const REQUEST_OFF: usize = 64;
-const RESPONSE_OFF: usize = 256;
-const MAPPING_SIZE: usize = 4096;
+const RESPONSE_OFF: usize = 384;
+const MAPPING_SIZE: usize = 16384;
 
 const MAGIC: u32 = u32::from_le_bytes(*b"SRFI");
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 
 /// 映射区头部。字段用原子类型，两个进程各自独立读写。
 #[repr(C)]
@@ -447,6 +450,36 @@ fn open_event(name: &str) -> io::Result<HANDLE> {
         return Err(io::Error::last_os_error());
     }
     Ok(h)
+}
+
+/// 引擎侧的「该退出了」事件。引擎启动时建一次，主循环里每轮看一眼。
+///
+/// 为什么不用 `taskkill`：设置界面改完配置要引擎重新读，但它可能正握着一个
+/// 请求没答完。发个事件让它自己走完这一轮再退出，比强杀干净，也不用猜 PID。
+pub fn create_shutdown_event() -> io::Result<HANDLE> {
+    create_event(&format!("{}.shutdown", namespace()), true, false)
+}
+
+/// 引擎是否收到了退出请求。手动重置事件，读到一次就一直为真，直到引擎退出。
+pub fn shutdown_requested(event: HANDLE) -> bool {
+    unsafe { WaitForSingleObject(event, 0) == WAIT_OBJECT_0 }
+}
+
+/// 让引擎退出（设置界面保存后调用）。引擎没在跑时是空操作。
+pub fn request_shutdown() -> bool {
+    match open_event(&format!("{}.shutdown", namespace())) {
+        Ok(h) => {
+            let ok = unsafe { SetEvent(h) } != 0;
+            unsafe { CloseHandle(h) };
+            ok
+        }
+        Err(_) => false,
+    }
+}
+
+/// 引擎退出后清掉退出信号。下次启动的引擎不能被上一次的退出请求立刻打死。
+pub fn clear_shutdown(event: HANDLE) {
+    unsafe { ResetEvent(event) };
 }
 
 #[cfg(test)]

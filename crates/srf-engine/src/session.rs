@@ -39,7 +39,19 @@ pub trait CandidateSource {
     /// 给定输入串，返回候选。
     fn candidates(&self, input: &str, limit: usize) -> Vec<Candidate>;
 
-    /// 记录一次上屏。跨进程实现可以发一条异步消息，也可以先不实现。
+    /// 只要从 `start` 起的 `count` 个候选。翻页到底时用它续拉，
+    /// 不必把前面已经看过的高分词候选重算一遍。
+    ///
+    /// 默认实现是「取全部再切片」，只适合进程内引擎；跨进程实现会把这个偏移
+    /// 直接塞进 IPC 请求，让引擎只算需要的那一段。
+    fn candidates_page(&self, input: &str, start: usize, count: usize) -> Vec<Candidate> {
+        self.candidates(input, start + count)
+            .into_iter()
+            .skip(start)
+            .collect()
+    }
+
+    /// 记录一次上屏。跨进程实现发一条 `Learn` 消息给引擎。
     fn observe(&mut self, text: &str, previous: Option<&str>);
 }
 /// 一次按键的结果。
@@ -66,6 +78,10 @@ pub struct Session {
     last_committed: Option<String>,
     /// 已上屏但还没交给应用的文字（分页翻到一半又换词时不至于丢）——当前不用
     committed: String,
+    /// 引擎已经把候选给完了。翻到最后一页时不再重复请求。
+    exhausted: bool,
+    /// 本页内的高亮下标。方向键移动它，空格上屏它。
+    highlight: usize,
 }
 
 impl Session {
@@ -77,7 +93,37 @@ impl Session {
             page_size: page_size.clamp(1, 9),
             last_committed: None,
             committed: String::new(),
+            exhausted: false,
+            highlight: 0,
         }
+    }
+
+    /// 当前高亮的候选在本页里的下标。空格上屏的就是它。
+    ///
+    /// 搜狗的行为：一有候选就高亮首选；按方向键移动高亮，但**只有按了方向键
+    /// 才把「选中的是第几个」当回事**，没按过的时候永远上屏首选。这里用 0
+    /// 作为默认值自然满足这一点。
+    pub fn highlight(&self) -> usize {
+        self.highlight
+    }
+
+    /// 高亮位置清零。换页、换输入、上屏后都回到首选。
+    fn reset_highlight(&mut self) {
+        self.highlight = 0;
+    }
+
+    /// 改每页候选数（设置界面里改了立刻生效）。
+    ///
+    /// 只影响排版，不需要重查候选：已经取到的候选按新页长重新分页，
+    /// 当前页号按比例收进合法范围。
+    pub fn set_page_size(&mut self, page_size: usize) {
+        let size = page_size.clamp(1, 9);
+        if size == self.page_size {
+            return;
+        }
+        let first = self.page * self.page_size;
+        self.page_size = size;
+        self.page = first / size;
     }
 
     pub fn input(&self) -> &str {
@@ -100,11 +146,17 @@ impl Session {
         self.page_size
     }
 
+    /// 已经取到的候选页数。还没拉完时是「至少还有这么多页」。
     pub fn page_count(&self) -> usize {
         if self.candidates.is_empty() {
             return 1;
         }
         self.candidates.len().div_ceil(self.page_size)
+    }
+
+    /// 后面还有没有没取到的候选。
+    pub fn has_more(&self) -> bool {
+        !self.exhausted
     }
 
     /// 当前页的候选。
@@ -123,7 +175,7 @@ impl Session {
         match key {
             Key::Char(c) => self.insert_char(c, source),
             Key::Backspace => self.backspace(source),
-            Key::Space => self.select_index(0, source),
+            Key::Space => self.select_index(self.highlight, source),
             Key::Digit(n) if (1..=9).contains(&n) => {
                 // 数字键必须真的选中了候选才上屏，否则它就是一个普通的数字
                 let idx = (n - 1) as usize;
@@ -156,8 +208,11 @@ impl Session {
                 Outcome::Cancelled
             }
             Key::PageDown => {
-                if self.page + 1 < self.page_count() {
-                    self.page += 1;
+                let target = self.page + 1;
+                self.ensure_page(target, source);
+                if target * self.page_size < self.candidates.len() {
+                    self.page = target;
+                    self.reset_highlight();
                     Outcome::Updated
                 } else {
                     Outcome::PassThrough
@@ -166,16 +221,35 @@ impl Session {
             Key::PageUp => {
                 if self.page > 0 {
                     self.page -= 1;
+                    self.reset_highlight();
                     Outcome::Updated
                 } else {
                     Outcome::PassThrough
                 }
             }
-            Key::Left | Key::Right | Key::Up | Key::Down => {
-                if self.is_active() {
+            Key::Left | Key::Up => {
+                if !self.is_active() {
+                    Outcome::PassThrough
+                } else if self.highlight == 0 {
+                    // 已经在首个候选：什么也不做，但别把按键漏给应用——
+                    // 组字中左右键移动文档光标会让人以为输入法卡住了
                     Outcome::Updated
                 } else {
-                    Outcome::PassThrough
+                    self.highlight -= 1;
+                    Outcome::Updated
+                }
+            }
+            Key::Right | Key::Down => {
+                if !self.is_active() {
+                    return Outcome::PassThrough;
+                }
+                let last = self.page_candidates().len().saturating_sub(1);
+                if self.highlight >= last {
+                    // 已经在末尾：往右翻页
+                    self.handle(Key::PageDown, source)
+                } else {
+                    self.highlight += 1;
+                    Outcome::Updated
                 }
             }
         }
@@ -208,8 +282,8 @@ impl Session {
             if self.input.is_empty() {
                 return Outcome::PassThrough;
             }
-            // 有输入时按空格/标点：先上屏当前首选，再把按键交还应用
-            return self.select_index(0, source);
+            // 有输入时按空格/标点：先上屏当前高亮，再把按键交还应用
+            return self.select_index(self.highlight, source);
         }
         if self.input.len() >= crate::MAX_INPUT {
             return Outcome::PassThrough;
@@ -254,8 +328,31 @@ impl Session {
     }
 
     fn refresh(&mut self, source: &dyn CandidateSource) {
-        self.candidates = source.candidates(&self.input, PAGE_CANDIDATE_LIMIT);
+        // 一次取三页：绝大多数输入在前两页就能选到，多拉一点省掉翻页时的第二次往返
+        self.candidates = source.candidates(&self.input, self.page_size * INITIAL_PAGES);
         self.page = 0;
+        self.highlight = 0;
+        self.exhausted = self.candidates.len() < self.page_size * INITIAL_PAGES;
+    }
+
+    /// 保证第 `target` 页（0 基）已经有候选。没有就向引擎续拉。
+    ///
+    /// 续拉而不是一开始就要几百个：`neihao` 这种短输入候选少，多要是浪费；
+    /// `shi` 这种几百个候选的音节，多要一次就多算一遍排序。
+    fn ensure_page(&mut self, target: usize, source: &mut dyn CandidateSource) {
+        let need = (target + 1) * self.page_size;
+        if need <= self.candidates.len() || self.exhausted {
+            return;
+        }
+        let more = source.candidates_page(&self.input, self.candidates.len(), self.page_size * 2);
+        if more.is_empty() {
+            self.exhausted = true;
+            return;
+        }
+        if more.len() < self.page_size * 2 {
+            self.exhausted = true;
+        }
+        self.candidates.extend(more);
     }
 
     fn reset(&mut self) {
@@ -263,11 +360,13 @@ impl Session {
         self.candidates.clear();
         self.page = 0;
         self.committed.clear();
+        self.exhausted = false;
+        self.highlight = 0;
     }
 }
 
 /// 一次取多少候选。九页翻三页够用，再多也没人翻。
-const PAGE_CANDIDATE_LIMIT: usize = 27;
+const INITIAL_PAGES: usize = 3;
 
 #[cfg(test)]
 mod tests {
@@ -418,6 +517,58 @@ mod tests {
             assert_eq!(sess.handle(Key::PageUp, &mut eng), Outcome::Updated);
             assert_eq!(sess.page(), 0);
         }
+    }
+
+    #[test]
+    fn arrows_move_highlight_and_space_commits_it() {
+        let mut eng = engine();
+        let mut sess = Session::new(9);
+        type_str("ni", &mut sess, &mut eng);
+        assert_eq!(sess.highlight(), 0);
+
+        // 在首个候选上往左：不动，也不漏给应用
+        assert_eq!(sess.handle(Key::Left, &mut eng), Outcome::Updated);
+        assert_eq!(sess.highlight(), 0);
+
+        // 往右两次，高亮落到第 3 个
+        assert_eq!(sess.handle(Key::Right, &mut eng), Outcome::Updated);
+        assert_eq!(sess.handle(Key::Down, &mut eng), Outcome::Updated);
+        assert_eq!(sess.highlight(), 2);
+
+        let third = sess.page_candidates()[2].text.clone();
+        assert_eq!(
+            sess.handle(Key::Space, &mut eng),
+            Outcome::Commit(third),
+            "空格上屏的必须是高亮那个"
+        );
+        assert_eq!(sess.highlight(), 0, "上屏后高亮回到首选");
+    }
+
+    #[test]
+    fn highlight_resets_when_input_changes() {
+        let mut eng = engine();
+        let mut sess = Session::new(9);
+        type_str("ni", &mut sess, &mut eng);
+        sess.handle(Key::Right, &mut eng);
+        sess.handle(Key::Right, &mut eng);
+        assert!(sess.highlight() > 0);
+        type_str("h", &mut sess, &mut eng);
+        assert_eq!(sess.highlight(), 0, "换了输入串就回到首选");
+    }
+
+    #[test]
+    fn right_arrow_at_page_end_turns_the_page() {
+        let mut eng = engine();
+        let mut sess = Session::new(2);
+        type_str("ni", &mut sess, &mut eng);
+        if sess.page_count() < 2 {
+            return; // 词库太小就跳过
+        }
+        sess.handle(Key::Right, &mut eng);
+        assert_eq!(sess.highlight(), 1);
+        assert_eq!(sess.handle(Key::Right, &mut eng), Outcome::Updated);
+        assert_eq!(sess.page(), 1, "页末再往右翻页");
+        assert_eq!(sess.highlight(), 0);
     }
 
     #[test]

@@ -19,6 +19,9 @@ use srf_ipc::shm::Channel;
 /// 引擎应答超时。超过就当作这次没有候选，绝不让按键卡住。
 const RESPONSE_TIMEOUT_MS: u32 = 80;
 
+/// 学习消息的超时。它在上屏之后才发，慢一点无所谓，但不能无限等。
+const LEARN_TIMEOUT_MS: u32 = 40;
+
 /// 引擎空闲多久自己退出（秒）。半小时内没人打字就放开 147 MB 词库内存。
 const ENGINE_IDLE_EXIT_SECS: &str = "1800";
 
@@ -140,6 +143,33 @@ pub struct SourceRef {
 
 impl CandidateSource for SourceRef {
     fn candidates(&self, input: &str, limit: usize) -> Vec<Candidate> {
+        self.fetch(input, 0, limit)
+    }
+
+    fn candidates_page(&self, input: &str, start: usize, count: usize) -> Vec<Candidate> {
+        self.fetch(input, start, count)
+    }
+
+    /// 上屏记录：一条 `Learn` 消息。超时或引擎不在就丢掉——学习是锦上添花，
+    /// 绝不能因为引擎慢而让上屏卡住。
+    fn observe(&mut self, text: &str, previous: Option<&str>) {
+        if text.is_empty() {
+            return;
+        }
+        let mut slot = self.slot.borrow_mut();
+        let Some(channel) = slot.channel.as_ref() else {
+            return;
+        };
+        let req = srf_ipc::Request::learn(text, previous);
+        let seq = channel.submit(&req);
+        if channel.wait_response(seq, LEARN_TIMEOUT_MS).is_none() {
+            slot.channel = None;
+        }
+    }
+}
+
+impl SourceRef {
+    fn fetch(&self, input: &str, start: usize, count: usize) -> Vec<Candidate> {
         if input.is_empty() {
             return Vec::new();
         }
@@ -162,11 +192,8 @@ impl CandidateSource for SourceRef {
         let Some(channel) = slot.channel.as_ref() else {
             return Vec::new();
         };
-        let limit = limit.clamp(1, srf_ipc::MAX_CANDIDATES);
-        let mut req: srf_ipc::Request = bytemuck::Zeroable::zeroed();
-        req.set_composition(input);
-        req.page_start = 0;
-        req.page_size = limit as u16;
+        let count = count.clamp(1, srf_ipc::MAX_CANDIDATES);
+        let req = srf_ipc::Request::candidates(input, start, count);
 
         let seq = channel.submit(&req);
         let Some(resp) = channel.wait_response(seq, RESPONSE_TIMEOUT_MS) else {
@@ -183,9 +210,6 @@ impl CandidateSource for SourceRef {
             })
             .collect()
     }
-
-    /// 上屏记录先不发：学习是引擎自己的事，等 IPC 加上学习消息再接。
-    fn observe(&mut self, _text: &str, _previous: Option<&str>) {}
 }
 
 /// 拉起引擎，遵守冷却时间：引擎起不来（词库缺失、路径不对）时

@@ -428,12 +428,20 @@ impl Engine {
     /// 从 `pos` 出发，枚举所有能连成词条的音节序列。
     fn spans(&self, lattice: &Lattice, pos: usize) -> Vec<Span> {
         let mut out = Vec::new();
+        // (当前位置, 已选音节)
         let mut stack: Vec<(usize, Vec<Syl>)> = vec![(pos, Vec::new())];
         while let Some((at, syls)) = stack.pop() {
             if out.len() >= MAX_SPANS || syls.len() >= MAX_WORD_SYLLABLES {
                 continue;
             }
             for edge in &lattice.edges[at] {
+                // 强制分词符只让位置前进，不进音节序列，也不查词库
+                if edge.separator {
+                    if edge.end < lattice.len {
+                        stack.push((edge.end, syls.clone()));
+                    }
+                    continue;
+                }
                 let mut next_syls = syls.clone();
                 next_syls.push(edge.syl);
                 let ids = self.lexicon.by_syls(&next_syls);

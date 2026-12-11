@@ -50,33 +50,64 @@ impl IpcCandidate {
     }
 }
 
-pub const MAX_CANDIDATES: usize = 32;
+pub const MAX_CANDIDATES: usize = 64;
 pub const MAX_COMPOSITION: usize = 128;
+/// 学习消息里「上一个词」的最大字节数。
+pub const MAX_PREVIOUS: usize = 96;
+
+/// 请求类型。
+///
+/// 一个共享区同时承载两种消息，靠 `op` 区分。好处是学习不需要第二条通道，
+/// 坏处是共享区布局改了就得升版本号——跨进程结构没有向后兼容的余地。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Op {
+    /// 查候选。
+    Candidates = 0,
+    /// 记录一次上屏，供引擎更新词频。
+    Learn = 1,
+}
+
+impl Op {
+    pub fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::Learn,
+            _ => Self::Candidates,
+        }
+    }
+}
 
 /// TIP → 引擎。
 ///
-/// 显式补 `_pad` 到 8 字节边界：`bytemuck::Pod` 不允许隐式填充，而隐式填充在不同编译器
+/// 显式补齐到 8 字节边界：`bytemuck::Pod` 不允许隐式填充，而隐式填充在不同编译器
 /// 版本间可能变化，跨进程共享内存不能赌。
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
 #[repr(C)]
 pub struct Request {
     /// 自增序号，响应必须带着同一个序号回来。
     pub seq: u64,
-    /// 当前输入串（小写字母）。
-    pub composition: [u8; MAX_COMPOSITION],
+    /// 请求类型，见 [`Op`]。
+    pub op: u8,
+    pub _pad0: [u8; 7],
+    /// 当前输入串长度（字节）。
     pub composition_len: u16,
+    /// 上一个上屏词的字节数，只有 `Learn` 用。
+    pub previous_len: u16,
     /// 当前页起始候选下标。
     pub page_start: u16,
     /// 每页候选数。
     pub page_size: u16,
-    pub _pad0: u16,
     /// 光标屏幕坐标（物理像素），候选窗据此定位。
     pub caret_x: i32,
     pub caret_y: i32,
     pub caret_h: i32,
-    pub _pad1: u32,
+    pub _pad1: [u8; 4],
     /// 前台窗口句柄。
     pub target_hwnd: u64,
+    /// 当前输入串（小写字母）。
+    pub composition: [u8; MAX_COMPOSITION],
+    /// 上一个上屏的词，`Learn` 用它算搭配。
+    pub previous: [u8; MAX_PREVIOUS],
 }
 
 impl Request {
@@ -88,14 +119,56 @@ impl Request {
 
     /// 写入输入串。超过容量的部分截断在字符边界上，不会切出半个 UTF-8。
     pub fn set_composition(&mut self, text: &str) {
-        let bytes = text.as_bytes();
-        let mut n = bytes.len().min(MAX_COMPOSITION);
-        while n > 0 && !text.is_char_boundary(n) {
-            n -= 1;
-        }
+        let (n, bytes) = fit_bytes(text, MAX_COMPOSITION);
         self.composition[..n].copy_from_slice(&bytes[..n]);
         self.composition_len = n as u16;
     }
+
+    /// 上一个上屏的词。
+    pub fn previous_text(&self) -> Option<&str> {
+        let n = (self.previous_len as usize).min(MAX_PREVIOUS);
+        if n == 0 {
+            return None;
+        }
+        std::str::from_utf8(&self.previous[..n]).ok()
+    }
+
+    pub fn set_previous(&mut self, text: &str) {
+        let (n, bytes) = fit_bytes(text, MAX_PREVIOUS);
+        self.previous[..n].copy_from_slice(&bytes[..n]);
+        self.previous_len = n as u16;
+    }
+
+    /// 造一条候选请求。序号由 `Channel::submit` 填。
+    pub fn candidates(input: &str, page_start: usize, page_size: usize) -> Self {
+        let mut req = Request::zeroed();
+        req.op = Op::Candidates as u8;
+        req.set_composition(input);
+        req.page_start = page_start.min(u16::MAX as usize) as u16;
+        req.page_size = page_size.min(u16::MAX as usize) as u16;
+        req
+    }
+
+    /// 造一条学习消息。序号由 `Channel::submit` 填。
+    pub fn learn(chosen: &str, previous: Option<&str>) -> Self {
+        let mut req = Request::zeroed();
+        req.op = Op::Learn as u8;
+        req.set_composition(chosen);
+        if let Some(prev) = previous {
+            req.set_previous(prev);
+        }
+        req
+    }
+}
+
+/// 把字符串截到 `cap` 字节以内存进定长缓冲，切点落在字符边界上。
+fn fit_bytes(text: &str, cap: usize) -> (usize, &[u8]) {
+    let bytes = text.as_bytes();
+    let mut n = bytes.len().min(cap);
+    while n > 0 && !text.is_char_boundary(n) {
+        n -= 1;
+    }
+    (n, bytes)
 }
 
 /// 引擎 → TIP。
@@ -150,11 +223,34 @@ mod tests {
     fn sizes_are_stable() {
         // 这两个结构在跨进程传，布局变化会静默错位
         assert_eq!(std::mem::size_of::<IpcCandidate>(), 104);
-        assert_eq!(std::mem::size_of::<Response>(), 3344);
-        assert_eq!(std::mem::size_of::<Request>(), 168);
+        assert_eq!(std::mem::size_of::<Response>(), 6672);
+        assert_eq!(std::mem::size_of::<Request>(), 272);
         assert_eq!(std::mem::align_of::<Request>(), 8);
         assert_eq!(std::mem::size_of::<Request>() % 8, 0, "必须是 8 字节整数倍");
         assert_eq!(std::mem::size_of::<Response>() % 8, 0);
+        // 请求区（64 起）不能压到响应区（384 起）
+        assert!(64 + std::mem::size_of::<Request>() <= 384);
+        // 响应区必须落在映射区（16 KiB）内
+        assert!(384 + std::mem::size_of::<Response>() <= 16384);
+    }
+
+    #[test]
+    fn learn_message_carries_both_words() {
+        let req = Request::learn("你好", Some("说"));
+        assert_eq!(req.op, Op::Learn as u8);
+        assert_eq!(req.composition_text(), "你好");
+        assert_eq!(req.previous_text(), Some("说"));
+        let req = Request::learn("世界", None);
+        assert_eq!(req.previous_text(), None);
+    }
+
+    #[test]
+    fn candidate_message_carries_paging() {
+        let req = Request::candidates("nihao", 9, 9);
+        assert_eq!(req.op, Op::Candidates as u8);
+        assert_eq!(req.composition_text(), "nihao");
+        assert_eq!(req.page_start, 9);
+        assert_eq!(req.page_size, 9);
     }
 
     #[test]
