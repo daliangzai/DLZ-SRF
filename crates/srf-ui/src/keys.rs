@@ -221,8 +221,10 @@ pub fn chinese_punct(vk: u32, shift: bool, composing: bool, full_width: bool) ->
 /// 搜狗 `punctures.ini` 那张表：(半角, 全角)。
 fn punct_table(vk: u32, shift: bool) -> Option<(&'static str, &'static str)> {
     Some(match (vk, shift) {
-        // 反引号在搜狗里是间隔号，不是引号；Shift 是波浪号
-        (0xC0, false) => ("·", "·"),
+        // 反引号：搜狗把它映射成间隔号 `·`，但中英文混排的代码里真正要打的是
+        // 反引号本身（Markdown 代码块、Shell 变量）。这一条按实用性改，不照抄 ini。
+        // Shift 照旧是波浪号。
+        (0xC0, false) => ("`", "｀"),
         (0xC0, true) => ("~", "～"),
         (0x31, true) => ("！", "！"),
         (0x32, true) => ("@", "＠"),
@@ -385,15 +387,15 @@ mod tests {
     }
 
     #[test]
-    fn backtick_is_a_middle_dot_not_a_quote() {
-        // 搜狗 punctures.ini：` → ·，shift+` → ~ / ～
+    fn backtick_types_the_backtick_itself() {
+        // 搜狗 ini 把它映射成间隔号，代码里没法用；这里改成反引号本身
         assert_eq!(
             chinese_punct(0xC0, false, false, false),
-            Some(Chinese::Text("·"))
+            Some(Chinese::Text("`"))
         );
         assert_eq!(
             chinese_punct(0xC0, false, false, true),
-            Some(Chinese::Text("·"))
+            Some(Chinese::Text("｀"))
         );
         assert_eq!(
             chinese_punct(0xC0, true, false, false),
