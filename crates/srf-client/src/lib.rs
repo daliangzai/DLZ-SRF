@@ -13,7 +13,7 @@
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use srf_engine::session::CandidateSource;
@@ -35,6 +35,9 @@ const SPAWN_COOLDOWN: Duration = Duration::from_secs(5);
 
 /// 死活探测的最短间隔。
 const PROBE_INTERVAL: Duration = Duration::from_secs(3);
+
+/// 两次尝试拉起托盘之间的最短间隔。托盘起不来时别每个宿主进程都试一遍。
+const TRAY_SPAWN_COOLDOWN: Duration = Duration::from_secs(60);
 
 /// 日志出口。TIP 想把日志写进自己的文件，面板想打到控制台，
 /// 这里只留一个函数指针，不引入日志框架。
@@ -150,6 +153,15 @@ impl EngineHandle {
             c.set_full_width(on);
         }
     }
+
+    /// 保证托盘图标在通知区里。TIP 每次激活调一次。
+    ///
+    /// 托盘是设置界面唯一的常规入口，不能等用户手动敲命令；它常驻、跟引擎独立，
+    /// 引擎闲置自退也不会把图标带走。
+    pub fn ensure_tray(&self) {
+        let dir = self.0.borrow().dir.clone();
+        ensure_tray(&dir);
+    }
 }
 
 impl Clone for EngineHandle {
@@ -236,6 +248,53 @@ impl SourceRef {
     }
 }
 
+/// 托盘拉起的时间戳，防止同一台机器上每个宿主进程都去起一遍。
+fn tray_slot() -> &'static Mutex<Option<Instant>> {
+    static SLOT: OnceLock<Mutex<Option<Instant>>> = OnceLock::new();
+    SLOT.get_or_init(|| Mutex::new(None))
+}
+
+/// 托盘是否已经在跑。判断依据是托盘自己启动时拿的那把单实例锁：
+/// 能拿到说明没人持有，立刻放开，交给即将启动的进程。
+fn tray_running() -> bool {
+    match srf_ipc::shm::InstanceGuard::try_acquire_named("tray") {
+        Some(guard) => {
+            drop(guard);
+            false
+        }
+        None => true,
+    }
+}
+
+/// 保证托盘进程在跑。TIP 激活时调一次。
+fn ensure_tray(install_dir: &Path) {
+    if tray_running() {
+        return;
+    }
+    let now = Instant::now();
+    {
+        let Ok(mut slot) = tray_slot().lock() else {
+            return;
+        };
+        if let Some(last) = *slot
+            && now.duration_since(last) < TRAY_SPAWN_COOLDOWN
+        {
+            return;
+        }
+        *slot = Some(now);
+    }
+    match find_engine_exe(install_dir) {
+        Some(exe) => {
+            log(format!("拉起托盘 {}", exe.display()));
+            spawn_detached(&exe, "tray");
+        }
+        None => log(format!(
+            "找不到 srf.exe，托盘起不来（安装目录 {}）",
+            install_dir.display()
+        )),
+    }
+}
+
 /// 拉起引擎，遵守冷却时间：引擎起不来（词库缺失、路径不对）时
 /// 不能每次按键都起一个进程。
 fn spawn_if_due(slot: &mut EngineSlot) {
@@ -302,6 +361,25 @@ fn dict_path(install_dir: &Path) -> PathBuf {
 /// 宿主那边就永远等不到 EOF（命令行测试卡住、父进程退出变慢）。这里显式
 /// `bInheritHandles = FALSE`，再加 `CREATE_NO_WINDOW`，引擎彻底独立。
 fn spawn_engine(exe: &Path, install_dir: &Path) {
+    let dict = dict_path(install_dir);
+    let idle_exit = std::env::var("SRF_IDLE_EXIT")
+        .ok()
+        .filter(|v| v.parse::<u64>().is_ok())
+        .unwrap_or_else(|| ENGINE_IDLE_EXIT_SECS.to_string());
+    let args = format!(
+        "serve --dict \"{}\" --idle-exit {}",
+        dict.display(),
+        idle_exit
+    );
+    spawn_detached(exe, &args);
+}
+
+/// 拉起一个独立进程：不继承句柄、不显示窗口、不占当前进程的资源。
+///
+/// 用 `CreateProcessW` 而不是 `std::process::Command`：后者创建子进程时允许句柄继承，
+/// 子进程会顺带拿到宿主进程的 stdout 管道和一堆 COM 相关句柄。管道握在子进程手里，
+/// 宿主那边就永远等不到 EOF（命令行测试卡住、父进程退出变慢）。
+pub fn spawn_detached(exe: &Path, args: &str) {
     use windows::Win32::Foundation::CloseHandle;
     use windows::Win32::System::Threading::{
         CREATE_NO_WINDOW, CreateProcessW, PROCESS_INFORMATION, STARTUPINFOW, STARTUPINFOW_FLAGS,
@@ -309,20 +387,10 @@ fn spawn_engine(exe: &Path, install_dir: &Path) {
     use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
     use windows::core::{PCWSTR, PWSTR};
 
-    let dict = dict_path(install_dir);
-    let idle_exit = std::env::var("SRF_IDLE_EXIT")
-        .ok()
-        .filter(|v| v.parse::<u64>().is_ok())
-        .unwrap_or_else(|| ENGINE_IDLE_EXIT_SECS.to_string());
-    let mut cmdline: Vec<u16> = format!(
-        "\"{}\" serve --dict \"{}\" --idle-exit {}",
-        exe.display(),
-        dict.display(),
-        idle_exit
-    )
-    .encode_utf16()
-    .chain(std::iter::once(0))
-    .collect();
+    let mut cmdline: Vec<u16> = format!("\"{}\" {}", exe.display(), args)
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
 
     let startup = STARTUPINFOW {
         cb: std::mem::size_of::<STARTUPINFOW>() as u32,
@@ -346,7 +414,7 @@ fn spawn_engine(exe: &Path, install_dir: &Path) {
             &mut info,
         );
         if ok.is_ok() {
-            // 引擎独立运行，句柄留着只会泄漏
+            // 子进程独立运行，句柄留着只会泄漏
             let _ = CloseHandle(info.hProcess);
             let _ = CloseHandle(info.hThread);
         } else {

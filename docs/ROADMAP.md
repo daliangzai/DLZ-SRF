@@ -19,10 +19,10 @@
 | 中文模式末尾原样英文候选 | `lib.rs` `candidates()` |
 | Shift 单击切中英文、全角/半角、Shift+Space | `srf-tip/src/state.rs` |
 | 候选窗（GDI）、光标跟随、点击上屏、方向键高亮 | `srf-ui/src/candidate_window.rs` |
-| 悬浮状态栏（中/英、全/半，可点击）| `srf-ui/src/status_bar.rs` |
+| 通知区托盘图标（右键「设置」/「退出」）| `srf-ui/src/tray.rs`、`srf-cli` `tray` |
 | 粘贴板输入面板（全局热键，游戏用）| `srf-ui/src/panel.rs`、`panel_host.rs` |
 | 设置界面（页码、模糊、纠错、学习、标点、全角、语言模型、外观、自启、统计开关等）| `srf-ui/src/settings_window.rs` |
-| 开机自启（TIP 与面板两条 Run 项）| `settings_window.rs` |
+| 开机自启（引擎、面板、托盘三条 Run 项）| `settings_window.rs` |
 | 配置热更新、引擎自动拉起、闲置自退 | `srf-client`、`srf-cli` `serve` |
 | 安装/卸载脚本、TIP DLL 指纹命名 | `scripts/install.ps1`、`crates/srf-cli/src/install.rs` |
 
@@ -41,14 +41,20 @@
 | 应用感知排序 | `rank.app_aware` | 设计上先搁置，字段先留着 |
 | 本地小模型重排 | `rank.local_rerank` | 没有模型、没有重排钩子 |
 | 可编程候选槽 | `ui.plugin_dir` | 没有插件加载器与候选槽 ABI |
-| 五笔 | `engine.mode = Wubi` | `EngineMode::Wubi` 无任何分支，词库也没有五笔码表 |
-| 双拼 | `engine.shuangpin` | 没有双拼键位映射层 |
 | 自动造词 | `engine.enable_auto_phrase` | 学习层只做整句加权，不生成新词条 |
 | 中英混输开关 | `engine.enable_mixed_en` | 英文候选恒开，开关不控制任何东西 |
 | 细胞词库订阅 | `dict.cell_subscribe` / `cell_auto_download` / `cell_auto_activate` | 没有订阅源、下载器、启用流程 |
 | 搜狗词库手动同步 | `dict.sync_from_sogou` | 只有 `srf dict import`（Rime 词表），没有读搜狗个人词库的路径 |
 | 云拼音 | `cloud.provider` / `pinyin` | `CandidateKind::Cloud` 只是个枚举值，没有 provider trait 实现 |
 | 云端下一词预测 | `cloud.next_word` | 同上，没有请求与缓存 |
+
+## 明确不做
+
+| 功能 | 原因 |
+| --- | --- |
+| 五笔 | 配置里的 `EngineMode::Wubi` 与 `engine.mode` 已删除（2026-06 改动），只做拼音 |
+| 双拼 | `engine.shuangpin` 已删除，只做全拼 |
+| 悬浮状态栏 | `srf-ui/src/status_bar.rs` 已删除；中/英与全/半只靠 Shift、Shift+Space 切换，不再有常驻浮动条 |
 
 ## 未开始
 
@@ -73,6 +79,5 @@
 3. **细胞词库与手动同步**：依赖 2 的读取路径，做完 2 之后是顺手的延伸。
 4. **云拼音与下一词预测**：`CloudProvider` trait 先定下来，默认仍关；
    不做真实网络请求也能先把接口和超时降级路径跑通。
-5. **五笔/双拼**：引擎侧需要独立码表与映射层，属于新输入方案而不是打磨。
-6. **创新项（折射、候选槽、本地重排）**：都建立在 GPU 候选窗和插件 ABI 之上，
+5. **创新项（折射、候选槽、本地重排）**：都建立在 GPU 候选窗和插件 ABI 之上，
    放在最后，避免反复改接口。

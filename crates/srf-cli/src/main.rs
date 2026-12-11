@@ -112,6 +112,8 @@ enum Command {
     Status,
     /// 打开设置界面（原生窗口，改完保存即生效）
     Settings,
+    /// 常驻托盘图标：右键菜单里的「设置」进设置界面
+    Tray,
     /// 常驻运行粘贴板面板：注册全局热键，给游戏等 TSF 进不去的地方用
     Panel {
         /// 安装目录（找 `bin\srf.exe` 和 `data\lexicon.txt`）。省略时按配置路径推断
@@ -201,9 +203,35 @@ fn main() -> Result<()> {
         Command::Install { dict, stage_only } => install(&dict, stage_only),
         Command::Uninstall { keep_files } => uninstall(keep_files),
         Command::Status => install::status(),
-        Command::Settings => srf_ui::settings_window::show().context("设置窗口启动失败"),
+        Command::Settings => settings(),
+        Command::Tray => tray(),
         Command::Panel { dir } => panel(dir),
     }
+}
+
+/// 常驻托盘。单实例锁由托盘进程自己拿：第二个进程直接退出，
+/// 否则通知区里会叠出两个一模一样的图标。
+fn tray() -> Result<()> {
+    hide_console();
+    let Some(_guard) = srf_ipc::shm::InstanceGuard::try_acquire_named("tray") else {
+        return Ok(());
+    };
+    srf_ui::tray::run().context("托盘启动失败")
+}
+
+/// 设置窗口。已经开着一份时不再开第二个——直接调用时也守住这一点，
+/// 托盘那边走的是「把旧窗口顶到前面」。
+fn settings() -> Result<()> {
+    hide_console();
+    let Some(_guard) = srf_ipc::shm::InstanceGuard::try_acquire_named("settings") else {
+        if let Some(hwnd) = srf_ui::settings_window::existing() {
+            unsafe {
+                let _ = windows::Win32::UI::WindowsAndMessaging::SetForegroundWindow(hwnd);
+            }
+        }
+        return Ok(());
+    };
+    srf_ui::settings_window::show().context("设置窗口启动失败")
 }
 
 /// 常驻面板。单实例守护放在这里：注册热键失败时用户按不出面板，
@@ -251,6 +279,7 @@ fn install(dict: &Path, stage_only: bool) -> Result<()> {
     println!();
     println!("已安装。按 Win+Space（或点任务栏输入法图标）选「DLZ-SRF 中文输入法」。");
     println!("第一次切过去时引擎要读词库，约 1 秒后开始出候选。");
+    println!("设置：右键通知区里的「中」图标 → 设置（也可以直接跑 `srf settings`）。");
     Ok(())
 }
 

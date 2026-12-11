@@ -40,15 +40,6 @@ impl BackdropMode {
     }
 }
 
-/// 输入法工作模式。同一时间只有一种生效。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
-#[serde(rename_all = "snake_case")]
-pub enum EngineMode {
-    #[default]
-    Pinyin,
-    Wubi,
-}
-
 /// 云服务提供方。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -187,7 +178,6 @@ impl Appearance {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Engine {
-    pub mode: EngineMode,
     /// 每页候选数。搜狗实测值 9。
     pub page_size: usize,
     /// 模糊音规则，`原=替` 形式。默认值来自本机 `MoHuYin.ini`。
@@ -205,8 +195,6 @@ pub struct Engine {
     pub enable_auto_phrase: bool,
     /// 中英混输：拼音串里夹英文时不出候选转换。
     pub enable_mixed_en: bool,
-    /// 启用的双拼方案，空表示使用全拼。
-    pub shuangpin: Option<String>,
     /// 中文标点：中文状态下的 `,` `。` `；` 等直接出全角。搜狗默认开。
     pub chinese_punct: bool,
     /// 全角模式：英文状态下字母数字符号都出全角。搜狗默认半角，`Shift+Space` 切换。
@@ -221,7 +209,6 @@ pub struct Engine {
 impl Default for Engine {
     fn default() -> Self {
         Self {
-            mode: EngineMode::Pinyin,
             page_size: 9,
             fuzzy: vec![
                 "zh=z".into(),
@@ -243,7 +230,6 @@ impl Default for Engine {
             enable_learning: true,
             enable_auto_phrase: true,
             enable_mixed_en: true,
-            shuangpin: None,
             chinese_punct: true,
             full_width: false,
             grammar_weight: 1.0,
@@ -364,8 +350,6 @@ impl Default for Rank {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Ui {
-    /// 悬浮状态栏（中/英、全/半角）。
-    pub floating_status: bool,
     /// 拼音串与候选分两个窗口显示。
     pub split_composition: bool,
     /// 候选窗横向/纵向。
@@ -379,7 +363,6 @@ pub struct Ui {
 impl Default for Ui {
     fn default() -> Self {
         Self {
-            floating_status: true,
             split_composition: false,
             horizontal: true,
             show_page_hint: true,

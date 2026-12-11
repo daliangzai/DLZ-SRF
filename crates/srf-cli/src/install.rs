@@ -217,6 +217,11 @@ pub fn register(dll: &Path) -> Result<()> {
 
 /// 反注册并删掉安装的文件。配置和用户词库保留。
 pub fn unregister(keep_files: bool) -> Result<()> {
+    // 先让引擎干净退出：它握着 srf.exe 映像与共享内存，不退出文件删不掉
+    srf_ipc::shm::request_shutdown();
+    remove_autostart();
+    // 托盘、面板宿主、设置窗口同样握着 srf.exe 映像，一并请它们退出
+    srf_ui::close_all_windows();
     let dll = dll_path();
     if dll.is_file() {
         run_regsvr32(&dll, true)?;
@@ -249,7 +254,7 @@ pub fn unregister(keep_files: bool) -> Result<()> {
             if Some(&file) == me.as_ref() {
                 continue;
             }
-            let _ = fs::remove_file(file);
+            remove_with_retry(&file);
         }
         println!(
             "已删除安装文件，配置保留在 {}",
@@ -259,7 +264,19 @@ pub fn unregister(keep_files: bool) -> Result<()> {
     Ok(())
 }
 
-/// 打印当前状态：文件、注册表、引擎。
+/// 删一个文件，进程抽身需要一点时间：托盘 / 面板 / 设置窗口收到 `WM_CLOSE`
+/// 之后还要走完消息循环才放开 exe 映像。这里最多等 3 秒，别删不掉就放弃。
+fn remove_with_retry(path: &Path) {
+    for _ in 0..30 {
+        match fs::remove_file(path) {
+            Ok(()) => return,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+            Err(_) => std::thread::sleep(Duration::from_millis(100)),
+        }
+    }
+}
+
+/// 打印当前状态：文件、注册表、引擎、托盘。
 pub fn status() -> Result<()> {
     let dir = install_dir();
     println!("安装目录：{}", dir.display());
@@ -285,7 +302,31 @@ pub fn status() -> Result<()> {
         Ok(_) => println!("引擎进程：在运行"),
         Err(_) => println!("引擎进程：未启动（切到输入法后会自动拉起）"),
     }
+    // 托盘自己拿着单实例锁：能拿到说明没在跑，放开即可
+    match srf_ipc::shm::InstanceGuard::try_acquire_named("tray") {
+        Some(guard) => {
+            drop(guard);
+            println!("托盘    ：未运行（跑 `srf tray`，或切到输入法后自动拉起）");
+        }
+        None => println!("托盘    ：在运行（右键「设置」）"),
+    }
     Ok(())
+}
+
+/// 撤掉 `HKCU\...\Run` 里的三条常驻命令。
+///
+/// 卸载后这三条还指着已经删掉的 exe，下次登录会静默失败——用户只会看到
+/// 「登录时报个错」或者「什么都没发生」，很难联想到输入法。
+fn remove_autostart() {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    const RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
+    for name in ["DLZ-SRF", "DLZ-SRF-Panel", "DLZ-SRF-Tray"] {
+        let _ = std::process::Command::new("reg")
+            .args(["delete", RUN_KEY, "/v", name, "/f"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .status();
+    }
 }
 
 /// 写回「当前用户启用了这个输入法」。

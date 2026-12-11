@@ -23,12 +23,12 @@ use windows::Win32::UI::HiDpi::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow,
-    DispatchMessageW, GWLP_USERDATA, GetDlgItem, GetMessageW, GetSystemMetrics, GetWindowLongPtrW,
-    GetWindowTextW, HMENU, MB_ICONERROR, MB_ICONINFORMATION, MSG, MessageBoxW, PostQuitMessage,
-    RegisterClassW, SM_CXSCREEN, SM_CYSCREEN, SW_SHOW, SWP_NOACTIVATE, SWP_NOZORDER, SendMessageW,
-    SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, TranslateMessage, WM_CLOSE,
-    WM_COMMAND, WM_CREATE, WM_CTLCOLORSTATIC, WM_DESTROY, WM_SETFONT, WNDCLASSW, WS_CAPTION,
-    WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU,
+    DispatchMessageW, FindWindowW, GWLP_USERDATA, GetDlgItem, GetMessageW, GetSystemMetrics,
+    GetWindowLongPtrW, GetWindowTextW, HMENU, MB_ICONERROR, MB_ICONINFORMATION, MSG, MessageBoxW,
+    PostQuitMessage, RegisterClassW, SM_CXSCREEN, SM_CYSCREEN, SW_SHOW, SWP_NOACTIVATE,
+    SWP_NOZORDER, SendMessageW, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow,
+    TranslateMessage, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_CTLCOLORSTATIC, WM_DESTROY, WM_SETFONT,
+    WNDCLASSW, WS_CAPTION, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU,
 };
 use windows::core::{PCWSTR, Result, w};
 
@@ -75,7 +75,6 @@ const ID_SPLIT: i32 = 3010;
 
 const ID_AUTOSTART: i32 = 4001;
 const ID_STATS: i32 = 4002;
-const ID_FLOATING: i32 = 4003;
 
 const CLASS_NAME: PCWSTR = w!("DLZSRF.SettingsWindow");
 const WINDOW_W: i32 = 640;
@@ -85,6 +84,15 @@ struct WindowState {
     settings: Settings,
     path: PathBuf,
     font: HFONT,
+}
+
+/// 已经开着的那份设置窗口。托盘点第二次时把它顶到前面，不再开第二个。
+pub fn existing() -> Option<HWND> {
+    unsafe {
+        FindWindowW(CLASS_NAME, PCWSTR::null())
+            .ok()
+            .filter(|hwnd| !hwnd.is_invalid())
+    }
 }
 
 /// 打开设置窗口并阻塞到关闭。由 `srf settings` 调用。
@@ -298,7 +306,6 @@ unsafe fn populate(hwnd: HWND, s: &Settings) {
 
         check(hwnd, ID_AUTOSTART, s.app.autostart);
         check(hwnd, ID_STATS, s.stats.enabled);
-        check(hwnd, ID_FLOATING, s.ui.floating_status);
     }
 }
 
@@ -362,14 +369,13 @@ unsafe fn build_controls(hwnd: HWND, state: &mut WindowState) {
         group(hwnd, "界面与启动", 16, 334, 592, 94);
         checkbox(
             hwnd,
-            "开机自启（常驻引擎，首键不等加载）",
+            "开机自启（常驻引擎与托盘，首键不等加载）",
             ID_AUTOSTART,
             32,
             360,
             300,
         );
-        checkbox(hwnd, "悬浮状态栏", ID_FLOATING, 348, 360, 160);
-        checkbox(hwnd, "输入统计（只在本地）", ID_STATS, 32, 388, 220);
+        checkbox(hwnd, "输入统计（只在本地）", ID_STATS, 348, 360, 200);
 
         label(
             hwnd,
@@ -523,7 +529,6 @@ unsafe fn collect(hwnd: HWND, state: &mut WindowState) {
 
         s.app.autostart = is_checked(hwnd, ID_AUTOSTART);
         s.stats.enabled = is_checked(hwnd, ID_STATS);
-        s.ui.floating_status = is_checked(hwnd, ID_FLOATING);
     }
     // `sanitize` 会把「关了模糊却还留着 blur 模式」这类组合纠正掉
     state.settings.sanitize();
@@ -573,7 +578,7 @@ unsafe fn on_save(hwnd: HWND, state: &mut WindowState) {
     }
 }
 
-/// 开机自启：在 `HKCU\...\Run` 里放一条常驻引擎命令。
+/// 开机自启：在 `HKCU\...\Run` 里放常驻命令（引擎、面板、托盘）。
 ///
 /// 只写 HKCU，不需要管理员。引擎常驻（`--idle-exit 0`）意味着开机后第一次切到
 /// 输入法就能立刻出候选，不必等那 1 秒的词库加载。用 `reg.exe` 而不是 Registry API，
@@ -583,7 +588,7 @@ fn apply_autostart(on: bool, panel: bool) {
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     const RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
     if !on {
-        for name in ["DLZ-SRF", "DLZ-SRF-Panel"] {
+        for name in ["DLZ-SRF", "DLZ-SRF-Panel", "DLZ-SRF-Tray"] {
             let _ = std::process::Command::new("reg")
                 .args(["delete", RUN_KEY, "/v", name, "/f"])
                 .creation_flags(CREATE_NO_WINDOW)
@@ -629,6 +634,19 @@ fn apply_autostart(on: bool, panel: bool) {
             .creation_flags(CREATE_NO_WINDOW)
             .status();
     }
+
+    // 托盘：设置界面唯一的常规入口，必须在登录时就已经在通知区里。
+    let tray_value = format!("\"{}\" tray", exe.display());
+    let _ = std::process::Command::new("reg")
+        .args(["add", RUN_KEY, "/v", "DLZ-SRF-Tray", "/t", "REG_SZ", "/d"])
+        .arg(&tray_value)
+        .arg("/f")
+        .creation_flags(CREATE_NO_WINDOW)
+        .status();
+    let _ = std::process::Command::new(&exe)
+        .arg("tray")
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn();
 }
 
 unsafe fn on_open_config(state: &WindowState) {

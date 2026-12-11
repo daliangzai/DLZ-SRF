@@ -10,7 +10,7 @@ use std::rc::Rc;
 use srf_config::Settings;
 use srf_engine::session::{Key, Outcome, Session};
 use srf_engine::syllable::SyllableTable;
-use srf_ui::{CandidateWindow, StatusBar};
+use srf_ui::CandidateWindow;
 use windows::Win32::UI::TextServices::{
     ITfCompartment, ITfComposition, ITfCompositionSink, ITfContext, ITfEditSession,
     ITfKeyEventSink, ITfThreadMgr, ITfThreadMgrEventSink, TF_CONTEXT_EDIT_CONTEXT_FLAGS,
@@ -57,8 +57,6 @@ pub struct TipState {
     pub settings_mtime: Option<std::time::SystemTime>,
     pub last_settings_check: std::time::Instant,
     pub window: Option<CandidateWindow>,
-    /// 右下角的悬浮状态栏。开关在 `ui.floating_status`。
-    pub status_bar: Option<StatusBar>,
     pub engine: EngineHandle,
     /// Shift 单独按下、还没被别的键"用掉"。松开时若仍为真就切换中英文。
     pub shift_alone: bool,
@@ -125,7 +123,6 @@ impl TipState {
             settings_mtime,
             last_settings_check: std::time::Instant::now(),
             window: None,
-            status_bar: None,
             engine: EngineHandle::new(install_dir),
             shift_alone: false,
             full_width,
@@ -174,7 +171,6 @@ impl TipState {
             && on != self.full_width
         {
             self.full_width = on;
-            self.sync_status_bar();
         }
 
         // Shift 单击切换中英文，是搜狗用户最根深蒂固的手感。
@@ -383,8 +379,6 @@ impl TipState {
         self.session.set_page_size(fresh.engine.page_size);
         self.display_table = SyllableTable::new(&fresh.engine.fuzzy_pairs());
         self.settings = fresh;
-        // 状态栏可能在设置界面里被关掉/打开，跟着重排一次
-        self.sync_status_bar();
         crate::log::log("配置已更新（设置界面保存）");
     }
 
@@ -695,49 +689,14 @@ impl TipState {
         }
     }
 
-    /// 按设置和当前模式刷新悬浮状态栏。
-    ///
-    /// 关掉开关就直接丢掉窗口；开着就建一次、之后只改状态。所有会改中英文 /
-    /// 全半角的入口（Shift 单击、Shift+Space、点状态栏、配置热更新、切回前台）
-    /// 都走这里——状态栏是「看一眼」的东西，错了比没有更糟。
-    ///
-    /// `update` 里有状态比对，`show` 里有位置比对，两边都没变时的开销就是
-    /// 两次内存读，可以放心在焦点切换这类路径上调。
-    pub fn sync_status_bar(&mut self) {
-        if !self.settings.ui.floating_status {
-            self.status_bar = None;
-            return;
-        }
-        if self.status_bar.is_none() {
-            match StatusBar::new() {
-                Ok(bar) => self.status_bar = Some(bar),
-                Err(err) => {
-                    crate::log::log(format!("状态栏建不出来 {}", err.code()));
-                    return;
-                }
-            }
-        }
-        if let Some(bar) = self.status_bar.as_mut() {
-            bar.update(self.open, self.full_width, &self.settings.appearance);
-            bar.show();
-        }
-    }
-
-    pub fn hide_status_bar(&self) {
-        if let Some(bar) = &self.status_bar {
-            bar.hide();
-        }
-    }
-
-    /// 切换全角/半角。Shift+Space 和点状态栏右格走同一条路：全角状态是
-    /// 全局的（存在共享内存头部），必须经引擎写一份，别的窗口才能跟着变。
+    /// 切换全角/半角。Shift+Space 走这条路：全角状态是全局的（存在共享内存头部），
+    /// 必须经引擎写一份，别的窗口才能跟着变。
     pub fn toggle_full_width(&mut self) {
         self.full_width = !self.full_width;
         self.engine.set_full_width(self.full_width);
-        self.sync_status_bar();
     }
 
-    /// 切换中英文。Shift 单击和点状态栏走同一条路，两处的副作用必须一致。
+    /// 切换中英文。Shift 单击走这条路。
     pub fn toggle_open(&mut self) {
         let open = !self.open;
         if let Some(comp) = self.compartment.clone() {
@@ -760,14 +719,11 @@ impl TipState {
             self.session.cancel();
             self.hide_window();
         }
-        self.sync_status_bar();
     }
 
     /// 焦点变化。离开输入框时把组字撤掉，别把拼音留在文档里。
     pub fn focus_changed(&mut self, foreground: bool) {
         if foreground {
-            // 每个应用各有一份 TIP 和状态栏，回到前台时把自己那份重新摆出来
-            self.sync_status_bar();
             return;
         }
         if let Some(ctx) = self.context.clone() {
@@ -776,8 +732,6 @@ impl TipState {
         self.session.cancel();
         self.caret = None;
         self.hide_window();
-        // 状态栏跟着一起藏：别人应用的 TIP 会在拿到焦点时显示自己那份
-        self.hide_status_bar();
     }
 
     /// 重新读中英文隔间。用户按 Ctrl+Space 或点任务栏图标后由监听回调触达。
@@ -798,7 +752,6 @@ impl TipState {
         }
         if self.open != open {
             self.open = open;
-            self.sync_status_bar();
         }
     }
 
