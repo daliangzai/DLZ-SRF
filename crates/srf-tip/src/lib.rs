@@ -31,7 +31,7 @@ use windows::core::{
 mod compartment;
 mod display;
 mod edit;
-mod keys;
+pub(crate) use srf_ui::keys;
 pub mod log;
 mod register;
 mod sinks;

@@ -12,7 +12,8 @@ use srf_engine::session::{Key, Outcome, Session};
 use srf_ui::{CandidateWindow, StatusBar};
 use windows::Win32::UI::TextServices::{
     ITfCompartment, ITfComposition, ITfCompositionSink, ITfContext, ITfEditSession,
-    ITfKeyEventSink, ITfThreadMgr, ITfThreadMgrEventSink, TF_ES_READWRITE, TF_ES_SYNC,
+    ITfKeyEventSink, ITfThreadMgr, ITfThreadMgrEventSink, TF_CONTEXT_EDIT_CONTEXT_FLAGS,
+    TF_ES_READ, TF_ES_READWRITE, TF_ES_SYNC,
 };
 
 use crate::edit::{EditOp, EditOutcome, EditSession};
@@ -67,6 +68,28 @@ pub struct TipState {
     pub last_edit_us: u128,
     pub last_window_us: u128,
     pub last_log_us: u128,
+}
+
+/// 一个键的处置方式。
+///
+/// `would_eat`（`OnTestKeyDown`）和真正按键走同一份判断。两处一旦分叉，
+/// 症状就是「按键被应用先吃掉一个字符、输入法又补一个」的双标点，
+/// 或者「键被吃掉却什么都不输出」。
+enum Plan {
+    /// 原样交给应用
+    Pass,
+    /// 先把组字里的首选上屏，再把这个键交给应用
+    CommitAndPass,
+    /// 切全角/半角
+    Width,
+    /// 插入这段文字（组字中先上屏首选）
+    Text(&'static str),
+    /// 插入全角字符
+    Char(char),
+    /// 插入弯引号，开闭取决于光标前的字符
+    Quote { single: bool },
+    /// 交给引擎会话
+    Key(Key),
 }
 
 impl TipState {
@@ -169,104 +192,169 @@ impl TipState {
             return false;
         }
 
-        // Shift+Space 切换全角/半角，搜狗的默认组合。组字中按它先把首选上屏，
-        // 免得一串拼音被吞在输入框里。
-        if vk == 0x20 && keys::is_shift_held() {
-            if self.session.is_active() {
+        // 一个键怎么处置全由 `plan` 决定。这里只负责执行，`would_eat` 用的是
+        // 同一份判断，所以「吃掉但没输出」和「输出两次」都不会发生。
+        let composing = self.session.is_active();
+        match self.plan(vk) {
+            Plan::Pass => false,
+            Plan::CommitAndPass => {
                 self.commit_best(ctx);
+                false
             }
-            self.toggle_full_width();
-            crate::log::log(format!(
-                "Shift+Space 切换 → {}",
-                if self.full_width { "全角" } else { "半角" }
-            ));
-            return true;
+            Plan::Width => {
+                if composing {
+                    self.commit_best(ctx);
+                }
+                self.toggle_full_width();
+                crate::log::log(format!(
+                    "Shift+Space 切换 → {}",
+                    if self.full_width { "全角" } else { "半角" }
+                ));
+                true
+            }
+            Plan::Text(text) => {
+                if composing {
+                    self.commit_best(ctx);
+                }
+                self.insert_text(ctx, text);
+                true
+            }
+            Plan::Char(ch) => {
+                if composing {
+                    self.commit_best(ctx);
+                }
+                self.insert_text(ctx, &ch.to_string());
+                true
+            }
+            Plan::Quote { single } => {
+                // 先上屏首选再读光标前一个字符：这时读到的是刚上屏的那个字，
+                // 引号开闭正好跟着它走（「你好‘」会变成「你好’」）
+                if composing {
+                    self.commit_best(ctx);
+                }
+                let prev = self.prev_char(ctx);
+                let text = keys::smart_quote(single, prev);
+                crate::log::log(format!("引号配对：前一个字 {prev:?} → {text}"));
+                self.insert_text(ctx, text);
+                true
+            }
+            Plan::Key(key) => {
+                let was_composing = composing;
+                if !was_composing {
+                    // 每次开始组字记一行：这是「按键到底有没有进 TIP」的第一手证据
+                    crate::log::log(format!("开始组字 vk=0x{vk:02X}"));
+                }
+                let mut src = self.engine.source();
+                let t = std::time::Instant::now();
+                let outcome = self.session.handle(key, &mut src);
+                self.last_engine_us += t.elapsed().as_micros();
+                match outcome {
+                    Outcome::Updated => {
+                        if self.refresh(ctx) {
+                            true
+                        } else {
+                            // 文档改不了（只读区域、受限的应用）：把会话退回去，按键原样交给应用
+                            crate::log::log(format!("组字写不进文档 vk=0x{vk:02X}"));
+                            if !was_composing {
+                                self.session.cancel();
+                            }
+                            false
+                        }
+                    }
+                    Outcome::Commit(text) => {
+                        self.end_composition(ctx, Some(&text));
+                        true
+                    }
+                    Outcome::Cancelled => {
+                        self.end_composition(ctx, None);
+                        true
+                    }
+                    Outcome::PassThrough => {
+                        // 翻页键到头了：键照样吃掉，别让 `-` 插进组字中间
+                        matches!(key, Key::PageUp | Key::PageDown)
+                    }
+                }
+            }
+        }
+    }
+
+    /// 判断这个键该怎么办。不能有副作用。
+    fn plan(&self, vk: u32) -> Plan {
+        if keys::is_control_held() {
+            return Plan::Pass;
+        }
+        let composing = self.session.is_active();
+        let shift = keys::is_shift_held();
+
+        // Shift+Space 切全角/半角：必须提前声明「我要」，否则空格先被应用吃掉
+        if vk == 0x20 && shift {
+            return Plan::Width;
+        }
+
+        // 中文标点：搜狗 `punctures.ini` 那张表。组字中按标点先上屏首选，
+        // 再插符号——打 `nihao` 再敲逗号，出的是「你好，」。
+        if self.open
+            && self.settings.engine.chinese_punct
+            && let Some(p) = keys::chinese_punct(vk, shift, composing, self.full_width)
+        {
+            return match p {
+                keys::Chinese::Separator => Plan::Key(Key::Char('\'')),
+                keys::Chinese::Quote { single } => Plan::Quote { single },
+                keys::Chinese::Text(text) => Plan::Text(text),
+            };
         }
 
         // 全角模式：英文状态的字母数字符号、中文状态空闲时的数字和 Shift+字母，
         // 都直接出全角字符。中文状态打普通字母仍然是拼音，这是搜狗的规矩。
         if let Some(ch) = self.width_char_for(vk) {
-            if self.session.is_active() {
-                self.commit_best(ctx);
-            }
-            self.insert_text(ctx, &ch.to_string());
-            return true;
+            return Plan::Char(ch);
         }
 
         // 半角模式下，中文状态空闲时按 Shift+字母出大写英文，不开始组字
-        if !self.session.is_active() && keys::is_shift_held() && matches!(vk, 0x41..=0x5A) {
-            return false;
+        if !composing && shift && matches!(vk, 0x41..=0x5A) {
+            return Plan::Pass;
         }
 
         // 英文状态下只放行，不组字
         if !self.open {
-            return false;
+            return Plan::Pass;
         }
 
-        // 中文标点：组字中先上屏首选，再把全角符号插到光标处。
-        // 搜狗就是这个顺序——打 `nihao` 再敲逗号，出的是「你好，」。
-        if self.settings.engine.chinese_punct
-            && let Some(punct) = keys::chinese_punct(vk, self.session.is_active())
-        {
-            if self.session.is_active() {
-                self.commit_best(ctx);
-            }
-            self.insert_text(ctx, punct);
-            return true;
-        }
-
-        // 组字中敲了标点、或 Shift+数字（出符号）：先把首选上屏，按键本身交还应用
-        if self.session.is_active()
-            && keys::printable_from_vk(vk)
-            && (keys::key_from_vk(vk).is_none() || keys::is_shift_held())
-        {
-            self.commit_best(ctx);
-            return false;
-        }
-
-        let Some(key) = keys::key_from_vk(vk) else {
-            return false;
-        };
-        // 没在组字时，只有字母能开始输入
-        if !matches!(key, Key::Char(_)) && !self.session.is_active() {
-            return false;
-        }
-
-        let was_composing = self.session.is_active();
-        if !was_composing {
-            // 每次开始组字记一行：这是「按键到底有没有进 TIP」的第一手证据
-            crate::log::log(format!("开始组字 vk=0x{vk:02X}"));
-        }
-        let mut src = self.engine.source();
-        let t = std::time::Instant::now();
-        let outcome = self.session.handle(key, &mut src);
-        self.last_engine_us += t.elapsed().as_micros();
-        match outcome {
-            Outcome::Updated => {
-                if self.refresh(ctx) {
-                    true
+        match keys::key_from_vk(vk) {
+            // 分隔符只在组字时有意义；空闲时按 `'` 就是普通的单引号，
+            // 别让它开出一段只含分隔符的组字
+            Some(Key::Char('\'')) => {
+                if composing {
+                    Plan::Key(Key::Char('\''))
                 } else {
-                    // 文档改不了（只读区域、受限的应用）：把会话退回去，按键原样交给应用
-                    crate::log::log(format!("组字写不进文档 vk=0x{vk:02X}"));
-                    if !was_composing {
-                        self.session.cancel();
-                    }
-                    false
+                    Plan::Pass
                 }
             }
-            Outcome::Commit(text) => {
-                self.end_composition(ctx, Some(&text));
-                true
+            Some(key @ Key::Char(_)) => Plan::Key(key),
+            // 数字、方向键、翻页键只在组字时有意义；空闲时它们就是普通按键
+            Some(key) => {
+                if composing {
+                    Plan::Key(key)
+                } else {
+                    Plan::Pass
+                }
             }
-            Outcome::Cancelled => {
-                self.end_composition(ctx, None);
-                true
-            }
-            Outcome::PassThrough => {
-                // 翻页键到头了：键照样吃掉，别让 `-` 插进组字中间
-                matches!(key, Key::PageUp | Key::PageDown)
+            None => {
+                // 组字中碰到没映射的可打印键（ISO 键盘的 0xE2 之类）：
+                // 先上屏再放行，否则那个字符会插进拼音中间
+                if composing && keys::printable_from_vk(vk) {
+                    Plan::CommitAndPass
+                } else {
+                    Plan::Pass
+                }
             }
         }
+    }
+
+    /// 光标前一个字符。弯引号配对用，只在按引号时读一次。
+    fn prev_char(&mut self, ctx: &ITfContext) -> Option<char> {
+        self.apply_read(ctx, EditOp::PrevChar)
+            .and_then(|outcome| outcome.prev_char)
     }
 
     /// 配置文件变了就重新加载。每秒最多 stat 一次：`GetFileAttributesEx`
@@ -315,36 +403,12 @@ impl TipState {
     }
 
     /// 这个键会不会被吃掉。`OnTestKeyDown` 用，不能有副作用。
+    ///
+    /// 与真正按键共用 [`TipState::plan`]：中文标点、全角字符、分隔符这些
+    /// 「输入法自己产出字符」的键必须提前声明要了，否则 Chrome / Electron
+    /// 会先把它当普通输入处理掉，出现两个逗号。
     pub fn would_eat(&self, vk: u32) -> bool {
-        if keys::is_control_held() {
-            return false;
-        }
-        // Shift+Space 切全半角：必须提前声明「我要」，否则空格先被应用吃掉
-        if vk == 0x20 && keys::is_shift_held() {
-            return true;
-        }
-        if self.width_char_for(vk).is_some() {
-            return true;
-        }
-        if !self.open {
-            return false;
-        }
-        // 半角模式下中文状态空闲按 Shift+字母：交给应用出大写
-        if !self.session.is_active() && keys::is_shift_held() && matches!(vk, 0x41..=0x5A) {
-            return false;
-        }
-        // 中文标点会直接上屏，必须提前告诉应用「这个键我要了」，
-        // 否则 Chrome / Electron 会先把它当输入字符处理掉，出现两个逗号
-        if self.settings.engine.chinese_punct
-            && keys::chinese_punct(vk, self.session.is_active()).is_some()
-        {
-            return true;
-        }
-        match keys::key_from_vk(vk) {
-            Some(Key::Char(_)) => true,
-            Some(_) => self.session.is_active(),
-            None => self.session.is_active() && keys::printable_from_vk(vk),
-        }
+        !matches!(self.plan(vk), Plan::Pass | Plan::CommitAndPass)
     }
 
     /// 这个键的按下事件要不要交给 TIP 处理。
@@ -438,12 +502,25 @@ impl TipState {
 
     /// 跑一次编辑会话，拿回执行结果。
     fn apply(&mut self, ctx: &ITfContext, op: EditOp) -> Option<EditOutcome> {
+        self.apply_with(ctx, op, TF_ES_READWRITE)
+    }
+
+    /// 只读的编辑会话。读光标前的字符用，拿写锁没有意义，
+    /// 有些应用（只读文档、受限视图）会干脆不给。
+    fn apply_read(&mut self, ctx: &ITfContext, op: EditOp) -> Option<EditOutcome> {
+        self.apply_with(ctx, op, TF_ES_READ)
+    }
+
+    fn apply_with(
+        &mut self,
+        ctx: &ITfContext,
+        op: EditOp,
+        flags: TF_CONTEXT_EDIT_CONTEXT_FLAGS,
+    ) -> Option<EditOutcome> {
         let t = std::time::Instant::now();
         let (session, slot) = EditSession::make(ctx, op);
         let session: ITfEditSession = session.into();
-        let hr = unsafe {
-            ctx.RequestEditSession(self.client_id, &session, TF_ES_SYNC | TF_ES_READWRITE)
-        };
+        let hr = unsafe { ctx.RequestEditSession(self.client_id, &session, TF_ES_SYNC | flags) };
         self.last_edit_us += t.elapsed().as_micros();
         if let Err(err) = hr {
             crate::log::log(format!("RequestEditSession 失败 {}", err.code()));

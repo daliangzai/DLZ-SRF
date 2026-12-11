@@ -36,6 +36,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{Result, w};
 
 use crate::candidate_window::{blend_over, colorref, create_font, system_dark};
+use crate::keys;
 
 /// 关窗回调。参数是被复制到剪贴板的文字（为空表示取消）。
 type CloseHandler = fn(&str);
@@ -382,6 +383,33 @@ unsafe fn handle_key(hwnd: HWND, vk: u32) -> Handled {
                 return self_commit(st);
             }
             _ => {}
+        }
+
+        // 中文标点：和 TIP 共用同一张表（搜狗 punctures.ini）。面板固定按中文
+        // 半角标点走，所以 `'` 是弯引号、反引号是间隔号、Shift+, 是《。
+        // 组字时单引号是音节分隔符（`xi'an`），其余标点先上屏首选再插符号。
+        let composing = st.session.is_active();
+        if let Some(p) = keys::chinese_punct(vk, keys::is_shift_held(), composing, false) {
+            match p {
+                keys::Chinese::Separator => {
+                    let mut src = st.engine.source();
+                    let _ = st.session.handle(Key::Char('\''), &mut src);
+                }
+                keys::Chinese::Quote { single } => {
+                    if composing {
+                        let _ = self_commit(st);
+                    }
+                    let prev = st.committed.chars().last();
+                    st.committed.push_str(keys::smart_quote(single, prev));
+                }
+                keys::Chinese::Text(text) => {
+                    if composing {
+                        let _ = self_commit(st);
+                    }
+                    st.committed.push_str(text);
+                }
+            }
+            return Handled::Redraw;
         }
 
         // 字母与数字

@@ -112,12 +112,13 @@ fn main() {
     };
     panel.open(&srf_config::Appearance::default(), 9);
 
-    // 键串约定：普通字母直接打，`@` 当空格上屏首选，`!` 当回车（复制并关窗）
+    // 键串约定：普通字母直接打，`@` 当空格上屏首选，`!` 当回车（复制并关窗），
+    // 其余标点按 Windows 虚拟键码送（这样 `'`、`` ` ``、`,` 走的是真正的 OEM 键）
     for ch in keys.chars() {
         let msg = match ch {
             '@' => 0x20usize,
             '!' => 0x0D,
-            c => c.to_ascii_uppercase() as usize,
+            c => vk_of(c) as usize,
         };
         unsafe { SendMessageW(panel.hwnd().0, 0x0100, msg, 0) };
         std::thread::sleep(std::time::Duration::from_millis(150));
@@ -166,6 +167,24 @@ fn main() {
     }
     println!("已保存 {out}");
     panel.close();
+}
+
+/// 字符 → Windows 虚拟键码。只有 OEM 那一排需要查表，字母数字直接用大写码。
+fn vk_of(c: char) -> u32 {
+    match c {
+        '`' => 0xC0,
+        '-' => 0xBD,
+        '=' => 0xBB,
+        '[' => 0xDB,
+        ']' => 0xDD,
+        '\\' => 0xDC,
+        ';' => 0xBA,
+        '\'' => 0xDE,
+        ',' => 0xBC,
+        '.' => 0xBE,
+        '/' => 0xBF,
+        c => c.to_ascii_uppercase() as u32,
+    }
 }
 
 fn save_png(path: &str, w: u32, h: u32, bgra: &[u8]) {

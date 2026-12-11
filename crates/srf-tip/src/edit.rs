@@ -15,7 +15,7 @@ use windows::Win32::System::Variant::VARIANT;
 use windows::Win32::UI::TextServices::{
     GUID_PROP_ATTRIBUTE, ITfComposition, ITfCompositionSink, ITfContext, ITfContextComposition,
     ITfContextView, ITfEditSession, ITfEditSession_Impl, ITfRange, TF_AE_END, TF_ANCHOR_END,
-    TF_DEFAULT_SELECTION, TF_SELECTION, TF_SELECTIONSTYLE,
+    TF_ANCHOR_START, TF_DEFAULT_SELECTION, TF_SELECTION, TF_SELECTIONSTYLE,
 };
 use windows::core::{BOOL, Error, Interface, Result, implement};
 
@@ -30,6 +30,8 @@ pub enum EditOp {
     Update(ITfComposition, String),
     /// 结束组字：`Some` 上屏这些字，`None` 撤销。
     End(Option<ITfComposition>, Option<String>),
+    /// 读光标前一个字符，不改文档。弯引号配对用。
+    PrevChar,
 }
 
 impl EditOp {
@@ -40,6 +42,7 @@ impl EditOp {
             Self::Update(..) => "Update",
             Self::End(Some(_), Some(_)) => "End+上屏",
             Self::End(_, _) => "End+撤销",
+            Self::PrevChar => "PrevChar",
         }
     }
 }
@@ -53,6 +56,8 @@ pub struct EditOutcome {
     pub composition: Option<ITfComposition>,
     /// 光标位置（屏幕坐标，物理像素）：左、下、行高
     pub caret: Option<(i32, i32, i32)>,
+    /// 光标前一个字符，只有 `PrevChar` 会填
+    pub prev_char: Option<char>,
 }
 
 #[implement(ITfEditSession)]
@@ -131,6 +136,7 @@ impl EditSession {
                     composing: true,
                     composition: Some(comp),
                     caret,
+                    ..Default::default()
                 })
             }
             EditOp::Update(comp, text) => {
@@ -142,6 +148,7 @@ impl EditSession {
                     composing: true,
                     composition: None,
                     caret,
+                    ..Default::default()
                 })
             }
             EditOp::End(comp, Some(text)) => {
@@ -171,6 +178,10 @@ impl EditSession {
                 Ok(EditOutcome::default())
             }
             EditOp::End(None, None) => Ok(EditOutcome::default()),
+            EditOp::PrevChar => Ok(EditOutcome {
+                prev_char: self.prev_char(ec),
+                ..Default::default()
+            }),
         }
     }
 
@@ -233,6 +244,30 @@ impl EditSession {
             return Some(caret);
         }
         None
+    }
+
+    /// 光标前一个字符。弯引号配对用。
+    ///
+    /// 从选区克隆一份、塌到起点、往前挪一个字符再读——直接动选区会把用户选中的
+    /// 文字改掉。文档开头（挪不动）返回 `None`。
+    fn prev_char(&self, ec: u32) -> Option<char> {
+        let range = self.selection_range(ec)?;
+        let probe = unsafe { range.Clone() }.ok()?;
+        unsafe { probe.Collapse(ec, TF_ANCHOR_START) }.ok()?;
+        let mut moved = 0i32;
+        unsafe { probe.ShiftStart(ec, -1, &mut moved, std::ptr::null()) }.ok()?;
+        if moved == 0 {
+            return None;
+        }
+        let mut buf = [0u16; 2];
+        let mut got = 0u32;
+        unsafe { probe.GetText(ec, 0, &mut buf, &mut got) }.ok()?;
+        if got == 0 {
+            return None;
+        }
+        char::decode_utf16(buf[..got as usize].iter().copied())
+            .next()?
+            .ok()
     }
 
     /// 当前选区。`caret_of` 的二级退让用。
