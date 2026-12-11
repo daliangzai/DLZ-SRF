@@ -237,12 +237,12 @@ fn hide_console() {
 }
 
 fn install(dict: &Path, stage_only: bool) -> Result<()> {
-    install::stage(dict)?;
+    let dll = install::stage(dict)?;
     if stage_only {
-        println!("只复制了文件，未注册");
+        println!("只复制了文件（{}），未注册", dll.display());
         return Ok(());
     }
-    install::register()?;
+    install::register(&dll)?;
     println!();
     println!("已安装。按 Win+Space（或点任务栏输入法图标）选「DLZ-SRF 中文输入法」。");
     println!("第一次切过去时引擎要读词库，约 1 秒后开始出候选。");

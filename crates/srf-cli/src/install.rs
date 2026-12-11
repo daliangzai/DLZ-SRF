@@ -29,12 +29,80 @@ pub fn install_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
+/// 当前生效的 TIP DLL：注册表里指哪个就是哪个；还没注册过就取安装目录里最新的。
 pub fn dll_path() -> PathBuf {
-    install_dir().join("bin").join("srf-tip.dll")
+    if let Some(path) = registered_path() {
+        let path = PathBuf::from(path);
+        if path.is_file() {
+            return path;
+        }
+    }
+    newest_staged().unwrap_or_else(|| install_dir().join("bin").join("srf-tip.dll"))
+}
+
+/// 安装目录里最新的那个 TIP DLL。
+fn newest_staged() -> Option<PathBuf> {
+    let bin = install_dir().join("bin");
+    let mut best: Option<(std::time::SystemTime, PathBuf)> = None;
+    for entry in fs::read_dir(bin).ok()?.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !is_staged_dll(&name) {
+            continue;
+        }
+        if let Ok(mtime) = entry.metadata().and_then(|m| m.modified())
+            && best.as_ref().is_none_or(|(newest, _)| mtime > *newest)
+        {
+            best = Some((mtime, entry.path()));
+        }
+    }
+    best.map(|(_, path)| path)
+}
+
+/// 复制的二进制文件名带内容指纹。
+///
+/// Windows 的加载器会一直占着已经映射的 DLL，覆盖同名文件会失败
+/// （「另一个程序正在使用此文件」）。换个名字就能一边跑旧版一边装新版，
+/// 每个宿主进程各自用自己加载时的那个映像，互不打断。
+fn dll_fingerprint(bytes: &[u8]) -> u64 {
+    // FNV-1a：够短、稳定、不需要额外依赖
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+/// 上一版按「时分」命名的 DLL，一起清掉。
+fn is_staged_dll(name: &str) -> bool {
+    name.starts_with("srf-tip") && name.ends_with(".dll")
+}
+
+/// 只保留 `keep` 个最新的 DLL，被进程占用的删不掉就跳过。
+fn prune_old_dlls(bin: &Path, current: &Path) {
+    let Ok(entries) = fs::read_dir(bin) else {
+        return;
+    };
+    let mut old: Vec<(std::time::SystemTime, PathBuf)> = entries
+        .filter_map(|e| e.ok())
+        .filter(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            is_staged_dll(&name) && e.path() != current
+        })
+        .filter_map(|e| {
+            let mtime = e.metadata().ok()?.modified().ok()?;
+            Some((mtime, e.path()))
+        })
+        .collect();
+    old.sort_by(|a, b| b.0.cmp(&a.0));
+    for (_, path) in old.into_iter().skip(3) {
+        let _ = fs::remove_file(path);
+    }
 }
 
 /// 复制文件。词库只在缺失或大小不同的时候覆盖，16 MB 每次都拷太浪费。
-pub fn stage(dict: &Path) -> Result<()> {
+/// 返回这次装进去的 TIP DLL 路径（`register` 注册的就是它）。
+pub fn stage(dict: &Path) -> Result<PathBuf> {
     let exe = std::env::current_exe().context("找不到当前可执行文件")?;
     let src_dir = exe.parent().context("可执行文件没有父目录")?.to_path_buf();
     let dir = install_dir();
@@ -54,8 +122,17 @@ pub fn stage(dict: &Path) -> Result<()> {
             src_dll.display()
         );
     }
-    let dst_dll = dll_path();
-    fs::copy(&src_dll, &dst_dll).context("复制 TIP DLL")?;
+    let bytes = fs::read(&src_dll).context("读 TIP DLL")?;
+    let dst_dll = dir
+        .join("bin")
+        .join(format!("srf-tip-{:016x}.dll", dll_fingerprint(&bytes)));
+    let same_size = fs::metadata(&dst_dll)
+        .map(|m| m.len() == bytes.len() as u64)
+        .unwrap_or(false);
+    if !same_size {
+        fs::write(&dst_dll, &bytes).context("写 TIP DLL")?;
+    }
+    prune_old_dlls(&dir.join("bin"), &dst_dll);
 
     if dict.is_file() {
         let dst_dict = dir.join("data").join("lexicon.txt");
@@ -85,7 +162,7 @@ pub fn stage(dict: &Path) -> Result<()> {
     }
 
     println!("文件已复制到 {}", dir.display());
-    Ok(())
+    Ok(dst_dll)
 }
 
 /// 词级语言模型在哪。
@@ -111,13 +188,12 @@ pub fn grammar_source() -> Option<PathBuf> {
     candidates.into_iter().find(|p| p.is_file())
 }
 
-/// 调 regsvr32 注册。需要提权时会弹 UAC。
-pub fn register() -> Result<()> {
-    let dll = dll_path();
+/// 调 regsvr32 注册。需要提权时会弹 UAC。`dll` 是 `stage` 刚装进去的那个。
+pub fn register(dll: &Path) -> Result<()> {
     if !dll.is_file() {
         bail!("{} 不存在，先运行 srf install 复制文件", dll.display());
     }
-    run_regsvr32(&dll, false)?;
+    run_regsvr32(dll, false)?;
     // 提权的 regsvr32 是异步启动的，轮询到注册表出现为止
     let deadline = Instant::now() + Duration::from_secs(30);
     while Instant::now() < deadline {
@@ -127,7 +203,7 @@ pub fn register() -> Result<()> {
             // 会被清掉（注册过程内部先撤后建，最后留下的空壳）。缺了它，
             // 输入法在语言列表里正常、Win+Space 也切得过去，但按键全部原样
             // 落进应用变成英文字母——很难往注册表上想。所以注册完立刻补回。
-            ensure_user_enabled(&dll)?;
+            ensure_user_enabled(dll)?;
             println!("已写回当前用户的启用标记");
             return Ok(());
         }
@@ -155,12 +231,21 @@ pub fn unregister(keep_files: bool) -> Result<()> {
     if !keep_files {
         let dir = install_dir();
         let me = std::env::current_exe().ok();
-        for file in [
-            dir.join("bin").join("srf-tip.dll"),
+        let mut files = vec![
             dir.join("bin").join("srf.exe"),
             dir.join("data").join("lexicon.txt"),
             dir.join("data").join("grammar.gram"),
-        ] {
+        ];
+        // 带指纹的 DLL 可能有多个，全删
+        if let Ok(entries) = fs::read_dir(dir.join("bin")) {
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if is_staged_dll(&name) {
+                    files.push(entry.path());
+                }
+            }
+        }
+        for file in files {
             if Some(&file) == me.as_ref() {
                 continue;
             }
