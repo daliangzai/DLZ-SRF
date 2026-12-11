@@ -10,13 +10,14 @@
 | 410+ 音节表、DAG 切分、模糊音等价类 | 完成 |
 | 55 万词条词库（Rime 词表导入）| 完成 |
 | 波束搜索排序、bigram、用户学习 | 完成 |
+| 词级语言模型（Rime octagram `.gram`）| 完成（39 MB，整句搭配）|
 | 命令行试打 `srf type` | 完成 |
 | 搜狗文本规则解析（模糊音/纠错/标点表）| 完成 |
 | 配置模型（外观/引擎/云/词库/统计/热键）| 完成 |
 | 跨进程共享内存 IPC | 完成（0.3 ms 往返）|
 | TSF TIP（真正能装上打字）| 完成（安装脚本已就绪）|
 | 候选窗 | GDI 版本可用；wgpu + 模糊背景待做 |
-| 搜狗个人词库 / bigram 导入 | 未开始（容器头已识别）|
+| 搜狗个人词库导入 | 未开始（容器头已识别，载荷是私有熵编码）|
 
 装到系统里：
 
@@ -25,14 +26,15 @@ pwsh -File scripts/install.ps1     # 构建 + 复制 + 注册，弹 UAC
 pwsh -File scripts/uninstall.ps1   # 卸载
 ```
 
-装完 `Win+Space` 选「DLZ-SRF 中文输入法」。第一次切过去引擎要读词库，
-约一秒后出候选；这一秒里拼音照常进文档，只是没候选。
+装完 `Win+Space` 选「DLZ-SRF 中文输入法」。第一次切过去引擎要读词库和语言模型，
+约一秒半后出候选；这期间拼音照常进文档，只是没候选。
 
 试打（不装也能跑，只走引擎不进系统）：
 
 ```powershell
 cargo run -p srf-cli --release -- type nihao --verbose
 cargo run -p srf-cli --release -- type zongguo --fuzzy
+cargo run -p srf-cli --release -- type woxihuannizuodecai --grammar-weight 0   # 关掉语言模型对照
 ```
 
 ## 目录
@@ -40,7 +42,7 @@ cargo run -p srf-cli --release -- type zongguo --fuzzy
 ```
 crates/
   srf-config/   配置模型、颜色与热键解析、TOML 落盘
-  srf-data/     搜狗本地数据解析（标点表、INI、容器头识别）
+  srf-data/     搜狗本地数据解析（标点表、INI、容器头识别）、octagram 语言模型
   srf-engine/   音节表、词库、bigram、学习层、波束搜索、词库导入
   srf-ipc/      TIP ↔ 引擎的定长共享内存结构与命名事件通道
   srf-ui/       候选窗（GDI，后续换独立 UI 进程 + wgpu）
@@ -50,9 +52,11 @@ data/
   fixtures/     搜狗 13.10.0.8469 安装目录与个人目录快照（不入库）
   lexicon-src/  rime-ice 词典原件（不入库，脚本拉取）
   lexicon.txt   生成的词库（不入库）
+  grammars/     词级语言模型（不入库，脚本拉取）
 scripts/
   check-env.ps1       工具链校验
   build-lexicon.ps1   拉取 rime-ice 并生成词库
+  fetch-grammar.ps1   拉取 octagram 语言模型
   install.ps1         构建 + 安装 + 注册（提权）
   uninstall.ps1       撤注册 + 删文件
 ```
@@ -88,21 +92,43 @@ abort 一次会带崩宿主。
 ```
 
 搜狗那边提供的是**手感校准**而不是词表：个人词库、个人 bigram、模糊音/纠错/标点表。
-规则文件已经能解析，个人词库与 bigram 的容器格式已识别，载荷解码还没做。
+规则文件已经能解析。个人词库和二元模型的容器头都已识别，但载荷是私有熵编码
+（熵 6.7 bits/byte，不是 zlib/zstd/lzma），里面存的又是同样需要解码的内部词 ID，
+两份一起逆的收益不如直接用公开的词级模型——见下一节。
 
-## 排序怎么算
+## 整句搭配从哪来
 
+词频只管「这个词常不常见」，管不了「这两个词能不能接」。`woxihuannizuodecai` 的
+两个候选是「…做的菜」和「…做的才」，同音，词频上「才」还高三倍（277 万 vs 28 万），
+纯词频必然选错。
+
+搭配数据用 [rime-octagram-data](https://github.com/lotem/rime-octagram-data) 的
+`zh-hans-t-essay-bgw.gram`：39 MB 的词级 bigram 模型，Darts 双数组 trie 存
+`前文 + 词 → ln(共现次数)`。查询语义照抄 `octagram.cc`——拿前文末尾最多三个字
+逐字回退去查，取命中里最强的一条。
+
+```powershell
+.\scripts\fetch-grammar.ps1     # 下载到 data/grammars/（不入库）
 ```
-score = Σ ln(p(词)) + bigram(前词→当前词) + 学习加分 + 搭配加分
+
+```rust
+score = Σ ln(p(词)) + bigram(前词→当前词) + 学习加分 + 语言模型增量
 ```
 
-`p(词) = 权重 / 全库权重和`。除以总和是关键：不然 `你`+`好` 两个分数相加永远大于
-`你好`，整词反而排不到第一。切分输出 DAG 而不是贪心最长匹配，`xian` 这种歧义交给
-评分器按词频决定；候选用波束搜索取前 N 条，不做多次 Viterbi。
+语言模型增量是 `ln(count) - 12`：命中一个搭配通常 +2 ~ +5，没命中拿基线 -12。
+保留基线（不截到 0）是刻意的：一个词交一次 -12 的过路费，切得越碎交得越多，
+于是「多切一刀反而分高」的碎片化倾向被压住——之前正是这个原因让 `美/力`、
+`这/此` 冒到第一。
+
+权重由 `engine.grammar_weight` 控制，默认 1.0（与 Rime 默认一致），设 0 完全关闭。
+设置界面里叫「整句搭配（语言模型）」。实测关掉时 36 句典型输入的盲测首选只对 34 句，
+开 1.0 全对。代价是长句候选生成从 0.6 ms 涨到 1.2 ms（39 MB 模型是内存映射，
+启动时预热一遍页面，避免第一次按键卡十几毫秒）。
 
 ## 数据来源
 
 - 搜狗拼音 13.10.0.8469（`D:\A\SogouInput\13.10.0.8469`、`%LOCALAPPDATA%\..\LocalLow\SogouPY`），
   只读，快照在 `data/fixtures/`，不入库。
 - rime-ice 词典，commit `fbcc4a4`，仅用于本机生成词库。
+- rime-octagram-data 语言模型，commit `f8ce3b5`，仅用于本机整句排序。
 - 项目自身只用于个人机器，不发布。

@@ -60,6 +60,7 @@ const ID_CORRECTION: i32 = 2003;
 const ID_LEARNING: i32 = 2004;
 const ID_PUNCT: i32 = 2005;
 const ID_WIDTH: i32 = 2006;
+const ID_GRAMMAR: i32 = 2007;
 
 const ID_FOLLOW: i32 = 3001;
 const ID_BLUR: i32 = 3002;
@@ -268,6 +269,7 @@ unsafe fn populate(hwnd: HWND, s: &Settings) {
         check(hwnd, ID_LEARNING, s.engine.enable_learning);
         check(hwnd, ID_PUNCT, s.engine.chinese_punct);
         check(hwnd, ID_WIDTH, s.engine.full_width);
+        check(hwnd, ID_GRAMMAR, s.engine.grammar_weight > 0.0);
 
         check(hwnd, ID_FOLLOW, s.appearance.follow_system_theme);
         check(hwnd, ID_BLUR, s.appearance.enable_blur);
@@ -294,6 +296,7 @@ unsafe fn build_controls(hwnd: HWND, state: &mut WindowState) {
         checkbox(hwnd, "词频学习（记住选过的词）", ID_LEARNING, 32, 92, 270);
         checkbox(hwnd, "中文标点（，。；：？）", ID_PUNCT, 310, 92, 250);
         checkbox(hwnd, "默认全角（Shift+Space 可切换）", ID_WIDTH, 32, 120, 340);
+        checkbox(hwnd, "整句搭配（语言模型）", ID_GRAMMAR, 380, 120, 210);
 
         // ---- 外观 ----
         group(hwnd, "候选窗外观", 16, 168, 592, 158);
@@ -451,6 +454,8 @@ unsafe fn collect(hwnd: HWND, state: &mut WindowState) {
         s.engine.enable_learning = is_checked(hwnd, ID_LEARNING);
         s.engine.chinese_punct = is_checked(hwnd, ID_PUNCT);
         s.engine.full_width = is_checked(hwnd, ID_WIDTH);
+        // 勾上就是 1.0（与 Rime 默认一致），取消就是 0（彻底关掉语言模型）
+        s.engine.grammar_weight = if is_checked(hwnd, ID_GRAMMAR) { 1.0 } else { 0.0 };
 
         s.appearance.follow_system_theme = is_checked(hwnd, ID_FOLLOW);
         s.appearance.enable_blur = is_checked(hwnd, ID_BLUR);

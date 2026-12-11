@@ -4,6 +4,7 @@
 //! （见 `data/fixtures/`），新版搜狗不在支持范围内——格式漂移时解析器会报错而不是猜。
 
 pub mod container;
+pub mod gram;
 pub mod ini;
 pub mod punct;
 pub mod text;

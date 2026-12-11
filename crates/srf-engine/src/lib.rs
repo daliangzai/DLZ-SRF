@@ -20,6 +20,7 @@ use crate::learning::Learning;
 use crate::lexicon::{Bigram, Lexicon};
 use crate::syllable::{Lattice, Syl, SyllableTable};
 use srf_config::Engine as EngineConfig;
+use srf_data::gram::Grammar;
 
 /// 候选来源，UI 用它区分显示样式。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -124,6 +125,47 @@ struct State {
     score: f32,
     words: Vec<u32>,
     last: u32,
+    /// 已经拼出来的文本末尾几个字。整句语言模型只需要前文一个短尾巴，
+    /// 存整句既浪费又会把波束搜索的克隆成本放大好几倍。
+    tail: Tail,
+}
+
+/// 语言模型看前文几个字。与 `.gram` 的 `collocation_max_length` 对齐。
+const GRAMMAR_CONTEXT: usize = 3;
+
+/// 定长的「前文尾巴」。用 `String` 的话每次扩展都要分配，
+/// 一个 12 字母的输入有好几千次扩展，光分配就能吃掉几毫秒。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+struct Tail {
+    chars: [char; GRAMMAR_CONTEXT],
+    len: u8,
+}
+
+impl Tail {
+    fn as_slice(&self) -> &[char] {
+        &self.chars[..self.len as usize]
+    }
+
+    /// 追加一个词，只留最后 [`GRAMMAR_CONTEXT`] 个字。
+    fn push_word(&self, word: &str) -> Self {
+        let mut t = *self;
+        for c in word.chars() {
+            t.shift(c);
+        }
+        t
+    }
+
+    #[inline]
+    fn shift(&mut self, c: char) {
+        if (self.len as usize) < GRAMMAR_CONTEXT {
+            self.chars[self.len as usize] = c;
+            self.len += 1;
+        } else {
+            self.chars[0] = self.chars[1];
+            self.chars[1] = self.chars[2];
+            self.chars[2] = c;
+        }
+    }
 }
 
 const NO_PREV: u32 = u32::MAX;
@@ -133,6 +175,9 @@ pub struct Engine {
     table: SyllableTable,
     lexicon: Lexicon,
     bigram: Bigram,
+    /// 词级语言模型。词库之外的那一层：`的`+`菜` 和 `的`+`才` 都是合法分词，
+    /// 但只有前者在真实语料里反复出现。
+    grammar: Option<Grammar>,
     learning: Learning,
     config: EngineConfig,
 }
@@ -149,9 +194,31 @@ impl Engine {
             table,
             lexicon,
             bigram,
+            grammar: None,
             learning,
             config,
         }
+    }
+
+    /// 挂上词级语言模型。模型是内存映射的，加载本身几乎不花时间。
+    pub fn set_grammar(&mut self, grammar: Option<Grammar>) {
+        self.grammar = grammar;
+    }
+
+    pub fn grammar(&self) -> Option<&Grammar> {
+        self.grammar.as_ref()
+    }
+
+    /// 前文 `context` 之后接 `word` 的语言模型增量。没挂模型或权重为 0 时恒为 0。
+    fn grammar_delta(&self, context: &[char], word: &str, is_rear: bool) -> f32 {
+        let weight = self.config.grammar_weight;
+        if weight == 0.0 || context.is_empty() {
+            return 0.0;
+        }
+        let Some(g) = self.grammar.as_ref() else {
+            return 0.0;
+        };
+        g.delta_chars(context, word, is_rear, weight)
     }
 
     pub fn config(&self) -> &EngineConfig {
@@ -298,6 +365,7 @@ impl Engine {
             score: 0.0,
             words: Vec::new(),
             last: NO_PREV,
+            tail: Tail::default(),
         });
 
         for pos in 0..n {
@@ -321,6 +389,10 @@ impl Engine {
                                 .pair_boost(&self.lexicon.word(state.last).text, &word.text);
                         }
                         score += self.learning.boost(&word.text);
+                        // 语言模型：前文最后几个字 + 当前词。`is_rear` 只在整句收尾时
+                        // 才让「词出现在句末」这条证据参与打分。
+                        let is_rear = span.end == n;
+                        score += self.grammar_delta(state.tail.as_slice(), &word.text, is_rear);
 
                         let mut words = state.words.clone();
                         words.push(id);
@@ -328,6 +400,7 @@ impl Engine {
                             score,
                             words,
                             last: id,
+                            tail: state.tail.push_word(&word.text),
                         });
                     }
                 }
@@ -643,5 +716,55 @@ mod tests {
             a.iter().map(|c| &c.text).collect::<Vec<_>>(),
             b.iter().map(|c| &c.text).collect::<Vec<_>>()
         );
+    }
+
+    /// 用真实 `.gram` 模型验证整句搭配：同音的「菜」和「才」词频差得很远
+    /// （菜 28 万 vs 才 277 万），只有语言模型能把它们分开。
+    fn engine_with_grammar(weight: f32) -> Option<Engine> {
+        let path = std::path::Path::new("../../data/grammars/zh-hans-t-essay-bgw.gram");
+        if !path.is_file() {
+            return None;
+        }
+        let grammar = Grammar::open(path).ok()?;
+        let mut cfg = EngineConfig::default();
+        cfg.enable_fuzzy = false;
+        cfg.grammar_weight = weight;
+        let table = SyllableTable::new(&[]);
+        let mut lex = Lexicon::new();
+        for (w, syls, wei) in [
+            ("我", &["wo"][..], 3000.0),
+            ("喜欢", &["xi", "huan"][..], 5000.0),
+            ("你", &["ni"][..], 3000.0),
+            ("做", &["zuo"][..], 3000.0),
+            ("的", &["de"][..], 3000.0),
+            ("菜", &["cai"][..], 1000.0),
+            ("才", &["cai"][..], 3000.0),
+        ] {
+            lex.insert(w, syls, wei, &table);
+        }
+        let mut e = Engine::new(table, lex, Bigram::new(), Learning::new(), cfg);
+        e.set_grammar(Some(grammar));
+        Some(e)
+    }
+
+    #[test]
+    fn grammar_fixes_homophone_at_sentence_end() {
+        let Some(e) = engine_with_grammar(1.0) else {
+            eprintln!("没有语言模型，跳过");
+            return;
+        };
+        let c = e.candidates("woxihuannizuodecai", 9);
+        assert_eq!(c[0].text, "我喜欢你做的菜", "{c:?}");
+    }
+
+    #[test]
+    fn grammar_off_keeps_pure_word_frequency_order() {
+        let Some(e) = engine_with_grammar(0.0) else {
+            eprintln!("没有语言模型，跳过");
+            return;
+        };
+        // 关掉语言模型后只剩词频：才 权重大于 菜，结果就是「做的才」
+        let c = e.candidates("woxihuannizuodecai", 9);
+        assert_eq!(c[0].text, "我喜欢你做的才", "{c:?}");
     }
 }

@@ -12,6 +12,9 @@
 # 上游词典与生成的词库：体积大且可复现，用 scripts/build-lexicon.ps1 生成
 /data/lexicon-src/
 /data/lexicon.txt
+# 词级语言模型：39 MB，用 scripts/fetch-grammar.ps1 拉
+/data/grammars/
+/data/corpus/
 
 # 构建标签与产物
 /out/

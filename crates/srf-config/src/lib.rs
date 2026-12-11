@@ -208,6 +208,11 @@ pub struct Engine {
     pub chinese_punct: bool,
     /// 全角模式：英文状态下字母数字符号都出全角。搜狗默认半角，`Shift+Space` 切换。
     pub full_width: bool,
+    /// 词级语言模型（Rime octagram `.gram`）在整句打分里的话语权。
+    ///
+    /// 增量语义是「命中搭配比不命中好多少」，一个强搭配大约 10~14，常见搭配 3~8。
+    /// 取 0 关闭，取 1 时语言模型与词频平起平坐。
+    pub grammar_weight: f32,
 }
 
 impl Default for Engine {
@@ -238,6 +243,7 @@ impl Default for Engine {
             shuangpin: None,
             chinese_punct: true,
             full_width: false,
+            grammar_weight: 1.0,
         }
     }
 }

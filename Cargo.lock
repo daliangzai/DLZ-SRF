@@ -566,6 +566,7 @@ dependencies = [
  "parking_lot",
  "smallvec",
  "srf-config",
+ "srf-data",
  "thiserror",
  "tracing",
 ]

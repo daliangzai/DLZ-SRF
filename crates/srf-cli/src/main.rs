@@ -20,6 +20,7 @@ macro_rules! emit {
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use srf_config::Settings;
+use srf_data::gram::Grammar;
 use srf_engine::Engine;
 use srf_engine::import::{ImportOptions, convert};
 use srf_engine::learning::Learning;
@@ -62,6 +63,13 @@ enum Command {
         /// 每个候选后面打印分数与来源
         #[arg(long)]
         verbose: bool,
+        /// 词级语言模型路径。省略时自动找词库同目录的 `grammar.gram`
+        /// 或 `grammars/zh-hans-t-essay-bgw.gram`
+        #[arg(long)]
+        grammar: Option<PathBuf>,
+        /// 语言模型权重，0 表示不用
+        #[arg(long)]
+        grammar_weight: Option<f32>,
     },
     /// 作为引擎进程运行：持有词库，通过共享内存回答 TIP 的请求
     Serve {
@@ -162,7 +170,17 @@ fn main() -> Result<()> {
             limit,
             fuzzy,
             verbose,
-        } => type_input(&input, &dict, limit, fuzzy, verbose),
+            grammar,
+            grammar_weight,
+        } => type_input(
+            &input,
+            &dict,
+            limit,
+            fuzzy,
+            verbose,
+            grammar.as_deref(),
+            grammar_weight,
+        ),
         Command::Serve {
             dict,
             idle_exit,
@@ -286,7 +304,15 @@ fn dict_stats(dict: &Path) -> Result<()> {
     Ok(())
 }
 
-fn type_input(input: &str, dict: &Path, limit: usize, fuzzy: bool, verbose: bool) -> Result<()> {
+fn type_input(
+    input: &str,
+    dict: &Path,
+    limit: usize,
+    fuzzy: bool,
+    verbose: bool,
+    grammar: Option<&Path>,
+    grammar_weight: Option<f32>,
+) -> Result<()> {
     let rules = if fuzzy { fuzzy_rules() } else { Vec::new() };
     let table = SyllableTable::new(&rules);
 
@@ -300,13 +326,39 @@ fn type_input(input: &str, dict: &Path, limit: usize, fuzzy: bool, verbose: bool
         eprintln!("词库 {added} 条，加载 {load_time:.0?}");
     }
 
-    let engine = Engine::new(
+    let mut engine = Engine::new(
         table,
         lex,
         Bigram::new(),
         Learning::new(),
         Settings::default().engine,
     );
+    if let Some(weight) = grammar_weight {
+        engine.config_mut().grammar_weight = weight;
+    }
+    if engine.config().grammar_weight > 0.0 {
+        let path = grammar
+            .map(Path::to_path_buf)
+            .or_else(|| find_grammar(dict));
+        match path {
+            Some(p) => match Grammar::open(&p) {
+                Ok(g) => {
+                    if verbose {
+                        let units = g.unit_count();
+                        let shown = p.display().to_string();
+                        eprintln!("语言模型 {units} 个单元，{shown}");
+                    }
+                    engine.set_grammar(Some(g));
+                }
+                Err(err) => eprintln!("语言模型读不出来（{err}），按无模型运行"),
+            },
+            None => {
+                if verbose {
+                    eprintln!("没有找到语言模型，按无模型运行");
+                }
+            }
+        }
+    }
 
     // 允许用空格手动分词：`ni hao` → `nihao`
     let normalized: String = input.chars().filter(|c| !c.is_whitespace()).collect();
@@ -342,8 +394,20 @@ fn type_input(input: &str, dict: &Path, limit: usize, fuzzy: bool, verbose: bool
     Ok(())
 }
 
-/// 引擎进程：加载词库后挂在共享内存上等请求。
+/// 词级语言模型在哪。
 ///
+/// 安装版把模型放在词库同目录 `grammar.gram`；开发时留在 `data/grammars/` 下。
+/// 两种布局都从词库路径推出来，TIP 那边不用知道这件事。
+fn find_grammar(dict: &Path) -> Option<PathBuf> {
+    let dir = dict.parent()?;
+    let candidates = [
+        dir.join("grammar.gram"),
+        dir.join("grammars").join("zh-hans-t-essay-bgw.gram"),
+    ];
+    candidates.into_iter().find(|p| p.is_file())
+}
+
+/// 引擎进程：加载词库后挂在共享内存上等请求。
 /// 这里只做一件事——把请求翻译成候选。分词、上屏、光标跟随都在 TIP 那边；
 /// 引擎进程没有窗口、不碰 UI，崩溃了也不会带走正在打字的程序。
 fn serve(dict: &Path, idle_exit: u64, max_requests: u64) -> Result<()> {
@@ -396,6 +460,20 @@ fn serve(dict: &Path, idle_exit: u64, max_requests: u64) -> Result<()> {
     };
     let learned_words = learning.word_count();
     let mut engine = Engine::new(table, lex, Bigram::new(), learning, settings.engine.clone());
+    if settings.engine.grammar_weight > 0.0
+        && let Some(path) = find_grammar(dict)
+    {
+        match Grammar::open(&path) {
+            Ok(g) => {
+                let units = g.unit_count();
+                let shown = path.display().to_string();
+                g.prefetch();
+                emit!("语言模型 {units} 个单元（{shown}）");
+                engine.set_grammar(Some(g));
+            }
+            Err(err) => emit!("语言模型读不出来（{err}），按无模型运行"),
+        }
+    }
     emit!(
         "词库 {added} 条（跳过 {skipped}），加载 {:.0?}；学习记录 {learned_words} 词",
         started.elapsed()

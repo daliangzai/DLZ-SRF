@@ -30,6 +30,9 @@ if (-not (Test-Path $exe)) { throw "找不到 $exe" }
 if (-not (Test-Path (Join-Path $root $Dict))) {
     throw "找不到词库 $Dict。先跑 scripts/build-lexicon.ps1。"
 }
+if (-not (Test-Path (Join-Path $root 'data\grammars\zh-hans-t-essay-bgw.gram'))) {
+    Write-Host '提示：没有词级语言模型，装完只能用词频排序。想要整句搭配先跑 scripts\fetch-grammar.ps1。' -ForegroundColor Yellow
+}
 
 $isAdmin = ([Security.Principal.WindowsPrincipal] [Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole(
     [Security.Principal.WindowsBuiltInRole]::Administrator)

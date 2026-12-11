@@ -68,8 +68,47 @@ pub fn stage(dict: &Path) -> Result<()> {
         }
     }
 
+    // 词级语言模型：引擎按「词库同目录的 grammar.gram」找它，所以这里只负责改名搬过去。
+    // 39 MB 每次都拷太慢，大小一致就跳过。
+    if let Some(src) = grammar_source() {
+        let dst = dir.join("data").join("grammar.gram");
+        let needs_copy = match (fs::metadata(&dst), fs::metadata(&src)) {
+            (Ok(a), Ok(b)) => a.len() != b.len(),
+            _ => true,
+        };
+        if needs_copy {
+            fs::copy(&src, &dst).context("复制语言模型")?;
+            println!("语言模型已复制（{}）", src.display());
+        }
+    } else {
+        println!("没找到语言模型，引擎会只用词频打分");
+    }
+
     println!("文件已复制到 {}", dir.display());
     Ok(())
+}
+
+/// 词级语言模型在哪。
+///
+/// 模型不进仓库（39 MB，可用 `scripts/fetch-grammar.ps1` 重新拉），所以安装时
+/// 从开发目录找：优先当前工作目录下的 `data/grammars/`，再从可执行文件往上两级找
+/// 仓库根——`cargo run` 和直接跑 `target/release/srf.exe` 两种情况都能覆盖。
+pub fn grammar_source() -> Option<PathBuf> {
+    const NAME: &str = "zh-hans-t-essay-bgw.gram";
+    let mut candidates = vec![PathBuf::from("data/grammars").join(NAME)];
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(bin) = exe.parent()
+    {
+        candidates.push(bin.join("data").join("grammars").join(NAME));
+        candidates.push(
+            bin.join("..")
+                .join("..")
+                .join("data")
+                .join("grammars")
+                .join(NAME),
+        );
+    }
+    candidates.into_iter().find(|p| p.is_file())
 }
 
 /// 调 regsvr32 注册。需要提权时会弹 UAC。
@@ -114,6 +153,7 @@ pub fn unregister(keep_files: bool) -> Result<()> {
             dir.join("bin").join("srf-tip.dll"),
             dir.join("bin").join("srf.exe"),
             dir.join("data").join("lexicon.txt"),
+            dir.join("data").join("grammar.gram"),
         ] {
             if Some(&file) == me.as_ref() {
                 continue;
@@ -137,6 +177,15 @@ pub fn status() -> Result<()> {
         "词库    ：{}",
         dir.join("data").join("lexicon.txt").display()
     );
+    let grammar = dir.join("data").join("grammar.gram");
+    match fs::metadata(&grammar) {
+        Ok(m) => println!(
+            "语言模型：{}（{:.1} MB）",
+            grammar.display(),
+            m.len() as f64 / 1048576.0
+        ),
+        Err(_) => println!("语言模型：未安装（只用词频排序）"),
+    }
     match registered_path() {
         Some(path) => println!("注册表  ：已注册 → {path}"),
         None => println!("注册表  ：未注册（运行 srf install）"),
