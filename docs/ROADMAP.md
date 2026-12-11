@@ -35,6 +35,7 @@
 | --- | --- | --- |
 | 候选窗高斯模糊 | `appearance.enable_blur` / `mode` / `blur_radius` | 候选窗是 GDI 实色绘制，没有 GPU 层；`BackdropMode::{Acrylic,Refraction}` 和 `effective_mode()` 全无调用点 |
 | 拼音与候选分窗显示 | `ui.split_composition` | TIP 只画一个候选窗，组字串画在窗内 |
+| 候选横排 / 竖排 | `ui.horizontal` | 绘制层只实现了横排，字段只在设置界面里读写 |
 | 输入统计 | `stats.enabled` / `speed` / `daily_count` | 没有计数、没有落盘、没有查看入口 |
 | 时间感知排序 | `rank.time_aware` | 排序里没有时间因子 |
 | 应用感知排序 | `rank.app_aware` | 设计上先搁置，字段先留着 |
