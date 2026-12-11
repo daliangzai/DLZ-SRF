@@ -112,7 +112,10 @@ pub fn stage(dict: &Path) -> Result<PathBuf> {
 
     let dst_exe = dir.join("bin").join("srf.exe");
     if !same_path(&exe, &dst_exe) {
-        fs::copy(&exe, &dst_exe).context("复制 srf.exe")?;
+        // 上一版的引擎/托盘/面板还在跑时会锁住这个文件（os error 32）。
+        // 先请它们退出，等映像释放再复制；copy_with_retry 兜住剩下的尾巴。
+        stop_running();
+        copy_with_retry(&exe, &dst_exe).context("复制 srf.exe")?;
     }
 
     let src_dll = src_dir.join("srf_tip.dll");
@@ -217,11 +220,9 @@ pub fn register(dll: &Path) -> Result<()> {
 
 /// 反注册并删掉安装的文件。配置和用户词库保留。
 pub fn unregister(keep_files: bool) -> Result<()> {
-    // 先让引擎干净退出：它握着 srf.exe 映像与共享内存，不退出文件删不掉
-    srf_ipc::shm::request_shutdown();
+    // 先让引擎与几个常驻窗口干净退出：它们握着 srf.exe 映像与共享内存，不退出文件删不掉
+    stop_running();
     remove_autostart();
-    // 托盘、面板宿主、设置窗口同样握着 srf.exe 映像，一并请它们退出
-    srf_ui::close_all_windows();
     let dll = dll_path();
     if dll.is_file() {
         run_regsvr32(&dll, true)?;
@@ -262,6 +263,50 @@ pub fn unregister(keep_files: bool) -> Result<()> {
         );
     }
     Ok(())
+}
+
+/// 请正在跑的引擎、托盘、面板、设置窗口退出。
+///
+/// 它们都握着自己那份 `srf.exe` 映像：不退出就没法覆盖安装目录里的 exe。
+/// 引擎走命名事件（会自己收尾），其余三个走 `WM_CLOSE`。
+pub fn stop_running() {
+    srf_ipc::shm::request_shutdown();
+    srf_ui::close_all_windows();
+    // 消息投递是异步的，给它们一点时间释放映像再继续
+    for _ in 0..20 {
+        if !exe_in_use() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// 安装目录里的 `srf.exe` 是否还被进程占着。能独占打开就说明没人在用。
+fn exe_in_use() -> bool {
+    let path = install_dir().join("bin").join("srf.exe");
+    match fs::OpenOptions::new().read(true).write(true).open(&path) {
+        Ok(_) => false,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(_) => true,
+    }
+}
+
+/// 复制文件，目标被占用时重试几秒（进程退出与释放映像之间有一点延迟）。
+fn copy_with_retry(src: &Path, dst: &Path) -> Result<()> {
+    let mut last = None;
+    for _ in 0..30 {
+        match fs::copy(src, dst) {
+            Ok(_) => return Ok(()),
+            Err(e) => {
+                last = Some(e);
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        }
+    }
+    match last {
+        Some(e) => Err(e.into()),
+        None => Ok(()),
+    }
 }
 
 /// 删一个文件，进程抽身需要一点时间：托盘 / 面板 / 设置窗口收到 `WM_CLOSE`

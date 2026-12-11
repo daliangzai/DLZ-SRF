@@ -78,7 +78,8 @@ const ID_STATS: i32 = 4002;
 
 const CLASS_NAME: PCWSTR = w!("DLZSRF.SettingsWindow");
 const WINDOW_W: i32 = 640;
-const WINDOW_H: i32 = 556;
+/// 客户区高度按最后一排按钮（y=446、高 30）加 12 像素留白，再补上标题栏与边框。
+const WINDOW_H: i32 = 532;
 
 struct WindowState {
     settings: Settings,
@@ -366,29 +367,29 @@ unsafe fn build_controls(hwnd: HWND, state: &mut WindowState) {
         edit(hwnd, ID_FONT_SIZE, 318, 284, 60, false);
 
         // ---- 界面与启动 ----
-        group(hwnd, "界面与启动", 16, 334, 592, 94);
+        group(hwnd, "界面与启动", 16, 334, 592, 62);
         checkbox(
             hwnd,
-            "开机自启（常驻引擎与托盘，首键不等加载）",
+            "开机自启（引擎、面板、托盘，首键不等加载）",
             ID_AUTOSTART,
             32,
             360,
-            300,
+            330,
         );
-        checkbox(hwnd, "输入统计（只在本地）", ID_STATS, 348, 360, 200);
+        checkbox(hwnd, "输入统计（只在本地）", ID_STATS, 388, 360, 200);
 
         label(
             hwnd,
             &format!("配置文件：{}", state.path.display()),
             32,
-            444,
+            412,
             560,
         );
 
-        button(hwnd, "保存并生效", ID_SAVE, 16, 478, 140);
-        button(hwnd, "恢复默认", ID_RESET, 168, 478, 120);
-        button(hwnd, "重启引擎", ID_RESTART, 300, 478, 120);
-        button(hwnd, "打开配置文件", ID_OPEN, 432, 478, 160);
+        button(hwnd, "保存并生效", ID_SAVE, 16, 446, 140);
+        button(hwnd, "恢复默认", ID_RESET, 168, 446, 120);
+        button(hwnd, "重启引擎", ID_RESTART, 300, 446, 120);
+        button(hwnd, "打开配置文件", ID_OPEN, 432, 446, 160);
 
         // 统一字体。系统默认 GUI 字体在 4K 上偏小，用雅黑 14px。
         let family = wide("Microsoft YaHei UI");
