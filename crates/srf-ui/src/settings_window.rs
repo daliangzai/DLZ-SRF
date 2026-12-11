@@ -320,7 +320,7 @@ unsafe fn build_controls(hwnd: HWND, state: &mut WindowState) {
         );
         checkbox(
             hwnd,
-            "智能纠错（gn=ng / uen=un…）",
+            "智能纠错（打错一个字母也能猜对）",
             ID_CORRECTION,
             310,
             64,

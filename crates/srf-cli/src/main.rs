@@ -60,6 +60,9 @@ enum Command {
         /// 启用模糊音（与配置默认值一致：zh=z 等 6 条）
         #[arg(long)]
         fuzzy: bool,
+        /// 关掉智能纠错（默认开：yign → ying、nihhao → nihao）
+        #[arg(long)]
+        no_correct: bool,
         /// 每个候选后面打印分数与来源
         #[arg(long)]
         verbose: bool,
@@ -175,6 +178,7 @@ fn main() -> Result<()> {
             dict,
             limit,
             fuzzy,
+            no_correct,
             verbose,
             grammar,
             grammar_weight,
@@ -183,6 +187,7 @@ fn main() -> Result<()> {
             &dict,
             limit,
             fuzzy,
+            !no_correct,
             verbose,
             grammar.as_deref(),
             grammar_weight,
@@ -351,12 +356,18 @@ fn type_input(
     dict: &Path,
     limit: usize,
     fuzzy: bool,
+    correct: bool,
     verbose: bool,
     grammar: Option<&Path>,
     grammar_weight: Option<f32>,
 ) -> Result<()> {
     let rules = if fuzzy { fuzzy_rules() } else { Vec::new() };
-    let table = SyllableTable::new(&rules);
+    let corrections = if correct {
+        Settings::default().engine.correction_pairs()
+    } else {
+        Vec::new()
+    };
+    let table = SyllableTable::with_correction(&rules, &corrections);
 
     let started = Instant::now();
     let mut lex = Lexicon::new();
@@ -490,11 +501,13 @@ fn serve(dict: &Path, idle_exit: u64, max_requests: u64) -> Result<()> {
     let settings = load_settings();
     let learn_path = settings.dict.user_dir.join("learning.txt");
 
-    // 模糊音与纠错本质上是同一件事：把两个写法的音节归成一个等价类
-    // （`zong` ↔ `zhong`，`gn` → `ng`），所以合成一张表交给音节表。
-    let mut rules = settings.engine.fuzzy_pairs();
-    rules.extend(settings.engine.correction_pairs());
-    let table = SyllableTable::new(&rules);
+    // 模糊音与纠错是两种不同的东西，分开交给音节表：
+    // 模糊音是「两种写法都对」（`zong` ↔ `zhong`），做成等价类；
+    // 纠错是「这种写法不存在，改一下才对」（`yign` → `ying`），在切分时
+    // 按一遍规则补出边，并带一个代价让它排在正常候选后面。
+    let fuzzy = settings.engine.fuzzy_pairs();
+    let corrections = settings.engine.correction_pairs();
+    let table = SyllableTable::with_correction(&fuzzy, &corrections);
     let started = Instant::now();
     let mut lex = Lexicon::new();
     let (added, skipped) = lex

@@ -4,7 +4,7 @@
 //! 天然有歧义（`xian` 可以是 `xi'an` 也可以是 `xian`），所以这里输出 DAG 而不是
 //! 贪心最长匹配：把所有可能路径交给评分器，由词频决定哪条成立。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// 无调拼音音节全集（410 个）。
 const SYLLABLES: &[&str] = &[
@@ -48,7 +48,7 @@ const SYLLABLES: &[&str] = &[
 pub struct Syl(pub u16);
 
 /// 音节边：从 `start` 到 `end`，对应一个音节。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Edge {
     pub end: usize,
     pub syl: Syl,
@@ -56,6 +56,11 @@ pub struct Edge {
     /// 强制分词符（`'`）边。它不产生音节，只表示「这里必须断开」，
     /// 切分器见到它照常前进，但不允许任何音节跨过它。
     pub separator: bool,
+    /// 这条边靠纠错才成立时的代价，精确匹配为 0。
+    ///
+    /// 打分时从整句得分里扣掉，保证「打对了的字」永远排在「猜的」前面：
+    /// 权重差 1 大约等于候选表后退几位，所以 2~5 足够把纠错结果压到后面。
+    pub cost: f32,
 }
 
 /// 用户手打的强制分词符。搜狗用单引号：`xi'an` 只能切成 `xi` + `an`，
@@ -119,16 +124,34 @@ pub struct SyllableTable {
     /// 查询串 → 该串所属等价类的全部音节（含自身）。
     classes: HashMap<String, Vec<Syl>>,
     rules: Vec<(String, String)>,
+    /// 智能纠错规则，`(打错的, 想打的)`。和模糊音不是一回事：模糊音是
+    /// 「两种写法都对」，纠错是「这种写法不存在，改一下才对」。
+    corrections: Vec<(String, String)>,
+    /// 全部合法音节的所有前缀。打了一半的音节（`zho`）虽然还拼不出字，
+    /// 但它是用户在正常打字，不该被当成错拼去猜。
+    prefixes: HashSet<&'static str>,
 }
 
 impl SyllableTable {
-    /// `rules` 是 `(展开, 压缩)` 对，来自 `MoHuYin.ini` 或配置。
+    /// 只有模糊音，没有纠错。
     pub fn new(rules: &[(String, String)]) -> Self {
+        Self::with_correction(rules, &[])
+    }
+
+    /// `rules` 是 `(展开, 压缩)` 对，来自 `MoHuYin.ini` 或配置。
+    /// `corrections` 是 `(打错的, 想打的)` 对，来自 `Correction.ini` 或配置。
+    pub fn with_correction(rules: &[(String, String)], corrections: &[(String, String)]) -> Self {
         let mut by_text = HashMap::with_capacity(SYLLABLES.len());
         let mut names = Vec::with_capacity(SYLLABLES.len());
         for (i, s) in SYLLABLES.iter().enumerate() {
             by_text.insert((*s).to_string(), Syl(i as u16));
             names.push(*s);
+        }
+        let mut prefixes = HashSet::with_capacity(SYLLABLES.len() * 4);
+        for s in SYLLABLES.iter() {
+            for len in 1..=s.len() {
+                prefixes.insert(&s[..len]);
+            }
         }
 
         // 先分组，再把组内每个成员名和压缩键都指向整组
@@ -161,6 +184,8 @@ impl SyllableTable {
             names,
             classes,
             rules: rules.to_vec(),
+            corrections: corrections.to_vec(),
+            prefixes,
         }
     }
 
@@ -182,6 +207,10 @@ impl SyllableTable {
 
     pub fn fuzzy_rule_count(&self) -> usize {
         self.rules.len()
+    }
+
+    pub fn correction_rule_count(&self) -> usize {
+        self.corrections.len()
     }
 
     /// 一个输入片段可能对应的全部规范音节（含模糊音变体）。返回切片，查询期不分配。
@@ -278,6 +307,110 @@ impl SyllableTable {
         out
     }
 
+    /// 一小段字母不是合法音节时，猜它本来想打的是什么。
+    ///
+    /// 配置里的纠错规则（`gn→ng`、`uen→un`…，来自搜狗 `Correction.ini`）总是生效；
+    /// `heuristics` 为真时才另外尝试四种明显的笔误：
+    /// - 相邻两个字母打反（`yign` → `ying`）
+    /// - 同一个字母连按两下（`nihhao` → `nihao`）
+    /// - 打错成相邻键（`hap` → `hao`）
+    /// - 漏打一个字母（`fng` → `feng`）
+    ///
+    /// 返回 `(音节, 代价)`，代价高的排后面。已经打了半个合法音节的前缀
+    /// （`zho`）直接跳过——那是在正常打字，不是在打错。
+    fn repairs(&self, slice: &str, heuristics: bool) -> Vec<(Syl, f32)> {
+        if !(2..=6).contains(&slice.len()) {
+            return Vec::new();
+        }
+        if !slice.bytes().all(|b| b.is_ascii_lowercase()) {
+            return Vec::new();
+        }
+        if self.prefixes.contains(slice) {
+            return Vec::new();
+        }
+        // 同一个音节可能被多条路子修出来，只留代价最低的那个
+        let mut best: HashMap<Syl, f32> = HashMap::new();
+        let offer = |text: &str, cost: f32, best: &mut HashMap<Syl, f32>| {
+            for &syl in self.variants(text) {
+                match best.get(&syl).copied() {
+                    Some(old) if old <= cost => {}
+                    _ => {
+                        best.insert(syl, cost);
+                    }
+                }
+            }
+        };
+
+        // 1. 配置里的纠错规则：`yign` → `ying`、`luen` → `lun`
+        for (wrong, right) in &self.corrections {
+            if slice.contains(wrong.as_str()) {
+                offer(
+                    &slice.replace(wrong.as_str(), right.as_str()),
+                    COST_RULE,
+                    &mut best,
+                );
+            }
+        }
+
+        if !heuristics {
+            let mut out: Vec<(Syl, f32)> = best.into_iter().collect();
+            out.sort_unstable_by(|a, b| a.1.total_cmp(&b.1).then(a.0.cmp(&b.0)));
+            return out;
+        }
+
+        let bytes = slice.as_bytes();
+
+        // 2. 相邻字母打反
+        for i in 0..bytes.len() - 1 {
+            if bytes[i] == bytes[i + 1] {
+                continue;
+            }
+            let mut fixed = bytes.to_vec();
+            fixed.swap(i, i + 1);
+            offer(&String::from_utf8_lossy(&fixed), COST_SWAP, &mut best);
+        }
+
+        // 3. 连按两下：只删重复的那个字母。不随便删单个字母——那会把
+        //    `nihaox` 里的 `x` 悄悄吞掉，凭空多出「你好」
+        for i in 0..bytes.len() - 1 {
+            if bytes[i] != bytes[i + 1] {
+                continue;
+            }
+            let mut fixed = bytes.to_vec();
+            fixed.remove(i);
+            offer(&String::from_utf8_lossy(&fixed), COST_DOUBLE, &mut best);
+        }
+
+        // 4. 打错成相邻键
+        for i in 0..bytes.len() {
+            for &other in neighbors(bytes[i]).as_bytes() {
+                if other == bytes[i] {
+                    continue;
+                }
+                let mut fixed = bytes.to_vec();
+                fixed[i] = other;
+                offer(&String::from_utf8_lossy(&fixed), COST_NEIGHBOR, &mut best);
+            }
+        }
+
+        // 5. 漏打一个字母。音节最长 6 个字母，所以只对较短的片段补
+        if bytes.len() <= 5 {
+            for i in 0..=bytes.len() {
+                for b in b'a'..=b'z' {
+                    let mut fixed = Vec::with_capacity(bytes.len() + 1);
+                    fixed.extend_from_slice(&bytes[..i]);
+                    fixed.push(b);
+                    fixed.extend_from_slice(&bytes[i..]);
+                    offer(&String::from_utf8_lossy(&fixed), COST_MISSING, &mut best);
+                }
+            }
+        }
+
+        let mut out: Vec<(Syl, f32)> = best.into_iter().collect();
+        out.sort_unstable_by(|a, b| a.1.total_cmp(&b.1).then(a.0.cmp(&b.0)));
+        out
+    }
+
     /// 切分。非 ASCII 输入直接返回空 lattice（交给英文通道）。
     pub fn split(&self, input: &str) -> Lattice {
         // 末尾的分隔符没有语义：用户打完最后一个音节顺手按了 `'`，
@@ -308,6 +441,7 @@ impl SyllableTable {
                     syl: Syl(u16::MAX),
                     text_len: 1,
                     separator: true,
+                    cost: 0.0,
                 });
                 continue;
             }
@@ -326,6 +460,7 @@ impl SyllableTable {
                         syl,
                         text_len: len as u8,
                         separator: false,
+                        cost: 0.0,
                     });
                 }
             }
@@ -335,6 +470,64 @@ impl SyllableTable {
         // 全部音节。没有这一条，强制分词只能用在打全的音节上：`zhe's'` 会
         // 整串切不通，于是退化成原样英文候选，「这是好事」就永远打不出来。
         self.expand_abbreviated_segments(input, &separators, &mut edges);
+
+        // 第二遍：纠错边。
+        //
+        // 分两类，条件不一样：
+        // - 配置里的规则（`uen=un`）总是生效。它就是给「这个写法虽然能拼，
+        //   但用户其实想打那个」准备的，`luen` 能切成 `lu`+`en` 也照样纠。
+        // - 猜出来的笔误（打反、连按、邻键、漏字）只在「这段输入根本拼不通」
+        //   时才启用。`nihao` 能精确切开就不猜；`nih` 的尾巴 `h` 还是合法音节
+        //   前缀，说明用户只是没打完，猜成「您」会把手感打乱。
+        if !self.corrections.is_empty() {
+            // 精确可达位置：判断「用户在正常打字还是在打错」全靠它
+            let mut reach = vec![false; bytes.len() + 1];
+            reach[0] = true;
+            for start in 0..bytes.len() {
+                if !reach[start] {
+                    continue;
+                }
+                for edge in &edges[start] {
+                    reach[edge.end] = true;
+                }
+            }
+            let exact_complete = reach[bytes.len()];
+            let exact_prefix_len = (0..=bytes.len()).filter(|&i| reach[i]).max().unwrap_or(0);
+            let tail_is_prefix =
+                !exact_complete && self.prefixes.contains(&input[exact_prefix_len..]);
+            let heuristics = !exact_complete && !tail_is_prefix;
+
+            for start in 0..bytes.len() {
+                if !reach[start] || bytes[start] == SEPARATOR {
+                    continue;
+                }
+                for len in 2..=6.min(bytes.len() - start) {
+                    let end = start + len;
+                    let slice = &input[start..end];
+                    if slice.as_bytes().contains(&SEPARATOR) {
+                        break;
+                    }
+                    // 这一小段已经能精确切开，就不猜了
+                    if edges[start].iter().any(|e| e.end == end) {
+                        continue;
+                    }
+                    let mut added = false;
+                    for (syl, cost) in self.repairs(slice, heuristics) {
+                        edges[start].push(Edge {
+                            end,
+                            syl,
+                            text_len: len as u8,
+                            separator: false,
+                            cost,
+                        });
+                        added = true;
+                    }
+                    if added {
+                        reach[end] = true;
+                    }
+                }
+            }
+        }
 
         // 从 0 出发的可达位置（不要求走到终点）：剪枝会删掉死路，
         // 所以必须在剪枝前算，否则"打到一半"的位置信息就一起没了
@@ -408,9 +601,52 @@ impl SyllableTable {
                     syl,
                     text_len: (b - a) as u8,
                     separator: false,
+                    cost: 0.0,
                 });
             }
         }
+    }
+}
+
+/// 纠错代价：从整句得分里扣。权重差 1 大约等于候选表后退几位，
+/// 取 1.5~5 让「猜出来的」稳稳排在「打对了的」后面。
+const COST_RULE: f32 = 1.5;
+const COST_SWAP: f32 = 2.0;
+const COST_DOUBLE: f32 = 2.5;
+const COST_NEIGHBOR: f32 = 4.0;
+const COST_MISSING: f32 = 4.0;
+
+/// QWERTY 上物理相邻的键（含斜角）。只认真的挨着的键，
+/// 随机一串字母因此很难被「纠」成某个音节。
+fn neighbors(c: u8) -> &'static str {
+    match c {
+        b'q' => "wa",
+        b'w' => "qeas",
+        b'e' => "wrsd",
+        b'r' => "etdf",
+        b't' => "ryfg",
+        b'y' => "tugh",
+        b'u' => "yihj",
+        b'i' => "uojk",
+        b'o' => "ipkl",
+        b'p' => "ol",
+        b'a' => "qwsz",
+        b's' => "awedzx",
+        b'd' => "serfcx",
+        b'f' => "drtgvc",
+        b'g' => "ftyhbv",
+        b'h' => "gyujnb",
+        b'j' => "huikmn",
+        b'k' => "jiolm",
+        b'l' => "kop",
+        b'z' => "asx",
+        b'x' => "zsdc",
+        b'c' => "xdfv",
+        b'v' => "cfgb",
+        b'b' => "vghn",
+        b'n' => "bhjm",
+        b'm' => "njk",
+        _ => "",
     }
 }
 
@@ -574,6 +810,78 @@ mod tests {
         let t = table();
         assert!(t.variants("zong").iter().all(|&s| t.name(s) == "zong"));
         assert_eq!(t.variants("zong").len(), 1);
+    }
+
+    /// 纠错表：`uen=un` 这类规则 + 无规则时的两种笔误。
+    fn correcting_table() -> SyllableTable {
+        SyllableTable::with_correction(&[], &[("uen".into(), "un".into())])
+    }
+
+    #[test]
+    fn correction_repairs_swapped_letters() {
+        let t = correcting_table();
+        // `yign` 两个字母打反了，`ying` 才是想打的
+        let l = t.split("yign");
+        assert!(l.complete, "打反的字母应该能纠回来");
+        let edge = l.edges[0]
+            .iter()
+            .find(|e| t.name(e.syl) == "ying")
+            .expect("yign 应能纠成 ying");
+        assert!(edge.cost > 0.0, "纠错边必须带代价，否则会顶掉正常候选");
+    }
+
+    #[test]
+    fn correction_repairs_double_letter() {
+        let t = correcting_table();
+        // `nihhao` 多按了一下 h
+        let l = t.split("nihhao");
+        assert!(l.complete, "连按两下的字母应该能纠回来: {:?}", l.edges);
+    }
+
+    #[test]
+    fn correction_applies_configured_rules() {
+        let t = correcting_table();
+        // 规则表里的 `uen=un`
+        let l = t.split("luen");
+        assert!(l.complete);
+        assert!(l.edges[0].iter().any(|e| t.name(e.syl) == "lun"));
+    }
+
+    #[test]
+    fn correction_off_means_no_repair() {
+        // 空纠错表：一个字母都不许猜，打错就切不通
+        let t = SyllableTable::with_correction(&[], &[]);
+        assert!(!t.split("yign").complete);
+        assert!(!t.split("nihhao").complete);
+        assert!(!t.split("fng").complete);
+    }
+
+    #[test]
+    fn half_typed_syllable_is_not_corrected() {
+        // `zho` 是正常打字打到一半，不是打错：纠错不能把它变成 `zhou`
+        let t = correcting_table();
+        let l = t.split("zho");
+        assert!(!l.complete, "半个音节不该被纠错补成完整音节");
+        assert!(
+            l.edges.iter().flatten().all(|e| e.cost == 0.0),
+            "半截音节不该产生纠错边: {:?}",
+            l.edges
+        );
+    }
+
+    #[test]
+    fn exact_match_costs_nothing() {
+        let t = correcting_table();
+        let l = t.split("nihao");
+        assert!(l.complete);
+        let bad: Vec<_> = l
+            .edges
+            .iter()
+            .flatten()
+            .filter(|e| e.cost > 0.0)
+            .map(|e| (e.end, t.name(e.syl), e.cost))
+            .collect();
+        assert!(bad.is_empty(), "精确输入不该出现纠错边: {bad:?}");
     }
 
     #[test]

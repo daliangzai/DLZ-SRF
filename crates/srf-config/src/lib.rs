@@ -194,6 +194,9 @@ pub struct Engine {
     pub fuzzy: Vec<String>,
     pub enable_fuzzy: bool,
     /// 智能纠错规则。默认值来自本机 `Correction.ini`。
+    ///
+    /// 规则本身只覆盖「拼写变体」（`uen=un`、`gn=ng`）。打开开关后引擎还会
+    /// 自己猜四种常见笔误：相邻字母打反、连按两下、打错成相邻键、漏打一个字母。
     pub correction: Vec<String>,
     pub enable_correction: bool,
     /// 词频学习（记录你选了哪个候选）。

@@ -104,6 +104,13 @@ const MAX_SPANS: usize = 96;
 /// 一个词最多跨几个音节。与导入器默认的 `max_syllables` 对齐，否则长词导进来也永远用不上。
 const MAX_WORD_SYLLABLES: usize = 12;
 
+/// 整个输入允许花掉的纠错代价总和。
+///
+/// 一次规则纠错 1.5、一次相邻字母打反 2.0、一次连按 2.5、一次相邻键 4.0。
+/// 预算 4.5 的意思是「一句话最多一处猜错」，偶尔允许两处轻的。再多就不是
+/// 打错字了，是乱敲键盘——那种输入应该原样透传，不该硬拼成中文。
+const MAX_REPAIR: f32 = 4.5;
+
 /// 每个缩写音节扣多少分。
 ///
 /// 全拼一个音节的概率大致是 `1/800`（`ln ≈ -6.7`），缩写把"选哪个音节"这件事
@@ -129,6 +136,9 @@ pub const MAX_INPUT: usize = 64;
 #[derive(Debug, Clone)]
 struct State {
     score: f32,
+    /// 已经花掉的纠错代价。超过预算的路径直接丢弃——「一句话里错两处」
+    /// 基本是乱码，继续猜只会把无关的字顶到前面。
+    repair: f32,
     words: Vec<u32>,
     last: u32,
     /// 已经拼出来的文本末尾几个字。整句语言模型只需要前文一个短尾巴，
@@ -595,6 +605,7 @@ impl Engine {
         let mut beams: Vec<Vec<State>> = vec![Vec::new(); n + 1];
         beams[0].push(State {
             score: 0.0,
+            repair: 0.0,
             words: Vec::new(),
             last: NO_PREV,
             tail: Tail::default(),
@@ -611,9 +622,15 @@ impl Engine {
 
             for state in &incoming {
                 for span in &spans_at[pos] {
+                    // 纠错预算：整句最多花 MAX_REPAIR。超了就是「一句话错两处」，
+                    // 那更可能是乱码，不该继续拼成中文。
+                    let repair = state.repair + span.cost;
+                    if repair > MAX_REPAIR {
+                        continue;
+                    }
                     for &id in &span.ids {
                         let word = self.lexicon.word(id);
-                        let mut score = state.score + ln_prob(word.weight, ln_total);
+                        let mut score = state.score - span.cost + ln_prob(word.weight, ln_total);
                         if state.last != NO_PREV {
                             score += self.bigram.score(state.last, id);
                             score += self
@@ -630,6 +647,7 @@ impl Engine {
                         words.push(id);
                         beams[span.end].push(State {
                             score,
+                            repair,
                             words,
                             last: id,
                             tail: state.tail.push_word(&word.text),
@@ -711,16 +729,28 @@ impl Engine {
 
     /// 单音节时把该音节下的高频字补进候选尾部。
     fn single_syllable_extras(&self, input: &str, lattice: &Lattice) -> Vec<Candidate> {
-        let Some(edge) = lattice.edges.first().and_then(|e| e.first()) else {
+        // 取「能走到末尾、代价最低」的那条边。不能拿 `edges[0][0]`：纠错边可能
+        // 排在精确边前面，那样补出来的字会带着一个没扣掉的纠错代价。
+        let Some(edge) = lattice
+            .edges
+            .first()
+            .and_then(|list| {
+                list.iter()
+                    .filter(|e| e.end == lattice.len && !e.separator)
+                    .min_by(|a, b| a.cost.total_cmp(&b.cost))
+            })
+            .copied()
+        else {
             return Vec::new();
         };
-        if edge.end != lattice.len {
+        // 超过预算的纠错路径已经被打分器丢掉，这里也不能偷偷放回来
+        if edge.cost > MAX_REPAIR {
             return Vec::new();
         }
         let ln_total = self.lexicon.ln_total_weight();
         let score_of = |id: u32| {
             let w = self.lexicon.word(id);
-            ln_prob(w.weight, ln_total) + self.learning.boost(&w.text)
+            ln_prob(w.weight, ln_total) + self.learning.boost(&w.text) - edge.cost
         };
         let mut ids = self.lexicon.by_syls(&[edge.syl]).to_vec();
         ids.sort_by(|&a, &b| score_of(b).total_cmp(&score_of(a)));
@@ -745,9 +775,9 @@ impl Engine {
     /// 从 `pos` 出发，枚举所有能连成词条的音节序列。
     fn spans(&self, lattice: &Lattice, pos: usize) -> Vec<Span> {
         let mut out = Vec::new();
-        // (当前位置, 已选音节)
-        let mut stack: Vec<(usize, Vec<Syl>)> = vec![(pos, Vec::new())];
-        while let Some((at, syls)) = stack.pop() {
+        // (当前位置, 已选音节, 已累计纠错代价)
+        let mut stack: Vec<(usize, Vec<Syl>, f32)> = vec![(pos, Vec::new(), 0.0)];
+        while let Some((at, syls, cost)) = stack.pop() {
             if out.len() >= MAX_SPANS || syls.len() >= MAX_WORD_SYLLABLES {
                 continue;
             }
@@ -755,21 +785,23 @@ impl Engine {
                 // 强制分词符只让位置前进，不进音节序列，也不查词库
                 if edge.separator {
                     if edge.end < lattice.len {
-                        stack.push((edge.end, syls.clone()));
+                        stack.push((edge.end, syls.clone(), cost));
                     }
                     continue;
                 }
                 let mut next_syls = syls.clone();
                 next_syls.push(edge.syl);
+                let next_cost = cost + edge.cost;
                 let ids = self.lexicon.by_syls(&next_syls);
                 if !ids.is_empty() {
                     out.push(Span {
                         end: edge.end,
                         ids: ids.to_vec(),
+                        cost: next_cost,
                     });
                 }
                 if edge.end < lattice.len {
-                    stack.push((edge.end, next_syls));
+                    stack.push((edge.end, next_syls, next_cost));
                 }
             }
         }
@@ -780,6 +812,8 @@ impl Engine {
 struct Span {
     end: usize,
     ids: Vec<u32>,
+    /// 这条音节链路上纠错边累计的代价，精确匹配为 0
+    cost: f32,
 }
 
 /// 把 `extra` 里还没出现过的候选追加到 `out`，不设上限。
@@ -1002,6 +1036,78 @@ mod tests {
         assert_eq!(last.kind, CandidateKind::English);
         // 中文候选照旧排在最前面
         assert_eq!(c[0].text, "你好", "{c:?}");
+    }
+
+    #[test]
+    fn typo_is_corrected_into_real_word() {
+        // 纠错表 + 词库里的 你/好：`nihhao`（多按一下）和 `yign`（打反）
+        // 都要能回到正确的音节上。
+        let table = SyllableTable::with_correction(&[], &[("uen".into(), "un".into())]);
+        let mut lex = Lexicon::new();
+        lex.insert("你", &["ni"], 500.0, &table);
+        lex.insert("好", &["hao"], 600.0, &table);
+        lex.insert("你好", &["ni", "hao"], 1200.0, &table);
+        lex.insert("应", &["ying"], 800.0, &table);
+        let mut cfg = EngineConfig::default();
+        cfg.enable_fuzzy = false;
+        let eng = Engine::new(table, lex, Bigram::new(), Learning::new(), cfg);
+
+        let c = eng.candidates("nihhao", 9);
+        assert_eq!(c[0].text, "你好", "多按一下要能纠回来: {c:?}");
+        let c = eng.candidates("yign", 9);
+        assert_eq!(c[0].text, "应", "打反的字母要能纠回来: {c:?}");
+    }
+
+    #[test]
+    fn correction_never_beats_correct_input() {
+        // 打对了就不许有纠错边，候选排序必须和关掉纠错时一致
+        let table = SyllableTable::with_correction(&[], &[("uen".into(), "un".into())]);
+        let mut lex = Lexicon::new();
+        lex.insert("你", &["ni"], 500.0, &table);
+        lex.insert("好", &["hao"], 600.0, &table);
+        lex.insert("你好", &["ni", "hao"], 1200.0, &table);
+        let mut cfg = EngineConfig::default();
+        cfg.enable_fuzzy = false;
+        let eng = Engine::new(table, lex, Bigram::new(), Learning::new(), cfg);
+        assert_eq!(eng.candidates("nihao", 9)[0].text, "你好");
+    }
+
+    #[test]
+    fn half_typed_syllable_is_not_guessed() {
+        // `nih` 的 `h` 还是合法音节前缀，用户只是没打完：候选该跟着「你」走，
+        // 不该把 `nih` 猜成「您」（那是 nin 的纠错）
+        let table = SyllableTable::with_correction(&[], &[]);
+        let mut lex = Lexicon::new();
+        lex.insert("你", &["ni"], 500.0, &table);
+        lex.insert("您", &["nin"], 900.0, &table);
+        let mut cfg = EngineConfig::default();
+        cfg.enable_fuzzy = false;
+        let eng = Engine::new(table, lex, Bigram::new(), Learning::new(), cfg);
+        let c = eng.candidates("nih", 9);
+        assert_eq!(c[0].text, "你", "{c:?}");
+        assert!(
+            !c.iter().any(|x| x.text == "您"),
+            "半截音节不该被猜成别的音节: {c:?}"
+        );
+    }
+
+    #[test]
+    fn correction_budget_rejects_multi_typo_garbage() {
+        // 一句话错两处就是乱敲键盘了，不该硬拼成中文
+        let table = SyllableTable::with_correction(&[], &[]);
+        let mut lex = Lexicon::new();
+        lex.insert("许", &["xu"], 500.0, &table);
+        lex.insert("咋", &["za"], 500.0, &table);
+        let mut cfg = EngineConfig::default();
+        cfg.enable_fuzzy = false;
+        let eng = Engine::new(table, lex, Bigram::new(), Learning::new(), cfg);
+        let c = eng.candidates("xyzq", 9);
+        // 允许「许」这种只吃一个前缀的段落候选，但不能整串都拼成中文
+        assert!(
+            c.iter()
+                .all(|x| x.kind == CandidateKind::English || x.consumed < 4),
+            "整串乱码不该拼成中文: {c:?}"
+        );
     }
 
     #[test]
