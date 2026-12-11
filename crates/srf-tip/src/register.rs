@@ -107,18 +107,20 @@ pub fn register(dll: &Path) -> Result<()> {
         // 这两步失败不能让整个注册中止：下一步 `enable_for_user` 才是决定
         // 「按键能不能进 TIP」的那一项，它缺了的表现是「能切过去、只出英文字母」。
         // 踩过：`regsvr32` 明明返回成功，HKCU 的 Enable 却没写，就是这里 `?` 提前返回了。
-        if let Err(err) = profiles.EnableLanguageProfile(&CLSID_SRF, LANGID_ZH_CN, &GUID_PROFILE, true) {
+        if let Err(err) =
+            profiles.EnableLanguageProfile(&CLSID_SRF, LANGID_ZH_CN, &GUID_PROFILE, true)
+        {
             log::log(format!("EnableLanguageProfile 失败 {:?}", err.code()));
         }
         // 「默认启用」和「启用」是两件事：前者决定这个输入法是不是该语言的默认
         // 键盘，缺了它，Win+Space 能显示条目但激活时会回落到别的输入法
-        if let Err(err) = profiles.EnableLanguageProfileByDefault(
-            &CLSID_SRF,
-            LANGID_ZH_CN,
-            &GUID_PROFILE,
-            true,
-        ) {
-            log::log(format!("EnableLanguageProfileByDefault 失败 {:?}", err.code()));
+        if let Err(err) =
+            profiles.EnableLanguageProfileByDefault(&CLSID_SRF, LANGID_ZH_CN, &GUID_PROFILE, true)
+        {
+            log::log(format!(
+                "EnableLanguageProfileByDefault 失败 {:?}",
+                err.code()
+            ));
         }
     }
     enable_for_user(dll)?;

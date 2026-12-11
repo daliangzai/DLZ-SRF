@@ -94,7 +94,9 @@ unsafe extern "system" fn collect(h: Hwnd, l: isize) -> i32 {
 fn main() {
     // 直接把设置窗开在本进程里：srf-ui 的 show() 会阻塞到关闭，
     // 所以先起一个线程抓图，抓到就关窗。
-    let out = std::env::args().nth(1).unwrap_or_else(|| "settings.png".into());
+    let out = std::env::args()
+        .nth(1)
+        .unwrap_or_else(|| "settings.png".into());
     let path = out.clone();
     std::thread::spawn(move || {
         std::thread::sleep(std::time::Duration::from_millis(1200));

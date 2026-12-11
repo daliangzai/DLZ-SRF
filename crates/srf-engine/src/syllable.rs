@@ -284,7 +284,8 @@ mod tests {
     }
 
     #[test]
-    fn syllable_table_covers_standard_pinyin() {        let t = table();
+    fn syllable_table_covers_standard_pinyin() {
+        let t = table();
         assert!(
             t.len() >= 410,
             "无调拼音音节表至少 410 条（含 lv/lve 与 lue/nue 两种 ü 写法），实际 {}",

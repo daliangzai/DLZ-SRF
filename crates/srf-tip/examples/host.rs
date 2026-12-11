@@ -49,8 +49,8 @@ const LANGID_ZH_CN: u16 = 0x0804;
 /// 接收器都不在同一个世界里，`KeyDown` 自然谁都调不到。试过，表现为
 /// `GetFocus` 返回空、按键全部「交还应用」。
 unsafe fn thread_mgr() -> Result<ITfThreadMgr> {
-    use windows::core::{Error, HRESULT, PCSTR, Type};
     use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+    use windows::core::{Error, HRESULT, PCSTR, Type};
     let lib = unsafe { LoadLibraryW(w!("msctf.dll")) }?;
     let proc = unsafe { GetProcAddress(lib, PCSTR(c"TF_CreateThreadMgr".as_ptr() as *const u8)) }
         .ok_or_else(Error::from_thread)?;
@@ -116,12 +116,7 @@ unsafe fn tap(keystroke: &ITfKeystrokeMgr, client_id: u32, edit: HWND, vk: u16, 
     let eaten = unsafe { key_raw(keystroke, client_id, vk, true) };
     if !eaten {
         unsafe {
-            let _ = PostMessageW(
-                Some(edit),
-                WM_CHAR,
-                WPARAM(ch as usize),
-                LPARAM(1),
-            );
+            let _ = PostMessageW(Some(edit), WM_CHAR, WPARAM(ch as usize), LPARAM(1));
         }
     }
     unsafe { pump(70) };
@@ -132,7 +127,8 @@ unsafe fn tap(keystroke: &ITfKeystrokeMgr, client_id: u32, edit: HWND, vk: u16, 
 
 fn text_of(edit: HWND) -> String {
     let mut buf = [0u16; 512];
-    let n = unsafe { windows::Win32::UI::WindowsAndMessaging::GetWindowTextW(edit, &mut buf) } as usize;
+    let n =
+        unsafe { windows::Win32::UI::WindowsAndMessaging::GetWindowTextW(edit, &mut buf) } as usize;
     String::from_utf16_lossy(&buf[..n])
 }
 

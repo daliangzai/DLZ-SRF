@@ -77,9 +77,7 @@ impl TipState {
         let mut settings = Settings::load_or_create(&path).unwrap_or_default();
         settings.sanitize();
         let full_width = settings.engine.full_width;
-        let settings_mtime = std::fs::metadata(&path)
-            .and_then(|m| m.modified())
-            .ok();
+        let settings_mtime = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
         Self {
             thread_mgr: None,
             client_id: 0,
@@ -191,10 +189,7 @@ impl TipState {
         }
 
         // 半角模式下，中文状态空闲时按 Shift+字母出大写英文，不开始组字
-        if !self.session.is_active()
-            && keys::is_shift_held()
-            && matches!(vk, 0x41..=0x5A)
-        {
+        if !self.session.is_active() && keys::is_shift_held() && matches!(vk, 0x41..=0x5A) {
             return false;
         }
 
@@ -297,7 +292,8 @@ impl TipState {
 
     /// 全角模式下这个键该出的字符。条件与 `handle_vk_inner` 里完全一致，
     /// 两处共用一份判断，否则会出现「测试时吃键、真正按下却放行」的双字。
-    fn width_char_for(&self, vk: u32) -> Option<char> {        if !self.full_width || !keys::is_width_key(vk) {
+    fn width_char_for(&self, vk: u32) -> Option<char> {
+        if !self.full_width || !keys::is_width_key(vk) {
             return None;
         }
         let letter = matches!(vk, 0x41..=0x5A);
@@ -509,10 +505,9 @@ impl TipState {
                 win.show_at(x, y, h);
                 // 窗口是否真的可见、落在哪块屏幕上：候选窗「显示了却看不见」时靠这行定位
                 let mut rc = windows::Win32::Foundation::RECT::default();
-                let visible = unsafe {
-                    windows::Win32::UI::WindowsAndMessaging::IsWindowVisible(win.hwnd())
-                }
-                .as_bool();
+                let visible =
+                    unsafe { windows::Win32::UI::WindowsAndMessaging::IsWindowVisible(win.hwnd()) }
+                        .as_bool();
                 let _ = unsafe {
                     windows::Win32::UI::WindowsAndMessaging::GetWindowRect(win.hwnd(), &mut rc)
                 };

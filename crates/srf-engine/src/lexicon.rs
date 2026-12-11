@@ -87,10 +87,7 @@ impl Lexicon {
 
     /// 混拼查词（`zhongg` → 中国，`beijdx` → 北京大学）。
     pub fn by_mixed(&self, input: &str) -> &[u32] {
-        self.by_mixed
-            .get(input)
-            .map(Vec::as_slice)
-            .unwrap_or(&[])
+        self.by_mixed.get(input).map(Vec::as_slice).unwrap_or(&[])
     }
 
     /// 加一个词。音节必须是音节表里的合法音节，否则丢弃并计数。

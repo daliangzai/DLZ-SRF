@@ -13,9 +13,9 @@ use std::path::PathBuf;
 use srf_config::{BackdropMode, Settings};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    CLEARTYPE_QUALITY, COLOR_BTNFACE, CLIP_DEFAULT_PRECIS, CreateFontW, DEFAULT_CHARSET,
-    DEFAULT_PITCH, DeleteObject, FF_DONTCARE, FW_NORMAL, GetStockObject,
-    GET_STOCK_OBJECT_FLAGS, HBRUSH, HDC, HFONT, HGDIOBJ, OUT_DEFAULT_PRECIS, SetBkMode, TRANSPARENT,
+    CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, COLOR_BTNFACE, CreateFontW, DEFAULT_CHARSET,
+    DEFAULT_PITCH, DeleteObject, FF_DONTCARE, FW_NORMAL, GET_STOCK_OBJECT_FLAGS, GetStockObject,
+    HBRUSH, HDC, HFONT, HGDIOBJ, OUT_DEFAULT_PRECIS, SetBkMode, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{
@@ -23,12 +23,12 @@ use windows::Win32::UI::HiDpi::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow,
-    DispatchMessageW, GWLP_USERDATA, GetDlgItem, GetMessageW, GetSystemMetrics,
-    GetWindowLongPtrW, GetWindowTextW, HMENU, MB_ICONERROR, MB_ICONINFORMATION, MSG,
-    MessageBoxW, PostQuitMessage, RegisterClassW, SM_CXSCREEN, SM_CYSCREEN, SWP_NOACTIVATE,
-    SWP_NOZORDER, SW_SHOW, SendMessageW, SetWindowLongPtrW, SetWindowPos, SetWindowTextW,
-    ShowWindow, TranslateMessage, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_CTLCOLORSTATIC, WM_DESTROY,
-    WM_SETFONT, WNDCLASSW, WS_CAPTION, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU,
+    DispatchMessageW, GWLP_USERDATA, GetDlgItem, GetMessageW, GetSystemMetrics, GetWindowLongPtrW,
+    GetWindowTextW, HMENU, MB_ICONERROR, MB_ICONINFORMATION, MSG, MessageBoxW, PostQuitMessage,
+    RegisterClassW, SM_CXSCREEN, SM_CYSCREEN, SW_SHOW, SWP_NOACTIVATE, SWP_NOZORDER, SendMessageW,
+    SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, TranslateMessage, WM_CLOSE,
+    WM_COMMAND, WM_CREATE, WM_CTLCOLORSTATIC, WM_DESTROY, WM_SETFONT, WNDCLASSW, WS_CAPTION,
+    WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU,
 };
 use windows::core::{PCWSTR, Result, w};
 
@@ -224,7 +224,8 @@ unsafe fn checkbox(parent: HWND, text: &str, id: i32, x: i32, y: i32, width: i32
 }
 
 unsafe fn edit(parent: HWND, id: i32, x: i32, y: i32, width: i32, numeric: bool) -> HWND {
-    let style = ES_AUTOHSCROLL | WS_BORDER_BIT | WS_TABSTOP_BIT | if numeric { ES_NUMBER } else { 0 };
+    let style =
+        ES_AUTOHSCROLL | WS_BORDER_BIT | WS_TABSTOP_BIT | if numeric { ES_NUMBER } else { 0 };
     unsafe { create_child(parent, w!("EDIT"), "", style, id, x, y, width, 22) }
 }
 
@@ -246,7 +247,17 @@ unsafe fn button(parent: HWND, text: &str, id: i32, x: i32, y: i32, width: i32) 
 
 unsafe fn group(parent: HWND, text: &str, x: i32, y: i32, w: i32, h: i32) {
     unsafe {
-        create_child(parent, w!("BUTTON"), text, BS_GROUPBOX | WS_GROUP_BIT, 0, x, y, w, h);
+        create_child(
+            parent,
+            w!("BUTTON"),
+            text,
+            BS_GROUPBOX | WS_GROUP_BIT,
+            0,
+            x,
+            y,
+            w,
+            h,
+        );
     }
 }
 
@@ -260,9 +271,17 @@ unsafe fn populate(hwnd: HWND, s: &Settings) {
             ID_BLUR_RADIUS,
             &format!("{:.0}", s.appearance.blur_radius),
         );
-        let _ = set_edit(hwnd, ID_CORNER, &format!("{:.0}", s.appearance.corner_radius));
+        let _ = set_edit(
+            hwnd,
+            ID_CORNER,
+            &format!("{:.0}", s.appearance.corner_radius),
+        );
         let _ = set_edit(hwnd, ID_FONT, &s.appearance.font_family);
-        let _ = set_edit(hwnd, ID_FONT_SIZE, &format!("{:.0}", s.appearance.font_size));
+        let _ = set_edit(
+            hwnd,
+            ID_FONT_SIZE,
+            &format!("{:.0}", s.appearance.font_size),
+        );
 
         check(hwnd, ID_FUZZY, s.engine.enable_fuzzy);
         check(hwnd, ID_CORRECTION, s.engine.enable_correction);
@@ -291,11 +310,32 @@ unsafe fn build_controls(hwnd: HWND, state: &mut WindowState) {
         label(hwnd, "每页候选数", 32, 36, 90);
         edit(hwnd, ID_PAGE_SIZE, 126, 32, 52, true);
 
-        checkbox(hwnd, "模糊音（zh=z / ch=c / ing=in…）", ID_FUZZY, 32, 64, 270);
-        checkbox(hwnd, "智能纠错（gn=ng / uen=un…）", ID_CORRECTION, 310, 64, 280);
+        checkbox(
+            hwnd,
+            "模糊音（zh=z / ch=c / ing=in…）",
+            ID_FUZZY,
+            32,
+            64,
+            270,
+        );
+        checkbox(
+            hwnd,
+            "智能纠错（gn=ng / uen=un…）",
+            ID_CORRECTION,
+            310,
+            64,
+            280,
+        );
         checkbox(hwnd, "词频学习（记住选过的词）", ID_LEARNING, 32, 92, 270);
         checkbox(hwnd, "中文标点（，。；：？）", ID_PUNCT, 310, 92, 250);
-        checkbox(hwnd, "默认全角（Shift+Space 可切换）", ID_WIDTH, 32, 120, 340);
+        checkbox(
+            hwnd,
+            "默认全角（Shift+Space 可切换）",
+            ID_WIDTH,
+            32,
+            120,
+            340,
+        );
         checkbox(hwnd, "整句搭配（语言模型）", ID_GRAMMAR, 380, 120, 210);
 
         // ---- 外观 ----
@@ -320,7 +360,14 @@ unsafe fn build_controls(hwnd: HWND, state: &mut WindowState) {
 
         // ---- 界面与启动 ----
         group(hwnd, "界面与启动", 16, 334, 592, 94);
-        checkbox(hwnd, "开机自启（常驻引擎，首键不等加载）", ID_AUTOSTART, 32, 360, 300);
+        checkbox(
+            hwnd,
+            "开机自启（常驻引擎，首键不等加载）",
+            ID_AUTOSTART,
+            32,
+            360,
+            300,
+        );
         checkbox(hwnd, "悬浮状态栏", ID_FLOATING, 348, 360, 160);
         checkbox(hwnd, "输入统计（只在本地）", ID_STATS, 32, 388, 220);
 
@@ -374,7 +421,12 @@ unsafe fn set_font_recursive(hwnd: HWND, font: HFONT) {
     };
     while !child.0.is_null() {
         unsafe {
-            SendMessageW(child, WM_SETFONT, Some(WPARAM(font.0 as usize)), Some(LPARAM(1)));
+            SendMessageW(
+                child,
+                WM_SETFONT,
+                Some(WPARAM(font.0 as usize)),
+                Some(LPARAM(1)),
+            );
             set_font_recursive(child, font);
             child = windows::Win32::UI::WindowsAndMessaging::GetWindow(
                 child,
@@ -419,8 +471,10 @@ unsafe fn check(parent: HWND, id: i32, on: bool) {
 
 unsafe fn is_checked(parent: HWND, id: i32) -> bool {
     match unsafe { GetDlgItem(Some(parent), id) } {
-        Ok(h) => unsafe { SendMessageW(h, BM_GETCHECK, Some(WPARAM(0)), Some(LPARAM(0))) }.0 as usize
-            == BST_CHECKED,
+        Ok(h) => {
+            unsafe { SendMessageW(h, BM_GETCHECK, Some(WPARAM(0)), Some(LPARAM(0))) }.0 as usize
+                == BST_CHECKED
+        }
         Err(_) => false,
     }
 }
@@ -455,7 +509,11 @@ unsafe fn collect(hwnd: HWND, state: &mut WindowState) {
         s.engine.chinese_punct = is_checked(hwnd, ID_PUNCT);
         s.engine.full_width = is_checked(hwnd, ID_WIDTH);
         // 勾上就是 1.0（与 Rime 默认一致），取消就是 0（彻底关掉语言模型）
-        s.engine.grammar_weight = if is_checked(hwnd, ID_GRAMMAR) { 1.0 } else { 0.0 };
+        s.engine.grammar_weight = if is_checked(hwnd, ID_GRAMMAR) {
+            1.0
+        } else {
+            0.0
+        };
 
         s.appearance.follow_system_theme = is_checked(hwnd, ID_FOLLOW);
         s.appearance.enable_blur = is_checked(hwnd, ID_BLUR);

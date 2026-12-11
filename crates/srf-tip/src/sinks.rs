@@ -56,11 +56,7 @@ impl ITfThreadMgrEventSink_Impl for DocumentSink_Impl {
         Ok(())
     }
 
-    fn OnSetFocus(
-        &self,
-        focus: Ref<ITfDocumentMgr>,
-        _previous: Ref<ITfDocumentMgr>,
-    ) -> Result<()> {
+    fn OnSetFocus(&self, focus: Ref<ITfDocumentMgr>, _previous: Ref<ITfDocumentMgr>) -> Result<()> {
         crate::log::log(if focus.as_ref().is_some() {
             "文档焦点 → 新文档"
         } else {

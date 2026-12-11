@@ -154,15 +154,15 @@ impl TextService {
             let doc_sink: ITfThreadMgrEventSink =
                 sinks::DocumentSink::new(self.state.clone()).into();
             match tm.cast::<ITfSource>() {
-                Ok(source) => match unsafe {
-                    source.AdviseSink(&ITfThreadMgrEventSink::IID, &doc_sink)
-                } {
-                    Ok(cookie) => {
-                        let mut st = self.state.borrow_mut();
-                        st.doc_cookie = Some(cookie);
+                Ok(source) => {
+                    match unsafe { source.AdviseSink(&ITfThreadMgrEventSink::IID, &doc_sink) } {
+                        Ok(cookie) => {
+                            let mut st = self.state.borrow_mut();
+                            st.doc_cookie = Some(cookie);
+                        }
+                        Err(err) => log::log(format!("AdviseSink(文档焦点) 失败 {}", err.code())),
                     }
-                    Err(err) => log::log(format!("AdviseSink(文档焦点) 失败 {}", err.code())),
-                },
+                }
                 Err(err) => log::log(format!("线程管理器转 ITfSource 失败 {}", err.code())),
             }
             let mut st = self.state.borrow_mut();

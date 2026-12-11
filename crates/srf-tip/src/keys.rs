@@ -80,17 +80,83 @@ pub fn full_width_char(vk: u32, shift: bool, caps: bool) -> Option<char> {
             }
         }
         // OEM 符号键：不按 Shift 的那个字符；按 Shift 时换成上档
-        0xBA => if shift { ':' } else { ';' },
-        0xBB => if shift { '+' } else { '=' },
-        0xBC => if shift { '<' } else { ',' },
-        0xBD => if shift { '_' } else { '-' },
-        0xBE => if shift { '>' } else { '.' },
-        0xBF => if shift { '?' } else { '/' },
-        0xC0 => if shift { '~' } else { '`' },
-        0xDB => if shift { '{' } else { '[' },
-        0xDC => if shift { '|' } else { '\\' },
-        0xDD => if shift { '}' } else { ']' },
-        0xDE => if shift { '"' } else { '\'' },
+        0xBA => {
+            if shift {
+                ':'
+            } else {
+                ';'
+            }
+        }
+        0xBB => {
+            if shift {
+                '+'
+            } else {
+                '='
+            }
+        }
+        0xBC => {
+            if shift {
+                '<'
+            } else {
+                ','
+            }
+        }
+        0xBD => {
+            if shift {
+                '_'
+            } else {
+                '-'
+            }
+        }
+        0xBE => {
+            if shift {
+                '>'
+            } else {
+                '.'
+            }
+        }
+        0xBF => {
+            if shift {
+                '?'
+            } else {
+                '/'
+            }
+        }
+        0xC0 => {
+            if shift {
+                '~'
+            } else {
+                '`'
+            }
+        }
+        0xDB => {
+            if shift {
+                '{'
+            } else {
+                '['
+            }
+        }
+        0xDC => {
+            if shift {
+                '|'
+            } else {
+                '\\'
+            }
+        }
+        0xDD => {
+            if shift {
+                '}'
+            } else {
+                ']'
+            }
+        }
+        0xDE => {
+            if shift {
+                '"'
+            } else {
+                '\''
+            }
+        }
         0x20 => ' ',
         _ => return None,
     };
@@ -139,10 +205,13 @@ mod tests {
         assert_eq!(full_width_char(0xBF, true, false), Some('？'));
         assert_eq!(full_width_char(0xBD, false, false), Some('－'));
         assert_eq!(full_width_char(0x20, false, false), Some('\u{3000}'));
-        assert_eq!(full_width_char(0x1B, false, false), None, "Esc 不该被全角化");
+        assert_eq!(
+            full_width_char(0x1B, false, false),
+            None,
+            "Esc 不该被全角化"
+        );
     }
 }
-
 
 /// 中文标点：这个键在中文状态下该出哪个全角符号。
 ///

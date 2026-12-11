@@ -300,7 +300,9 @@ impl Channel {
             }
             // 以请求体里的序号为准：共享区里的 request_seq 只用来分配新号，
             // 而请求体才是这一次真正要算的东西
-            (*self.header()).handled_seq.store(req.seq, Ordering::Release);
+            (*self.header())
+                .handled_seq
+                .store(req.seq, Ordering::Release);
             Some(req)
         }
     }

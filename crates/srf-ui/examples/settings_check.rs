@@ -89,10 +89,7 @@ fn main() {
                     ok = false;
                 }
             };
-            check(
-                text.contains("page_size = 7"),
-                "每页候选数写进 config.toml",
-            );
+            check(text.contains("page_size = 7"), "每页候选数写进 config.toml");
             check(!text.contains("enable_fuzzy = true"), "模糊音已关闭");
             check(text.contains("chinese_punct = true"), "中文标点是开");
             check(text.contains("[appearance]"), "外观段存在");
@@ -104,7 +101,10 @@ fn main() {
                     check(!s.engine.enable_fuzzy, "反序列化后 enable_fuzzy == false");
                     check(s.engine.chinese_punct, "反序列化后 chinese_punct == true");
                     check(s.appearance.enable_blur, "反序列化后 enable_blur == true");
-                    check(s.appearance.font_family == "Microsoft YaHei UI", "字体名保留");
+                    check(
+                        s.appearance.font_family == "Microsoft YaHei UI",
+                        "字体名保留",
+                    );
                 }
                 Err(err) => {
                     check(false, "读回来能反序列化");
