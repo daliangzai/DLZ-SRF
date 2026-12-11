@@ -75,6 +75,8 @@ pub struct Lattice {
     /// `nih` 给出 2（`ni`），`chongx` 给出 5（`chong`）。候选生成用它
     /// 退到最长完整前缀，这样打到一半也不会没有候选。
     pub prefix_len: usize,
+    /// 用户手打的分隔符位置。
+    pub separators: Vec<usize>,
 }
 
 impl Lattice {
@@ -90,6 +92,16 @@ impl Lattice {
             .rfind(|(_, e)| !e.is_empty())
             .map(|(i, _)| i)
             .unwrap_or(0)
+    }
+
+    /// 分隔符落在了最长可切前缀之后，也就是「用户要求在这里断开，但前面已经接不上」。
+    ///
+    /// `asd'asd` 就是这种：从 0 只走得动一个 `a`，而 `'` 在位置 3。整串是打错的，
+    /// 不该退到前缀候选上给出「啊」这种单字——按搜狗的做法直接给原样英文候选。
+    /// `nih'`（分隔符在尾部、已被 trim）和 `nihao'w`（分隔符正好落在前缀结尾）
+    /// 都不算，它们的前缀候选是有意义的。
+    pub fn separator_beyond_prefix(&self) -> bool {
+        !self.complete && self.separators.iter().any(|&at| at > self.prefix_len)
     }
 }
 
@@ -188,9 +200,16 @@ impl SyllableTable {
                 len: 0,
                 complete: false,
                 prefix_len: 0,
+                separators: Vec::new(),
             };
         }
         let bytes = input.as_bytes();
+        let separators: Vec<usize> = bytes
+            .iter()
+            .enumerate()
+            .filter(|(_, b)| **b == SEPARATOR)
+            .map(|(i, _)| i)
+            .collect();
         let mut edges: Vec<Vec<Edge>> = vec![Vec::new(); bytes.len() + 1];
         for start in 0..bytes.len() {
             // 强制分词符自己占一条边：切分器可以走过去，但不能在这里合成音节
@@ -252,6 +271,7 @@ impl SyllableTable {
             len: bytes.len(),
             complete,
             prefix_len: if complete { bytes.len() } else { prefix_len },
+            separators,
         }
     }
 }

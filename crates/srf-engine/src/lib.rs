@@ -284,7 +284,7 @@ impl Engine {
             let extra = self.index_candidates(&normalized, limit);
             merge_unique(&mut out, extra, limit);
         }
-        if out.is_empty() && !lattice.complete {
+        if out.is_empty() && !lattice.complete && !lattice.separator_beyond_prefix() {
             // 尾部音节还没打完（`nih`、`chongx`）：候选退到最长完整前缀。
             // 搜狗就是这个行为——候选跟着打全的部分走，组字里仍显示整串拼音。
             // 不这么做的话，每敲到半个音节候选就塌成一个原始拼音，看着一直在闪。
@@ -645,6 +645,20 @@ mod tests {
         // 连一个完整音节都没有，才透传
         let c = e.candidates("xyz", 9);
         assert_eq!(c[0].text, "xyz");
+    }
+
+    #[test]
+    fn separator_after_garbage_does_not_show_prefix_candidates() {
+        let e = build();
+        // `asd'asd`：从 0 只走得动一个 `a`，分隔符却要求在第 3 位断开。
+        // 退到前缀会给一堆「啊」这类单字，和整串输入毫无关系——直接原样透传。
+        let c = e.candidates("asd'asd", 9);
+        assert_eq!(c.len(), 1, "{c:?}");
+        assert_eq!(c[0].text, "asd'asd");
+        assert_eq!(c[0].kind, CandidateKind::English);
+        // 分隔符落在前缀之内时，前缀候选照旧保留（`nihao'w` 退到 `nihao`）
+        let c = e.candidates("nihao'w", 9);
+        assert_eq!(c[0].text, "你好", "{c:?}");
     }
 
     #[test]
