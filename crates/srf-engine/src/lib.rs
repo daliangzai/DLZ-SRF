@@ -13,6 +13,7 @@
 pub mod import;
 pub mod learning;
 pub mod lexicon;
+pub mod session;
 pub mod syllable;
 
 use crate::learning::Learning;
@@ -82,6 +83,9 @@ const BEAM_WIDTH: usize = 8;
 const MAX_SPANS: usize = 96;
 /// 一个词最多跨几个音节。与导入器默认的 `max_syllables` 对齐，否则长词导进来也永远用不上。
 const MAX_WORD_SYLLABLES: usize = 12;
+
+/// 输入串长度上限（字母数）。超过就是误触或粘贴，直接交还应用。
+pub const MAX_INPUT: usize = 64;
 
 #[derive(Debug, Clone)]
 struct State {
