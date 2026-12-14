@@ -409,6 +409,15 @@ fn dict_path(install_dir: &Path) -> PathBuf {
     installed
 }
 
+/// 词库文件的实际位置（安装目录优先，开发布局次之）。
+///
+/// 设置窗要显示词库大小、开机自启要拼 `--dict` 参数，都得指向引擎真正加载的那份。
+/// 三处各写一遍「安装目录 + data」迟早有一处写歪，所以统一从这里取。
+/// `install_dir` 传 `Settings::default_path()` 的父目录。
+pub fn dict_for(install_dir: &Path) -> PathBuf {
+    dict_path(install_dir)
+}
+
 /// 拉起引擎进程。
 ///
 /// 用 `CreateProcessW` 而不是 `std::process::Command`：后者创建子进程时允许句柄继承，

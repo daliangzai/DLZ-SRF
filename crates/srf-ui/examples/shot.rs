@@ -15,6 +15,7 @@ unsafe extern "system" {
     fn GetDC(h: Hwnd) -> *mut c_void;
     fn ReleaseDC(h: Hwnd, hdc: *mut c_void) -> i32;
     fn SetProcessDPIAware() -> i32;
+    fn SendMessageW(h: Hwnd, msg: u32, w: usize, l: isize) -> isize;
 }
 
 #[link(name = "gdi32")]
@@ -94,10 +95,22 @@ unsafe extern "system" fn collect(h: Hwnd, l: isize) -> i32 {
 fn main() {
     // 直接把设置窗开在本进程里：srf-ui 的 show() 会阻塞到关闭，
     // 所以先起一个线程抓图，抓到就关窗。
+    //
+    // 参数 1 = 输出路径；环境变量 SRF_SHOT_PANE 指定第几页（0 起），
+    // SRF_SHOT_DARK=1 时切到手动深色，方便同一个进程拍两套配色。
     let out = std::env::args()
         .nth(1)
         .unwrap_or_else(|| "settings.png".into());
     let path = out.clone();
+    let pane: usize = std::env::var("SRF_SHOT_PANE")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+    let dark = std::env::var("SRF_SHOT_DARK").as_deref() == Ok("1");
+    let scroll: i32 = std::env::var("SRF_SHOT_SCROLL")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
     std::thread::spawn(move || {
         std::thread::sleep(std::time::Duration::from_millis(1200));
         unsafe { SetProcessDPIAware() };
@@ -110,6 +123,25 @@ fn main() {
             std::process::exit(1);
         };
         println!("窗口：{} 标题：{}", f.hwnd as usize, f.title);
+        unsafe {
+            use srf_ui::settings_window::spec::Id;
+            use srf_ui::settings_window::{WM_TEST_PANE, WM_TEST_SEARCH, WM_TEST_SET};
+            SendMessageW(f.hwnd, WM_TEST_SET, Id::FollowTheme.index(), 0);
+            SendMessageW(f.hwnd, WM_TEST_SET, Id::ManualTheme.index(), dark as isize);
+            SendMessageW(f.hwnd, WM_TEST_PANE, pane, 0);
+            if let Ok(query) = std::env::var("SRF_SHOT_QUERY") {
+                // 字符串借用在这个块里活着，SendMessageW 是同步的
+                let text: &str = &query;
+                SendMessageW(f.hwnd, WM_TEST_SEARCH, 0, &text as *const &str as isize);
+            }
+            if scroll > 0 {
+                // 滚轮：wparam 高 16 位是带符号的增量，一格是 120
+                let delta = -scroll * 120;
+                let wparam = ((delta as isize as usize) << 16) & 0xFFFF_0000;
+                SendMessageW(f.hwnd, 0x020A, wparam, 0);
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(500));
         let mut rc = Rect::default();
         unsafe { GetWindowRect(f.hwnd, &mut rc) };
         let (w, h) = (rc.r - rc.l, rc.b - rc.t);

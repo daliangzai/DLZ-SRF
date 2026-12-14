@@ -105,6 +105,9 @@ pub struct Appearance {
     pub mode: BackdropMode,
     /// 跟随系统深色/浅色模式实时切换主题。
     pub follow_system_theme: bool,
+    /// 不跟随时强制使用的深浅色。`None` 视同深色（历史行为）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fixed_dark: Option<bool>,
     /// 全局背景不透明度，乘到主题 background 的 alpha 上。1.0 = 完全按主题。
     pub opacity: f32,
     /// 高斯模糊半径（像素）。0 表示不模糊。
@@ -125,6 +128,7 @@ impl Default for Appearance {
         Self {
             mode: BackdropMode::Blur,
             follow_system_theme: true,
+            fixed_dark: None,
             opacity: 1.0,
             blur_radius: 24.0,
             enable_blur: true,
@@ -144,7 +148,7 @@ impl Appearance {
         let dark = if self.follow_system_theme {
             system_dark
         } else {
-            self.dark.is_dark()
+            self.fixed_dark.unwrap_or(true)
         };
         if dark { &self.dark } else { &self.light }
     }
@@ -268,7 +272,7 @@ fn parse_pairs(items: &[String], what: &str) -> Vec<(String, String)> {
 }
 
 /// 云服务。默认全关：用户的搜狗本来就是 `EnableCloudRequest=0`。
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Cloud {
     pub provider: CloudProvider,
@@ -280,6 +284,20 @@ pub struct Cloud {
     pub timeout_ms: u32,
     /// 本地模型的重复惩罚等参数留给 provider 自己。
     pub local_model_path: Option<PathBuf>,
+}
+
+impl Default for Cloud {
+    fn default() -> Self {
+        Self {
+            provider: CloudProvider::None,
+            pinyin: false,
+            next_word: false,
+            // 300ms 是「一次敲键内能接受的最长等待」：超过它候选窗会闪，
+            // 不如直接回落本地。引擎目前没接云端，这个值只作为界面初值。
+            timeout_ms: 300,
+            local_model_path: None,
+        }
+    }
 }
 
 impl Cloud {
@@ -554,6 +572,8 @@ impl Settings {
         self.appearance.blur_radius = self.appearance.blur_radius.clamp(0.0, 80.0);
         self.appearance.font_size = self.appearance.font_size.clamp(10.0, 48.0);
         self.appearance.corner_radius = self.appearance.corner_radius.clamp(0.0, 28.0);
+        // 老配置里 `timeout_ms` 是 derive 出来的 0，滑块上没有这个刻度。
+        self.cloud.timeout_ms = self.cloud.timeout_ms.clamp(50, 600);
         if self.cloud.provider == CloudProvider::None {
             self.cloud.pinyin = false;
             self.cloud.next_word = false;
@@ -624,10 +644,15 @@ mod tests {
         s.appearance.opacity = 5.0;
         s.cloud.provider = CloudProvider::None;
         s.cloud.pinyin = true;
+        s.cloud.timeout_ms = 0;
         s.sanitize();
         assert_eq!(s.engine.page_size, 20);
         assert!((s.appearance.opacity - 1.0).abs() < 1e-6);
         assert!(!s.cloud.pinyin, "provider=None 时云拼音必须关闭");
+        assert_eq!(
+            s.cloud.timeout_ms, 50,
+            "老配置的 0 要抬到滑块最小刻度，否则界面显示与存盘值不一致"
+        );
     }
 
     #[test]
@@ -644,6 +669,32 @@ mod tests {
         let dark = s.appearance.background(true);
         let light = s.appearance.background(false);
         assert!(dark.luminance() < light.luminance());
+    }
+
+    #[test]
+    fn fixed_dark_overrides_system_theme() {
+        let mut s = Settings::default();
+        s.appearance.follow_system_theme = false;
+        s.appearance.fixed_dark = Some(false);
+        assert!(
+            !s.appearance.theme(true).is_dark(),
+            "手动浅色时忽略系统深色"
+        );
+        s.appearance.fixed_dark = Some(true);
+        assert!(
+            s.appearance.theme(false).is_dark(),
+            "手动深色时忽略系统浅色"
+        );
+
+        // 老配置文件没有这个字段：不跟随时仍按深色处理
+        let back: Settings = toml::from_str("[appearance]\nfollow_system_theme = false\n").unwrap();
+        assert_eq!(back.appearance.fixed_dark, None);
+        assert!(back.appearance.theme(false).is_dark());
+
+        // 跟随时系统优先
+        let follow = Settings::default();
+        assert!(follow.appearance.theme(true).is_dark());
+        assert!(!follow.appearance.theme(false).is_dark());
     }
 
     #[test]

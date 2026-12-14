@@ -1,0 +1,1220 @@
+//! 设置窗的「内容」：有哪些页、每页有哪些组、每行是什么控件、值怎么读写配置。
+//!
+//! 界面本身完全由 `paint.rs` 画，但「画什么」和「配置字段叫什么名字」是两件事，
+//! 分在这里。好处是加一项设置只需要往 `panes()` 里加一行，布局与命中测试不用动；
+//! 自检也能在不建窗口的情况下验证「读出来 → 改 → 写回去」这条链路。
+
+use std::path::PathBuf;
+
+use srf_config::{BackdropMode, CloudProvider, Hotkey, Settings};
+
+use crate::settings_window::theme::{ACCENT_SWATCHES, Rgb};
+
+/// 界面上可交互的每一个字段。`Id` 是配置字段的界面别名，也是自动化接口的键。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Id {
+    PageSize,
+    MixedEn,
+    FullWidth,
+    Punct,
+    Fuzzy,
+    Correction,
+    Learning,
+    AutoPhrase,
+    TimeAware,
+    AppAware,
+    Grammar,
+    FollowTheme,
+    ManualTheme,
+    Accent,
+    Backdrop,
+    Opacity,
+    BlurRadius,
+    Corner,
+    FontFamily,
+    FontSize,
+    Horizontal,
+    PageHint,
+    Split,
+    CellSubscribe,
+    CellDownload,
+    CellActivate,
+    CloudProvider,
+    CloudPinyin,
+    CloudNextWord,
+    CloudTimeout,
+    PasteEnabled,
+    PasteKey,
+    Autostart,
+    TrayIcon,
+    LogLevel,
+    Stats,
+    SyncSogou,
+}
+
+impl Id {
+    pub const ALL: [Id; 37] = [
+        Id::PageSize,
+        Id::MixedEn,
+        Id::FullWidth,
+        Id::Punct,
+        Id::Fuzzy,
+        Id::Correction,
+        Id::Learning,
+        Id::AutoPhrase,
+        Id::TimeAware,
+        Id::AppAware,
+        Id::Grammar,
+        Id::FollowTheme,
+        Id::ManualTheme,
+        Id::Accent,
+        Id::Backdrop,
+        Id::Opacity,
+        Id::BlurRadius,
+        Id::Corner,
+        Id::FontFamily,
+        Id::FontSize,
+        Id::Horizontal,
+        Id::PageHint,
+        Id::Split,
+        Id::CellSubscribe,
+        Id::CellDownload,
+        Id::CellActivate,
+        Id::CloudProvider,
+        Id::CloudPinyin,
+        Id::CloudNextWord,
+        Id::CloudTimeout,
+        Id::PasteEnabled,
+        Id::PasteKey,
+        Id::Autostart,
+        Id::TrayIcon,
+        Id::LogLevel,
+        Id::Stats,
+        Id::SyncSogou,
+    ];
+}
+
+impl Id {
+    /// 自动化接口用：把 `wparam` 还原成字段。越界返回 `None`。
+    pub fn from_usize(v: usize) -> Option<Id> {
+        Id::ALL.get(v).copied()
+    }
+
+    pub fn index(self) -> usize {
+        Id::ALL.iter().position(|id| *id == self).unwrap_or(0)
+    }
+}
+
+/// 一行的值。类型跟着控件走，`get` / `set` 负责和配置结构互转。
+#[derive(Clone, PartialEq, Debug)]
+pub enum Value {
+    Bool(bool),
+    Int(i64),
+    Index(usize),
+    Text(String),
+    List(Vec<String>),
+    Hotkey(Hotkey),
+    None,
+}
+
+/// 控件。布局和绘制按这个分支走。
+#[derive(Clone)]
+pub enum Kind {
+    Toggle,
+    Seg(Vec<&'static str>),
+    /// 主题色圆点。
+    Swatches,
+    Slider {
+        min: i64,
+        max: i64,
+        step: i64,
+        suffix: &'static str,
+    },
+    Spin {
+        min: i64,
+        max: i64,
+        step: i64,
+        suffix: &'static str,
+    },
+    Select(Vec<String>),
+    Hotkey {
+        global: bool,
+    },
+    Chips {
+        items: Vec<String>,
+        defaults: Vec<String>,
+        reset: Action,
+    },
+    Button {
+        label: &'static str,
+        action: Action,
+    },
+    Path {
+        text: String,
+        /// 右侧紧跟的动作按钮（「打开」这类）。没有就不画。
+        button: Option<(&'static str, Action)>,
+    },
+    Note {
+        text: String,
+    },
+    Preview,
+    About,
+    Stats(Vec<(String, String)>),
+}
+
+/// 会立刻执行、不经过「保存」的动作。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Action {
+    OpenDictDir,
+    OpenUserDir,
+    OpenConfig,
+    OpenStats,
+    RestartEngine,
+    ResetFuzzy,
+    ResetCorrection,
+}
+
+/// 一行。
+#[derive(Clone)]
+pub struct Row {
+    pub id: Option<Id>,
+    /// 热键行前面那个「启用」开关。
+    pub gate: Option<Id>,
+    pub title: String,
+    pub desc: String,
+    pub kind: Kind,
+    pub enabled: bool,
+    pub value: Value,
+    pub gate_value: Value,
+}
+
+pub struct Group {
+    pub title: String,
+    pub note: String,
+    pub rows: Vec<Row>,
+}
+
+pub struct Pane {
+    pub title: String,
+    pub desc: String,
+    pub groups: Vec<Group>,
+}
+
+/// 渲染时用到的、不属于配置的信息。
+#[derive(Clone, Default)]
+pub struct Runtime {
+    pub system_dark: bool,
+    pub stats_today: u64,
+    pub stats_total: u64,
+    pub stats_speed: Option<f64>,
+    pub dict_size: u64,
+    pub config_path: PathBuf,
+    pub dict_dir: PathBuf,
+    pub user_dir: PathBuf,
+    pub stats_path: PathBuf,
+}
+
+impl Runtime {
+    /// 从配置与磁盘现算一遍：统计表、词库大小、各条路径。
+    ///
+    /// 统计读 `stats.tsv`，不走 IPC：设置窗一年打开几次，多读一个几 KB 的文本
+    /// 文件比为此再加一条进程间消息划算。
+    pub fn load(s: &Settings) -> Self {
+        let stats_path = srf_stats::path_in(&s.dict.user_dir);
+        let store = srf_stats::Store::load(&stats_path);
+        let today = store.on(&srf_stats::today());
+        let total = store.total();
+        // 真正的词库文件未必在 `dict.dir`：安装版放在 `DLZ-SRF\data`，开发时在仓库
+        // `data\`。界面上要显示引擎实际加载的那份，不然「15.4 MB」和路径对不上。
+        let dict_file = srf_client::dict_for(
+            &srf_config::Settings::default_path()
+                .parent()
+                .map(std::path::Path::to_path_buf)
+                .unwrap_or_default(),
+        );
+        let dict_size = std::fs::metadata(&dict_file).map(|m| m.len()).unwrap_or(0);
+        let dict_dir = dict_file
+            .parent()
+            .map(std::path::Path::to_path_buf)
+            .unwrap_or_else(|| s.dict.dir.clone());
+        Self {
+            system_dark: crate::settings_window::theme::system_dark(),
+            stats_today: today.chars,
+            stats_total: total.chars,
+            stats_speed: today.speed(),
+            dict_size,
+            dict_dir,
+            config_path: srf_config::Settings::default_path(),
+            user_dir: s.dict.user_dir.clone(),
+            stats_path,
+        }
+    }
+}
+
+/// 按字段找它所在的那一行。点击时用它取控件的取值范围（分钟、步长、候选列表）。
+pub fn row_of(s: &Settings, rt: &Runtime, id: Id) -> Option<Row> {
+    panes(s, rt)
+        .into_iter()
+        .flat_map(|p| p.groups)
+        .flat_map(|g| g.rows)
+        .find(|r| r.id == Some(id) || r.gate == Some(id))
+}
+
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+pub const FONT_CHOICES: [&str; 5] = [
+    "Microsoft YaHei UI",
+    "微软雅黑",
+    "等线",
+    "思源黑体 / Noto Sans SC",
+    "更纱黑体 UI",
+];
+
+pub const LOG_LEVELS: [&str; 5] = ["error", "warn", "info", "debug", "trace"];
+
+pub fn font_options(s: &Settings) -> Vec<String> {
+    let mut out: Vec<String> = FONT_CHOICES.iter().map(|s| s.to_string()).collect();
+    if !out.iter().any(|x| x == &s.appearance.font_family) {
+        out.insert(0, s.appearance.font_family.clone());
+    }
+    out
+}
+
+fn accent_index(c: srf_config::Color) -> usize {
+    ACCENT_SWATCHES
+        .iter()
+        .position(|(_, rgb)| rgb.0 == c.r && rgb.1 == c.g && rgb.2 == c.b)
+        .unwrap_or(0)
+}
+
+fn swatch_color(index: usize) -> Rgb {
+    ACCENT_SWATCHES
+        .get(index)
+        .map(|(_, c)| *c)
+        .unwrap_or(ACCENT_SWATCHES[0].1)
+}
+
+pub fn get(s: &Settings, id: Id) -> Value {
+    use Value::*;
+    match id {
+        Id::PageSize => Int(s.engine.page_size as i64),
+        Id::MixedEn => Bool(s.engine.enable_mixed_en),
+        Id::FullWidth => Bool(s.engine.full_width),
+        Id::Punct => Bool(s.engine.chinese_punct),
+        Id::Fuzzy => List(s.engine.fuzzy.clone()),
+        Id::Correction => List(s.engine.correction.clone()),
+        Id::Learning => Bool(s.engine.enable_learning),
+        Id::AutoPhrase => Bool(s.engine.enable_auto_phrase),
+        Id::TimeAware => Bool(s.rank.time_aware),
+        Id::AppAware => Bool(s.rank.app_aware),
+        Id::Grammar => Bool(s.engine.grammar_weight > 0.0),
+        Id::FollowTheme => Bool(s.appearance.follow_system_theme),
+        Id::ManualTheme => Index(usize::from(s.appearance.fixed_dark.unwrap_or(true))),
+        Id::Accent => Index(accent_index(s.appearance.light.accent)),
+        Id::Backdrop => Index(
+            if !s.appearance.enable_blur || s.appearance.mode == BackdropMode::Solid {
+                2
+            } else if s.appearance.mode == BackdropMode::Acrylic {
+                1
+            } else {
+                0
+            },
+        ),
+        Id::Opacity => Int((s.appearance.opacity * 100.0).round() as i64),
+        Id::BlurRadius => Int(s.appearance.blur_radius.round() as i64),
+        Id::Corner => Int(s.appearance.corner_radius.round() as i64),
+        Id::FontFamily => {
+            let opts = font_options(s);
+            Index(
+                opts.iter()
+                    .position(|x| x == &s.appearance.font_family)
+                    .unwrap_or(0),
+            )
+        }
+        Id::FontSize => Int(s.appearance.font_size.round() as i64),
+        Id::Horizontal => Bool(s.ui.horizontal),
+        Id::PageHint => Bool(s.ui.show_page_hint),
+        Id::Split => Bool(s.ui.split_composition),
+        Id::CellSubscribe => Bool(s.dict.cell_subscribe),
+        Id::CellDownload => Bool(s.dict.cell_auto_download),
+        Id::CellActivate => Bool(s.dict.cell_auto_activate),
+        Id::CloudProvider => Index(match s.cloud.provider {
+            CloudProvider::None => 0,
+            CloudProvider::Sogou => 1,
+            CloudProvider::Local => 2,
+        }),
+        Id::CloudPinyin => Bool(s.cloud.pinyin),
+        Id::CloudNextWord => Bool(s.cloud.next_word),
+        Id::CloudTimeout => Int(s.cloud.timeout_ms as i64),
+        Id::PasteEnabled => Bool(s.hotkeys.paste_panel_enabled),
+        Id::PasteKey => Hotkey(s.hotkeys.paste_panel),
+
+        Id::Autostart => Bool(s.app.autostart),
+        Id::TrayIcon => Bool(s.app.tray_icon),
+        Id::LogLevel => Index(
+            LOG_LEVELS
+                .iter()
+                .position(|x| *x == s.app.log_level)
+                .unwrap_or(2),
+        ),
+        Id::Stats => Bool(s.stats.enabled),
+        Id::SyncSogou => Bool(s.dict.sync_from_sogou),
+    }
+}
+
+pub fn set(s: &mut Settings, id: Id, value: Value) {
+    use Value::*;
+    match (id, value) {
+        (Id::PageSize, Int(v)) => s.engine.page_size = v.clamp(3, 15) as usize,
+        (Id::MixedEn, Bool(v)) => s.engine.enable_mixed_en = v,
+        (Id::FullWidth, Bool(v)) => s.engine.full_width = v,
+        (Id::Punct, Bool(v)) => s.engine.chinese_punct = v,
+        (Id::Fuzzy, List(v)) => s.engine.fuzzy = v,
+        (Id::Correction, List(v)) => s.engine.correction = v,
+        (Id::Learning, Bool(v)) => s.engine.enable_learning = v,
+        (Id::AutoPhrase, Bool(v)) => s.engine.enable_auto_phrase = v,
+        (Id::TimeAware, Bool(v)) => s.rank.time_aware = v,
+        (Id::AppAware, Bool(v)) => s.rank.app_aware = v,
+        (Id::Grammar, Bool(v)) => s.engine.grammar_weight = if v { 1.0 } else { 0.0 },
+        (Id::FollowTheme, Bool(v)) => s.appearance.follow_system_theme = v,
+        (Id::ManualTheme, Index(v)) => s.appearance.fixed_dark = Some(v == 1),
+        (Id::Accent, Index(v)) => {
+            let c = swatch_color(v);
+            let rgb = srf_config::Color::rgb(c.0, c.1, c.2);
+            s.appearance.light.accent = rgb;
+            s.appearance.dark.accent = rgb;
+        }
+        (Id::Backdrop, Index(v)) => {
+            s.appearance.mode = match v {
+                1 => BackdropMode::Acrylic,
+                2 => BackdropMode::Solid,
+                _ => BackdropMode::Blur,
+            };
+            s.appearance.enable_blur = v != 2;
+        }
+        (Id::Opacity, Int(v)) => s.appearance.opacity = v.clamp(40, 100) as f32 / 100.0,
+        (Id::BlurRadius, Int(v)) => s.appearance.blur_radius = v.clamp(0, 48) as f32,
+        (Id::Corner, Int(v)) => s.appearance.corner_radius = v.clamp(0, 24) as f32,
+        (Id::FontFamily, Index(v)) => {
+            if let Some(name) = font_options(s).get(v) {
+                s.appearance.font_family = name.clone();
+            }
+        }
+        (Id::FontSize, Int(v)) => s.appearance.font_size = v.clamp(10, 36) as f32,
+        (Id::Horizontal, Bool(v)) => s.ui.horizontal = v,
+        (Id::PageHint, Bool(v)) => s.ui.show_page_hint = v,
+        (Id::Split, Bool(v)) => s.ui.split_composition = v,
+        (Id::CellSubscribe, Bool(v)) => {
+            s.dict.cell_subscribe = v;
+            if !v {
+                s.dict.cell_auto_download = false;
+                s.dict.cell_auto_activate = false;
+            }
+        }
+        (Id::CellDownload, Bool(v)) => s.dict.cell_auto_download = v,
+        (Id::CellActivate, Bool(v)) => s.dict.cell_auto_activate = v,
+        (Id::CloudProvider, Index(v)) => {
+            s.cloud.provider = match v {
+                1 => CloudProvider::Sogou,
+                2 => CloudProvider::Local,
+                _ => CloudProvider::None,
+            };
+            if s.cloud.provider == CloudProvider::None {
+                s.cloud.pinyin = false;
+                s.cloud.next_word = false;
+            }
+        }
+        (Id::CloudPinyin, Bool(v)) => s.cloud.pinyin = v,
+        (Id::CloudNextWord, Bool(v)) => s.cloud.next_word = v,
+        (Id::CloudTimeout, Int(v)) => s.cloud.timeout_ms = v.clamp(50, 600) as u32,
+        (Id::PasteEnabled, Bool(v)) => s.hotkeys.paste_panel_enabled = v,
+        (Id::PasteKey, Hotkey(v)) => s.hotkeys.paste_panel = v,
+
+        (Id::Autostart, Bool(v)) => s.app.autostart = v,
+        (Id::TrayIcon, Bool(v)) => s.app.tray_icon = v,
+        (Id::LogLevel, Index(v)) => {
+            if let Some(level) = LOG_LEVELS.get(v) {
+                s.app.log_level = (*level).to_string();
+            }
+        }
+        (Id::Stats, Bool(v)) => s.stats.enabled = v,
+        (Id::SyncSogou, Bool(v)) => s.dict.sync_from_sogou = v,
+        _ => {}
+    }
+}
+
+/// 一行（含它的 gate）相对保存时的值有没有变。
+pub fn row_changed(s: &Settings, saved: &Settings, row: &Row) -> bool {
+    if let Some(id) = row.id {
+        if get(s, id) != get(saved, id) {
+            return true;
+        }
+    }
+    if let Some(gate) = row.gate {
+        if get(s, gate) != get(saved, gate) {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn dirty_count(s: &Settings, saved: &Settings) -> usize {
+    Id::ALL
+        .iter()
+        .filter(|id| get(s, **id) != get(saved, **id))
+        .count()
+}
+
+/// 把某一行恢复成保存时的值（含 gate）。
+pub fn revert_row(s: &mut Settings, saved: &Settings, row: &Row) {
+    if let Some(id) = row.id {
+        set(s, id, get(saved, id));
+    }
+    if let Some(gate) = row.gate {
+        set(s, gate, get(saved, gate));
+    }
+}
+
+// ---------------------------------------------------------------- 页面定义
+
+fn row(id: Id, title: &str, desc: &str, kind: Kind, s: &Settings, enabled: bool) -> Row {
+    Row {
+        id: Some(id),
+        gate: None,
+        title: title.to_string(),
+        desc: desc.to_string(),
+        value: get(s, id),
+        kind,
+        enabled,
+        gate_value: Value::None,
+    }
+}
+
+fn toggle(s: &Settings, id: Id, title: &str, desc: &str, enabled: bool) -> Row {
+    row(id, title, desc, Kind::Toggle, s, enabled)
+}
+
+fn hotkey_row(
+    s: &Settings,
+    id: Id,
+    title: &str,
+    desc: &str,
+    global: bool,
+    gate: Option<Id>,
+) -> Row {
+    let mut r = row(id, title, desc, Kind::Hotkey { global }, s, true);
+    r.gate = gate;
+    r.gate_value = gate.map(|g| get(s, g)).unwrap_or(Value::None);
+    r
+}
+
+/// 按当前配置与运行信息构造七个页面。
+pub fn panes(s: &Settings, rt: &Runtime) -> Vec<Pane> {
+    let cloud_on = s.cloud.provider != CloudProvider::None;
+    let cell_on = s.dict.cell_subscribe;
+    let follow = s.appearance.follow_system_theme;
+    let dict_size = if rt.dict_size >= 1024 * 1024 {
+        format!("{:.1} MB", rt.dict_size as f64 / (1024.0 * 1024.0))
+    } else {
+        format!("{} KB", rt.dict_size / 1024)
+    };
+
+    vec![
+        Pane {
+            title: "输入与引擎".into(),
+            desc: "打字优先，其余都是可选项，随时可以关。".into(),
+            groups: vec![
+                Group {
+                    title: "基本输入".into(),
+                    note: "影响每一次敲键".into(),
+                    rows: vec![
+                        row(
+                            Id::PageSize,
+                            "每页候选数",
+                            "候选窗一屏显示多少个字词，超出的翻页查看",
+                            Kind::Spin {
+                                min: 3,
+                                max: 15,
+                                step: 1,
+                                suffix: "个",
+                            },
+                            s,
+                            true,
+                        ),
+                        toggle(
+                            s,
+                            Id::MixedEn,
+                            "中英混输",
+                            "候选尾部附原样英文，wx 直接出微信",
+                            true,
+                        ),
+                        toggle(
+                            s,
+                            Id::FullWidth,
+                            "默认全角",
+                            "按 Shift + Space 可临时切换半角",
+                            true,
+                        ),
+                        toggle(
+                            s,
+                            Id::Punct,
+                            "中文标点",
+                            "，。；：？自动转中文全角标点",
+                            true,
+                        ),
+                    ],
+                },
+                Group {
+                    title: "纠错与联想".into(),
+                    note: "打错一点也能猜对".into(),
+                    rows: vec![
+                        row(
+                            Id::Fuzzy,
+                            "模糊音",
+                            "平翘舌、前后鼻音不分的地区适用",
+                            Kind::Chips {
+                                items: s.engine.fuzzy.clone(),
+                                defaults: Settings::default().engine.fuzzy,
+                                reset: Action::ResetFuzzy,
+                            },
+                            s,
+                            true,
+                        ),
+                        row(
+                            Id::Correction,
+                            "智能纠错",
+                            "打错一个字母也能猜对，如 gn → ng",
+                            Kind::Chips {
+                                items: s.engine.correction.clone(),
+                                defaults: Settings::default().engine.correction,
+                                reset: Action::ResetCorrection,
+                            },
+                            s,
+                            true,
+                        ),
+                        toggle(
+                            s,
+                            Id::Learning,
+                            "词频学习",
+                            "记住你常选的字词，越用越准",
+                            true,
+                        ),
+                        toggle(
+                            s,
+                            Id::AutoPhrase,
+                            "自造词",
+                            "连续选过的字自动成词，下次进入候选",
+                            true,
+                        ),
+                    ],
+                },
+                Group {
+                    title: "候选排序".into(),
+                    note: "决定谁排第一".into(),
+                    rows: vec![
+                        toggle(
+                            s,
+                            Id::TimeAware,
+                            "时间感知排序",
+                            "早上先出「早上」，深夜先出「早点睡」",
+                            true,
+                        ),
+                        toggle(
+                            s,
+                            Id::AppAware,
+                            "应用感知排序",
+                            "在代码编辑器里优先英文标识符，在聊天里优先口语（引擎尚未接入）",
+                            true,
+                        ),
+                        toggle(
+                            s,
+                            Id::Grammar,
+                            "整句搭配",
+                            "用本地语言模型判断整句通顺度，不联网",
+                            true,
+                        ),
+                    ],
+                },
+            ],
+        },
+        Pane {
+            title: "候选窗外观".into(),
+            desc: "调整即时生效，下方预览会跟着变。".into(),
+            groups: vec![
+                Group {
+                    title: "实时预览".into(),
+                    note: "取色与透明度按当前设置渲染".into(),
+                    rows: vec![Row {
+                        id: None,
+                        gate: None,
+                        title: String::new(),
+                        desc: String::new(),
+                        kind: Kind::Preview,
+                        enabled: true,
+                        value: Value::None,
+                        gate_value: Value::None,
+                    }],
+                },
+                Group {
+                    title: "主题".into(),
+                    note: String::new(),
+                    rows: vec![
+                        toggle(
+                            s,
+                            Id::FollowTheme,
+                            "跟随系统深浅色",
+                            "系统切换深色模式时候选窗自动跟随",
+                            true,
+                        ),
+                        row(
+                            Id::ManualTheme,
+                            "手动指定主题",
+                            "关闭跟随后，固定使用某一种深浅色",
+                            Kind::Seg(vec!["浅色", "深色"]),
+                            s,
+                            !follow,
+                        ),
+                        row(
+                            Id::Accent,
+                            "主题色",
+                            "用于候选高亮与拼音串着色",
+                            Kind::Swatches,
+                            s,
+                            true,
+                        ),
+                    ],
+                },
+                Group {
+                    title: "材质".into(),
+                    note: "模糊与圆角直接影响观感".into(),
+                    rows: vec![
+                        row(
+                            Id::Backdrop,
+                            "背景样式",
+                            "模糊需要系统合成器支持，纯色最省电",
+                            Kind::Seg(vec!["模糊", "亚克力", "纯色"]),
+                            s,
+                            true,
+                        ),
+                        row(
+                            Id::Opacity,
+                            "不透明度",
+                            "越低越透背景，文字可读性会下降",
+                            Kind::Slider {
+                                min: 40,
+                                max: 100,
+                                step: 1,
+                                suffix: "%",
+                            },
+                            s,
+                            true,
+                        ),
+                        row(
+                            Id::BlurRadius,
+                            "模糊半径",
+                            "取值越大越像毛玻璃，超过 32 在高分屏开销明显",
+                            Kind::Slider {
+                                min: 0,
+                                max: 48,
+                                step: 1,
+                                suffix: " px",
+                            },
+                            s,
+                            true,
+                        ),
+                        row(
+                            Id::Corner,
+                            "圆角",
+                            "0 为直角，与系统窗口圆角保持一致建议 8–12",
+                            Kind::Slider {
+                                min: 0,
+                                max: 24,
+                                step: 1,
+                                suffix: " px",
+                            },
+                            s,
+                            true,
+                        ),
+                    ],
+                },
+                Group {
+                    title: "字体与布局".into(),
+                    note: String::new(),
+                    rows: vec![
+                        row(
+                            Id::FontFamily,
+                            "候选字体",
+                            "只列出系统已安装的中文字体",
+                            Kind::Select(font_options(s)),
+                            s,
+                            true,
+                        ),
+                        row(
+                            Id::FontSize,
+                            "字号",
+                            "候选文字大小，随系统 DPI 自动缩放",
+                            Kind::Spin {
+                                min: 10,
+                                max: 36,
+                                step: 1,
+                                suffix: " px",
+                            },
+                            s,
+                            true,
+                        ),
+                        toggle(
+                            s,
+                            Id::Horizontal,
+                            "横排候选",
+                            "关闭后改为竖排列表，适合长词与整句",
+                            true,
+                        ),
+                        toggle(
+                            s,
+                            Id::PageHint,
+                            "显示页码",
+                            "在候选窗右侧显示 1/3 这样的翻页提示",
+                            true,
+                        ),
+                        toggle(
+                            s,
+                            Id::Split,
+                            "拼音与候选分窗",
+                            "拼音串独立一行显示，不与候选挤在一起",
+                            true,
+                        ),
+                    ],
+                },
+            ],
+        },
+        Pane {
+            title: "词库与同步".into(),
+            desc: "本地词典与用户词库的位置、订阅与备份。".into(),
+            groups: vec![
+                Group {
+                    title: "存储位置".into(),
+                    note: String::new(),
+                    rows: vec![
+                        Row {
+                            id: None,
+                            gate: None,
+                            title: "主词库目录".into(),
+                            desc: "lexicon.txt 与语法模型，改动后需重启引擎".into(),
+                            kind: Kind::Path {
+                                text: rt.dict_dir.display().to_string(),
+                                button: Some(("打开", Action::OpenDictDir)),
+                            },
+                            enabled: true,
+                            value: Value::None,
+                            gate_value: Value::None,
+                        },
+                        Row {
+                            id: None,
+                            gate: None,
+                            title: "用户词库目录".into(),
+                            desc: "自造词与词频记录，建议纳入备份".into(),
+                            kind: Kind::Path {
+                                text: rt.user_dir.display().to_string(),
+                                button: Some(("打开", Action::OpenUserDir)),
+                            },
+                            enabled: true,
+                            value: Value::None,
+                            gate_value: Value::None,
+                        },
+                    ],
+                },
+                Group {
+                    title: "细胞词库".into(),
+                    note: "扩充专业领域词汇".into(),
+                    rows: vec![
+                        toggle(
+                            s,
+                            Id::CellSubscribe,
+                            "订阅细胞词库",
+                            "从词库广场订阅医学、法律、编程等领域词汇",
+                            true,
+                        ),
+                        toggle(
+                            s,
+                            Id::CellDownload,
+                            "自动下载更新",
+                            "每周检查一次，仅下载，启用仍需手动确认",
+                            cell_on,
+                        ),
+                        toggle(
+                            s,
+                            Id::CellActivate,
+                            "新词库自动启用",
+                            "下载完成后直接生效，不再询问",
+                            cell_on,
+                        ),
+                        Row {
+                            id: None,
+                            gate: None,
+                            title: String::new(),
+                            desc: String::new(),
+                            kind: Kind::Note {
+                                text: "细胞词库的下载服务尚未接入，这里的偏好会先保存在配置里。"
+                                    .into(),
+                            },
+                            enabled: true,
+                            value: Value::None,
+                            gate_value: Value::None,
+                        },
+                    ],
+                },
+                Group {
+                    title: "搜狗词库".into(),
+                    note: "只读本机数据，不上传".into(),
+                    rows: vec![toggle(
+                        s,
+                        Id::SyncSogou,
+                        "允许手动同步搜狗词库",
+                        "把本机搜狗用户词库里的新词并进来；导入工具尚未接入，先记住这个选择",
+                        true,
+                    )],
+                },
+            ],
+        },
+        Pane {
+            title: "云输入".into(),
+            desc: "默认完全离线。开启后仅在你敲键的那一刻请求云端候选。".into(),
+            groups: vec![Group {
+                title: "服务商".into(),
+                note: String::new(),
+                rows: vec![
+                    row(
+                        Id::CloudProvider,
+                        "云候选来源",
+                        "关闭时全部在本地完成，无任何网络请求",
+                        Kind::Select(vec!["不启用".into(), "搜狗云".into(), "本地模型".into()]),
+                        s,
+                        true,
+                    ),
+                    toggle(
+                        s,
+                        Id::CloudPinyin,
+                        "拼音串送云端",
+                        "输入内容会离开本机，公共网络慎用",
+                        cloud_on,
+                    ),
+                    toggle(
+                        s,
+                        Id::CloudNextWord,
+                        "云端联想下一词",
+                        "上屏后追加预测，超过超时时间就放弃",
+                        cloud_on,
+                    ),
+                    row(
+                        Id::CloudTimeout,
+                        "请求超时",
+                        "超过就直接回落本地候选",
+                        Kind::Slider {
+                            min: 50,
+                            max: 600,
+                            step: 10,
+                            suffix: " ms",
+                        },
+                        s,
+                        cloud_on,
+                    ),
+                    Row {
+                        id: None,
+                        gate: None,
+                        title: String::new(),
+                        desc: String::new(),
+                        kind: Kind::Note {
+                            text: "云端候选链路尚未接入；这些偏好先保存，接入后立即生效。".into(),
+                        },
+                        enabled: true,
+                        value: Value::None,
+                        gate_value: Value::None,
+                    },
+                ],
+            }],
+        },
+        Pane {
+            title: "快捷键".into(),
+            desc: "点击键位后直接按下新的组合键即可替换，Esc 取消。".into(),
+            groups: vec![
+                Group {
+                    title: "全局".into(),
+                    note: "在任何程序中都生效".into(),
+                    rows: vec![hotkey_row(
+                        s,
+                        Id::PasteKey,
+                        "粘贴面板",
+                        "唤出剪贴板历史与常用短语，游戏里也能用",
+                        true,
+                        Some(Id::PasteEnabled),
+                    )],
+                },
+                Group {
+                    title: "内置键位".into(),
+                    note: "由输入法固定处理，暂不支持修改".into(),
+                    rows: vec![Row {
+                        id: None,
+                        gate: None,
+                        title: String::new(),
+                        desc: String::new(),
+                        kind: Kind::Note {
+                            text: "单击 Shift 切中英；Shift+空格 切全半角；减号 / 等号 翻页；\
+                                   数字键选词，空格上屏首候选，回车原样上屏拼音，Esc 取消组字。"
+                                .into(),
+                        },
+                        enabled: true,
+                        value: Value::None,
+                        gate_value: Value::None,
+                    }],
+                },
+            ],
+        },
+        Pane {
+            title: "启动与统计".into(),
+            desc: "开机自启、托盘驻留与本地输入统计。".into(),
+            groups: vec![
+                Group {
+                    title: "启动".into(),
+                    note: String::new(),
+                    rows: vec![
+                        toggle(
+                            s,
+                            Id::Autostart,
+                            "开机自启",
+                            "登录后自动启动引擎、面板与托盘",
+                            true,
+                        ),
+                        toggle(
+                            s,
+                            Id::TrayIcon,
+                            "显示托盘图标",
+                            "隐藏后仍可右键候选窗 →「设置」找回",
+                            true,
+                        ),
+                        row(
+                            Id::LogLevel,
+                            "日志级别",
+                            "排查问题时调到 debug，日常用 info",
+                            Kind::Select(LOG_LEVELS.iter().map(|x| (*x).to_string()).collect()),
+                            s,
+                            true,
+                        ),
+                    ],
+                },
+                Group {
+                    title: "统计".into(),
+                    note: "只存本地，不上传".into(),
+                    rows: vec![
+                        toggle(
+                            s,
+                            Id::Stats,
+                            "输入统计",
+                            "记录字数、选词与上屏时间，用于优化排序",
+                            true,
+                        ),
+                        Row {
+                            id: None,
+                            gate: None,
+                            title: String::new(),
+                            desc: String::new(),
+                            kind: Kind::Stats(vec![
+                                (rt.stats_today.to_string(), "今日已上屏".into()),
+                                (rt.stats_total.to_string(), "累计字数".into()),
+                                (
+                                    rt.stats_speed
+                                        .map(|v| format!("{v:.0} 字/分"))
+                                        .unwrap_or_else(|| "—".into()),
+                                    "打字速度".into(),
+                                ),
+                            ]),
+                            enabled: true,
+                            value: Value::None,
+                            gate_value: Value::None,
+                        },
+                    ],
+                },
+            ],
+        },
+        Pane {
+            title: "关于".into(),
+            desc: String::new(),
+            groups: vec![Group {
+                title: String::new(),
+                note: String::new(),
+                rows: vec![
+                    Row {
+                        id: None,
+                        gate: None,
+                        title: "DLZ-SRF 中文输入法".into(),
+                        desc: format!(
+                            "版本 {VERSION} · 引擎 srf-core · Windows 10/11 x64 · 词库 {dict_size}"
+                        ),
+                        kind: Kind::About,
+                        enabled: true,
+                        value: Value::None,
+                        gate_value: Value::None,
+                    },
+                    Row {
+                        id: None,
+                        gate: None,
+                        title: "配置文件".into(),
+                        desc: String::new(),
+                        kind: Kind::Path {
+                            text: rt.config_path.display().to_string(),
+                            button: Some(("打开", Action::OpenConfig)),
+                        },
+                        enabled: true,
+                        value: Value::None,
+                        gate_value: Value::None,
+                    },
+                    Row {
+                        id: None,
+                        gate: None,
+                        title: "重启引擎".into(),
+                        desc: "修改词库或配置后需要重启才会重新加载".into(),
+                        kind: Kind::Button {
+                            label: "立即重启",
+                            action: Action::RestartEngine,
+                        },
+                        enabled: true,
+                        value: Value::None,
+                        gate_value: Value::None,
+                    },
+                    Row {
+                        id: None,
+                        gate: None,
+                        title: "输入统计".into(),
+                        desc: if rt.stats_today == 0 {
+                            "今天还没有记录".into()
+                        } else {
+                            format!("今日 {} 字 · 累计 {} 字", rt.stats_today, rt.stats_total)
+                        },
+                        kind: Kind::Button {
+                            label: "打开统计文件",
+                            action: Action::OpenStats,
+                        },
+                        enabled: true,
+                        value: Value::None,
+                        gate_value: Value::None,
+                    },
+                ],
+            }],
+        },
+    ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_id_roundtrips_through_defaults() {
+        for id in Id::ALL {
+            // 每个字段单独用一份默认配置：像「关掉订阅顺手关掉子开关」这种
+            // 级联会污染同一份配置里后面几条的断言。
+            let mut s = Settings::default();
+            let v = get(&s, id);
+            assert_ne!(v, Value::None, "{id:?} 没有对应的配置字段");
+            set(&mut s, id, v.clone());
+            assert_eq!(get(&s, id), v, "{id:?} 写进去读不回来");
+        }
+    }
+
+    #[test]
+    fn toggles_survive_a_round_trip() {
+        let mut s = Settings::default();
+        for id in [Id::MixedEn, Id::Punct, Id::Stats, Id::TrayIcon] {
+            let before = get(&s, id);
+            let flipped = match before {
+                Value::Bool(v) => Value::Bool(!v),
+                _ => panic!("{id:?} 不是开关"),
+            };
+            set(&mut s, id, flipped.clone());
+            assert_eq!(get(&s, id), flipped);
+            assert!(dirty_count(&s, &Settings::default()) >= 1);
+        }
+    }
+
+    #[test]
+    fn accent_palette_maps_back_to_index() {
+        let mut s = Settings::default();
+        for i in 0..ACCENT_SWATCHES.len() {
+            set(&mut s, Id::Accent, Value::Index(i));
+            assert_eq!(get(&s, Id::Accent), Value::Index(i));
+        }
+    }
+
+    #[test]
+    fn cloud_off_forces_its_subtoggles_off() {
+        let mut s = Settings::default();
+        s.cloud.provider = CloudProvider::Sogou;
+        s.cloud.pinyin = true;
+        set(&mut s, Id::CloudProvider, Value::Index(0));
+        assert!(!s.cloud.pinyin, "关闭云端时应顺手关掉送云端开关");
+    }
+
+    #[test]
+    fn chip_removal_only_touches_that_rule() {
+        let mut s = Settings::default();
+        let mut rules = s.engine.fuzzy.clone();
+        rules.remove(1);
+        set(&mut s, Id::Fuzzy, Value::List(rules.clone()));
+        assert_eq!(s.engine.fuzzy, rules);
+        assert_eq!(s.engine.correction.len(), 5);
+    }
+
+    #[test]
+    fn dirty_count_rises_with_each_changed_field() {
+        let saved = Settings::default();
+        let mut s = saved.clone();
+        assert_eq!(dirty_count(&s, &saved), 0, "原样打开不该算改动");
+
+        set(&mut s, Id::PageSize, Value::Int(5));
+        assert_eq!(dirty_count(&s, &saved), 1);
+        set(&mut s, Id::Opacity, Value::Int(70));
+        assert_eq!(dirty_count(&s, &saved), 2);
+        set(&mut s, Id::Punct, Value::Bool(false));
+        assert_eq!(dirty_count(&s, &saved), 3);
+        set(&mut s, Id::TrayIcon, Value::Bool(false));
+        assert_eq!(dirty_count(&s, &saved), 4);
+
+        // 改回原值就退出改动列表
+        set(&mut s, Id::PageSize, get(&saved, Id::PageSize));
+        assert_eq!(dirty_count(&s, &saved), 3);
+    }
+
+    #[test]
+    fn sogou_sync_is_a_stored_choice() {
+        let mut s = Settings::default();
+        let before = get(&s, Id::SyncSogou);
+        let Value::Bool(on) = before else {
+            panic!("同步搜狗应该是开关");
+        };
+        set(&mut s, Id::SyncSogou, Value::Bool(!on));
+        assert_eq!(get(&s, Id::SyncSogou), Value::Bool(!on));
+        assert_eq!(s.dict.sync_from_sogou, !on);
+    }
+
+    #[test]
+    fn panes_cover_every_adjustable_field() {
+        let s = Settings::default();
+        let rt = Runtime::default();
+        let panes = panes(&s, &rt);
+        let mut seen = Vec::new();
+        for p in &panes {
+            for g in &p.groups {
+                for r in &g.rows {
+                    if let Some(id) = r.id {
+                        seen.push(id);
+                    }
+                    if let Some(gate) = r.gate {
+                        seen.push(gate);
+                    }
+                }
+            }
+        }
+        for id in Id::ALL {
+            assert!(seen.contains(&id), "{id:?} 在界面上没有入口");
+        }
+    }
+}

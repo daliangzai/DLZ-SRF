@@ -1,0 +1,1207 @@
+//! 设置界面：一个完全自绘的窗口。
+//!
+//! 为什么自绘：设置页要的是「左侧导航 + 卡片 + 开关/滑块/分段」这种层级，原生控件
+//! 做不到圆角卡片与统一配色，深色模式下还得为每个控件单独调 `WM_CTLCOLOR*`。
+//! 自绘之后整窗外加一个 `Fonts` 与一套 `Palette` 就够，标题栏也能和系统那圈圆角
+//! 连成一体。窗口里没有一个子窗口，命中测试、键盘输入、滚动全部自己处理。
+//!
+//! 与运行中的输入法怎么同步：保存时写 `config.toml`，再给引擎发退出事件。TIP 每秒
+//! 最多 stat 一次配置，发现变了整份换掉（字号、每页候选数、中文标点立刻生效）；
+//! 引擎被重新拉起时读新配置（模糊音、纠错、词库路径）。
+//!
+//! 高分屏：界面坐标全部按 96 DPI 写，运行时乘 `scale`；进程声明
+//! `PER_MONITOR_AWARE_V2`，窗口坐标就是物理像素，所以缩放比直接取
+//! `GetDpiForWindow / 96`。拖到另一块屏会按 `WM_DPICHANGED` 给的新矩形重排。
+
+pub mod paint;
+pub mod spec;
+pub mod theme;
+
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicI32, Ordering};
+use std::time::Instant;
+
+use srf_config::{Hotkey, Modifiers, Settings, Vk};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Dwm::{DWMWINDOWATTRIBUTE, DwmSetWindowAttribute};
+use windows::Win32::Graphics::Gdi::{
+    BeginPaint, ClientToScreen, EndPaint, GetMonitorInfoW, InvalidateRect,
+    MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow, PAINTSTRUCT, ScreenToClient,
+};
+use windows::Win32::System::DataExchange::{CloseClipboard, GetClipboardData, OpenClipboard};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Memory::{GlobalLock, GlobalUnlock};
+use windows::Win32::System::Ole::CF_UNICODETEXT;
+use windows::Win32::UI::HiDpi::{
+    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForSystem, GetDpiForWindow,
+    SetProcessDpiAwarenessContext,
+};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetKeyState, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
+};
+use windows::Win32::UI::Shell::ShellExecuteW;
+use windows::Win32::UI::WindowsAndMessaging::{
+    AppendMenuW, CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW, CreatePopupMenu, CreateWindowExW,
+    DefWindowProcW, DestroyMenu, DestroyWindow, DispatchMessageW, FindWindowW, GWLP_USERDATA,
+    GetMessageW, GetWindowLongPtrW, GetWindowRect, HTCLIENT, IDC_ARROW, IsZoomed, KillTimer,
+    LoadCursorW, MB_YESNO, MENU_ITEM_FLAGS, MF_CHECKED, MF_SEPARATOR, MF_STRING, MSG, MessageBoxW,
+    PostMessageW, PostQuitMessage, RegisterClassW, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW,
+    SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOZORDER, SetForegroundWindow, SetTimer, SetWindowLongPtrW,
+    SetWindowPos, ShowWindow, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage,
+    WINDOW_STYLE, WM_CHAR, WM_CLOSE, WM_CREATE, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND,
+    WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    WM_NCHITTEST, WM_NULL, WM_PAINT, WM_PRINTCLIENT, WM_TIMER, WNDCLASSW, WS_EX_APPWINDOW,
+    WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
+};
+use windows::core::{PCWSTR, Result, w};
+
+use spec::{Action, Id, Kind, Value};
+
+const CLASS_NAME: PCWSTR = w!("DLZSRF.SettingsWindow");
+/// 设计稿的窗口尺寸（逻辑像素）。175% 缩放下是 1960×1344 物理像素，
+/// 本机 3200×2000 的屏放得下。
+const WINDOW_W: f32 = 1120.0;
+const WINDOW_H: f32 = 768.0;
+/// 提示条计时器。
+const TIMER_TOAST: usize = 1;
+
+/// 自检消息：`wparam` = `Id` 的序号，`lparam` = 新值（布尔取 0/1，整数直接用）。
+///
+/// 只有 debug 构建认这三条消息，正式二进制里没有这个入口。布局全自绘之后没有
+/// 子控件可按，端到端自检只能从窗口消息进来；单独开一个「按控件 ID 改值」的
+/// 正式接口又会在发布版里留一条没人用的写配置通道。
+#[cfg(debug_assertions)]
+pub const WM_TEST_SET: u32 = 0x8000 + 0x51;
+/// 自检：立即保存，不弹对话框。
+#[cfg(debug_assertions)]
+pub const WM_TEST_SAVE: u32 = 0x8000 + 0x52;
+/// 自检：读回当前值。
+#[cfg(debug_assertions)]
+pub const WM_TEST_GET: u32 = 0x8000 + 0x53;
+/// 自检：切到第几页。
+#[cfg(debug_assertions)]
+pub const WM_TEST_PANE: u32 = 0x8000 + 0x54;
+/// 自检：设置搜索词（`lparam` 是指向 `&str` 的指针，仅在进程内调试截图时使用）。
+#[cfg(debug_assertions)]
+pub const WM_TEST_SEARCH: u32 = 0x8000 + 0x55;
+/// WM_MOUSELEAVE 只有 Win32_UI_Controls 里有常量，这里省一个 feature。
+const MSG_MOUSELEAVE: u32 = 0x02A3;
+
+/// 窗口的全部可变状态。窗口过程里拿到指针后直接改，绘制时整份读。
+pub struct WindowState {
+    pub hwnd: HWND,
+    pub scale: f32,
+    /// 当前 DPI 下的一组字体。DPI 变了整组重建，旧的在 `Drop` 里删。
+    pub fonts: Option<theme::Fonts>,
+    /// 界面上正在编辑的值。所有点击立即改这里，保存时才落盘。
+    pub settings: Settings,
+    /// 上一次保存下来的快照，用来算「改了哪几项」与撤销。
+    pub saved: Settings,
+    pub path: PathBuf,
+    pub runtime: spec::Runtime,
+    pub pane: usize,
+    pub query: String,
+    pub search_focus: bool,
+    pub scroll: i32,
+    pub dark: bool,
+    pub hover: Option<paint::Hit>,
+    /// 正在录制热键的字段，以及它是不是全局热键。
+    pub recording: Option<(Id, bool)>,
+    pub toast: Option<(String, Instant)>,
+    /// 鼠标所在的行的 top，绘制 hover 背景用。`i32::MIN` 表示不在任何行上。
+    pub cursor_row: AtomicI32,
+    /// 正在拖动的滑块。
+    pub dragging: Option<Id>,
+}
+
+impl WindowState {
+    /// 当前配色，主题色取配置里那一档。
+    pub fn palette(&self) -> theme::Palette {
+        let mut pal = if self.dark {
+            theme::Palette::dark()
+        } else {
+            theme::Palette::light()
+        };
+        let a = &self.settings.appearance;
+        let accent = if self.dark {
+            a.dark.accent
+        } else {
+            a.light.accent
+        };
+        let rgb = theme::Rgb(accent.r, accent.g, accent.b);
+        pal.accent = rgb;
+        pal.accent_soft = rgb.mix(pal.card, if self.dark { 0.20 } else { 0.12 });
+        pal.accent_hover = if self.dark {
+            rgb.lighten(0.18)
+        } else {
+            rgb.darken(0.16)
+        };
+        pal
+    }
+
+    fn recompute_dark(&mut self) {
+        let a = &self.settings.appearance;
+        self.dark = if a.follow_system_theme {
+            self.runtime.system_dark
+        } else {
+            // 没有显式选择时按深色处理：和旧版「不跟随就固定深色」一致
+            a.fixed_dark.unwrap_or(true)
+        };
+    }
+
+    fn toast(&mut self, text: impl Into<String>) {
+        self.toast = Some((text.into(), Instant::now()));
+        unsafe {
+            SetTimer(Some(self.hwnd), TIMER_TOAST, 2600, None);
+        }
+    }
+}
+
+/// 已经开着的那份设置窗口。托盘点第二次时把它顶到前面，不再开第二个。
+pub fn existing() -> Option<HWND> {
+    unsafe {
+        FindWindowW(CLASS_NAME, PCWSTR::null())
+            .ok()
+            .filter(|hwnd| !hwnd.is_invalid())
+    }
+}
+
+/// 从任何进程打开设置：已经开着就顶到前面，否则拉起 `srf settings`。
+pub fn open() {
+    if let Some(hwnd) = existing() {
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+            let _ = SetForegroundWindow(hwnd);
+        }
+        return;
+    }
+    srf_client::spawn_detached(&srf_exe(), "settings");
+}
+
+/// `srf.exe` 的位置：安装目录优先，开发时退回当前进程。
+fn srf_exe() -> PathBuf {
+    if let Some(dir) = Settings::default_path().parent() {
+        let installed = dir.join("bin").join("srf.exe");
+        if installed.is_file() {
+            return installed;
+        }
+    }
+    std::env::current_exe().unwrap_or_else(|_| PathBuf::from("srf.exe"))
+}
+
+/// 打开设置窗口并阻塞到关闭。由 `srf settings` 调用。
+pub fn show() -> Result<()> {
+    unsafe {
+        // 独立进程，可以随便改 DPI 意识。先声明再建窗，否则窗口坐标是逻辑像素，
+        // 乘 1.75 会变成三倍大。
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+
+        let instance = GetModuleHandleW(None)?;
+        let cursor = LoadCursorW(None, IDC_ARROW)?;
+        let wc = WNDCLASSW {
+            style: CS_HREDRAW | CS_VREDRAW,
+            lpfnWndProc: Some(wndproc),
+            hInstance: instance.into(),
+            hCursor: cursor,
+            lpszClassName: CLASS_NAME,
+            ..Default::default()
+        };
+        let _ = RegisterClassW(&wc);
+
+        let path = Settings::default_path();
+        let mut settings = Settings::load_or_create(&path).unwrap_or_default();
+        settings.sanitize();
+        let saved = settings.clone();
+
+        let runtime = spec::Runtime {
+            system_dark: theme::system_dark(),
+            ..spec::Runtime::load(&settings)
+        };
+
+        let scale = GetDpiForSystem().max(96) as f32 / 96.0;
+        let mut state = WindowState {
+            hwnd: HWND::default(),
+            scale,
+            fonts: None,
+            settings,
+            saved,
+            path,
+            runtime,
+            pane: 0,
+            query: String::new(),
+            search_focus: false,
+            scroll: 0,
+            dark: false,
+            hover: None,
+            recording: None,
+            toast: None,
+            cursor_row: AtomicI32::new(i32::MIN),
+            dragging: None,
+        };
+        state.recompute_dark();
+        let state = Box::into_raw(Box::new(state));
+
+        let hwnd = CreateWindowExW(
+            WS_EX_APPWINDOW,
+            CLASS_NAME,
+            w!("DLZ-SRF 设置"),
+            WINDOW_STYLE(
+                WS_POPUP.0 | WS_THICKFRAME.0 | WS_MINIMIZEBOX.0 | WS_MAXIMIZEBOX.0 | WS_SYSMENU.0,
+            ),
+            0,
+            0,
+            px(WINDOW_W, scale),
+            px(WINDOW_H, scale),
+            None,
+            None,
+            Some(instance.into()),
+            Some(state as *const core::ffi::c_void),
+        )?;
+        if hwnd.0.is_null() {
+            let _ = Box::from_raw(state);
+            return Err(windows::core::Error::from_thread());
+        }
+
+        center(hwnd);
+        let _ = ShowWindow(hwnd, SW_SHOW);
+        let _ = SetForegroundWindow(hwnd);
+
+        let mut msg = MSG::default();
+        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        Ok(())
+    }
+}
+
+fn x_of(lparam: LPARAM) -> i32 {
+    (lparam.0 & 0xFFFF) as u16 as i16 as i32
+}
+
+fn y_of(lparam: LPARAM) -> i32 {
+    ((lparam.0 >> 16) & 0xFFFF) as u16 as i16 as i32
+}
+
+fn px(v: f32, scale: f32) -> i32 {
+    (v * scale).round() as i32
+}
+
+unsafe fn state_of(hwnd: HWND) -> Option<&'static mut WindowState> {
+    let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut WindowState;
+    unsafe { ptr.as_mut() }
+}
+
+extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    unsafe {
+        match msg {
+            WM_CREATE => {
+                let cs = lparam.0 as *const CREATESTRUCTW;
+                if !cs.is_null() {
+                    let ptr = (*cs).lpCreateParams as *mut WindowState;
+                    SetWindowLongPtrW(hwnd, GWLP_USERDATA, ptr as isize);
+                    if let Some(st) = ptr.as_mut() {
+                        st.hwnd = hwnd;
+                        st.scale = GetDpiForWindow(hwnd).max(96) as f32 / 96.0;
+                        st.fonts = Some(theme::Fonts::new(
+                            st.scale,
+                            &st.settings.appearance.font_family,
+                        ));
+                        st.recompute_dark();
+                        style_caption(hwnd, st.dark);
+                    }
+                }
+                LRESULT(0)
+            }
+            WM_PAINT => {
+                let mut ps = PAINTSTRUCT::default();
+                let hdc = BeginPaint(hwnd, &mut ps);
+                if let Some(st) = state_of(hwnd) {
+                    paint::paint(hdc, st);
+                }
+                let _ = EndPaint(hwnd, &ps);
+                LRESULT(0)
+            }
+            // 双击标题栏、PrintWindow、任务栏预览都走这条。少了它截图只有一片空白。
+            WM_PRINTCLIENT => {
+                if let Some(st) = state_of(hwnd) {
+                    paint::paint(windows::Win32::Graphics::Gdi::HDC(wparam.0 as *mut _), st);
+                }
+                LRESULT(0)
+            }
+            WM_ERASEBKGND => LRESULT(1),
+            WM_TIMER => {
+                if wparam.0 == TIMER_TOAST {
+                    if let Some(st) = state_of(hwnd) {
+                        st.toast = None;
+                        let _ = KillTimer(Some(hwnd), TIMER_TOAST);
+                        let _ = InvalidateRect(Some(hwnd), None, false);
+                    }
+                }
+                LRESULT(0)
+            }
+            WM_GETMINMAXINFO => {
+                let mmi =
+                    &mut *(lparam.0 as *mut windows::Win32::UI::WindowsAndMessaging::MINMAXINFO);
+                let scale = state_of(hwnd).map(|s| s.scale).unwrap_or(1.0);
+                mmi.ptMinTrackSize.x = px(paint::MIN_W, scale);
+                mmi.ptMinTrackSize.y = px(paint::MIN_H, scale);
+                LRESULT(0)
+            }
+            WM_DPICHANGED => {
+                let Some(st) = state_of(hwnd) else {
+                    return LRESULT(0);
+                };
+                let dpi = (wparam.0 & 0xFFFF) as u32;
+                st.scale = dpi.max(96) as f32 / 96.0;
+                st.fonts = Some(theme::Fonts::new(
+                    st.scale,
+                    &st.settings.appearance.font_family,
+                ));
+                let suggested = &*(lparam.0 as *const RECT);
+                let _ = SetWindowPos(
+                    hwnd,
+                    None,
+                    suggested.left,
+                    suggested.top,
+                    suggested.right - suggested.left,
+                    suggested.bottom - suggested.top,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+                let _ = InvalidateRect(Some(hwnd), None, true);
+                LRESULT(0)
+            }
+            WM_NCHITTEST => {
+                let result = DefWindowProcW(hwnd, msg, wparam, lparam);
+                // 边框缩放留给系统；客户区上半条换成「标题」以便拖动窗口
+                if result.0 != HTCLIENT as isize {
+                    return result;
+                }
+                let Some(st) = state_of(hwnd) else {
+                    return result;
+                };
+                let mut pt = POINT {
+                    x: x_of(lparam),
+                    y: y_of(lparam),
+                };
+                let _ = ScreenToClient(hwnd, &mut pt);
+                if pt.y < px(paint::TITLE_H, st.scale) {
+                    let layout = paint::Layout::build(st);
+                    // 标题栏上的按钮与搜索框仍然算客户区，否则点不到
+                    if layout.hit(pt).is_none() {
+                        return LRESULT(
+                            windows::Win32::UI::WindowsAndMessaging::HTCAPTION as isize,
+                        );
+                    }
+                    return LRESULT(HTCLIENT as isize);
+                }
+                result
+            }
+            WM_MOUSEMOVE => {
+                let Some(st) = state_of(hwnd) else {
+                    return LRESULT(0);
+                };
+                let mut tme = TRACKMOUSEEVENT {
+                    cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                    dwFlags: TME_LEAVE,
+                    hwndTrack: hwnd,
+                    dwHoverTime: 0,
+                };
+                let _ = TrackMouseEvent(&mut tme);
+
+                let pt = POINT {
+                    x: x_of(lparam),
+                    y: y_of(lparam),
+                };
+                let layout = paint::Layout::build(st);
+                if let Some(id) = st.dragging {
+                    set_slider(st, &layout, id, pt.x);
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                    return LRESULT(0);
+                }
+                let hover = layout.hit(pt);
+                let row = layout.row_top_at(pt).unwrap_or(i32::MIN);
+                let row_changed = st.cursor_row.swap(row, Ordering::Relaxed) != row;
+                if hover != st.hover || row_changed {
+                    st.hover = hover;
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                }
+                LRESULT(0)
+            }
+            MSG_MOUSELEAVE => {
+                if let Some(st) = state_of(hwnd) {
+                    st.hover = None;
+                    st.cursor_row.store(i32::MIN, Ordering::Relaxed);
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                }
+                LRESULT(0)
+            }
+            WM_LBUTTONUP => {
+                if let Some(st) = state_of(hwnd) {
+                    if st.dragging.take().is_some() {
+                        let _ = InvalidateRect(Some(hwnd), None, false);
+                    }
+                }
+                LRESULT(0)
+            }
+            WM_LBUTTONDOWN => {
+                let pt = POINT {
+                    x: x_of(lparam),
+                    y: y_of(lparam),
+                };
+                on_click(hwnd, pt);
+                LRESULT(0)
+            }
+            WM_MOUSEWHEEL => {
+                let Some(st) = state_of(hwnd) else {
+                    return LRESULT(0);
+                };
+                let delta = ((wparam.0 >> 16) & 0xFFFF) as i16 as i32;
+                let layout = paint::Layout::build(st);
+                let step = px(72.0, st.scale);
+                let next = (st.scroll - delta * step / 120).clamp(0, layout.max_scroll);
+                if next != st.scroll {
+                    st.scroll = next;
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                }
+                LRESULT(0)
+            }
+            WM_KEYDOWN => {
+                on_keydown(hwnd, wparam.0 as usize);
+                LRESULT(0)
+            }
+            WM_CHAR => {
+                if let Some(st) = state_of(hwnd) {
+                    if st.search_focus {
+                        let code = wparam.0 as u32;
+                        if code >= 0x20 && code != 0x7F {
+                            if let Some(ch) = char::from_u32(code) {
+                                if st.query.chars().count() < 40 {
+                                    st.query.push(ch);
+                                    let _ = InvalidateRect(Some(hwnd), None, false);
+                                }
+                            }
+                        }
+                    }
+                }
+                LRESULT(0)
+            }
+            // ---- 端到端自检专用，只有 debug 构建有这几条 ----
+            #[cfg(debug_assertions)]
+            WM_TEST_SET => {
+                if let Some(st) = state_of(hwnd) {
+                    if let Some(&id) = Id::ALL.get(wparam.0) {
+                        let value = match spec::get(&st.settings, id) {
+                            Value::Bool(_) => Value::Bool(lparam.0 != 0),
+                            Value::Int(_) => Value::Int(lparam.0 as i64),
+                            Value::Index(_) => Value::Index(lparam.0 as usize),
+                            Value::Text(t) => {
+                                let _ = t;
+                                spec::get(&st.settings, id)
+                            }
+                            Value::List(_) | Value::Hotkey(_) | Value::None => {
+                                spec::get(&st.settings, id)
+                            }
+                        };
+                        spec::set(&mut st.settings, id, value);
+                        st.settings.sanitize();
+                        st.recompute_dark();
+                        let _ = InvalidateRect(Some(hwnd), None, false);
+                    }
+                }
+                LRESULT(0)
+            }
+            #[cfg(debug_assertions)]
+            WM_TEST_SAVE => {
+                if let Some(st) = state_of(hwnd) {
+                    st.settings.sanitize();
+                    if st.settings.save(&st.path).is_ok() {
+                        st.saved = st.settings.clone();
+                    }
+                }
+                LRESULT(0)
+            }
+            #[cfg(debug_assertions)]
+            WM_TEST_GET => {
+                let mut out = -1;
+                if let Some(st) = state_of(hwnd) {
+                    if let Some(&id) = Id::ALL.get(wparam.0) {
+                        out = match spec::get(&st.settings, id) {
+                            Value::Bool(v) => v as isize,
+                            Value::Int(v) => v as isize,
+                            Value::Index(v) => v as isize,
+                            Value::List(v) => v.len() as isize,
+                            Value::Text(t) => t.chars().count() as isize,
+                            Value::Hotkey(h) => h.to_string().chars().count() as isize,
+                            Value::None => -1,
+                        };
+                    }
+                }
+                LRESULT(out)
+            }
+            #[cfg(debug_assertions)]
+            WM_TEST_PANE => {
+                if let Some(st) = state_of(hwnd) {
+                    if wparam.0 < paint::NAV_TITLES.len() {
+                        st.pane = wparam.0;
+                        st.scroll = 0;
+                        st.query.clear();
+                        let _ = InvalidateRect(Some(hwnd), None, false);
+                    }
+                }
+                LRESULT(0)
+            }
+            #[cfg(debug_assertions)]
+            WM_TEST_SEARCH => {
+                if let Some(st) = state_of(hwnd) {
+                    // 指针在调用方栈上活着：消息是同步的，用完就丢
+                    let query = &*(lparam.0 as *const &str);
+                    st.query = (*query).to_string();
+                    st.scroll = 0;
+                    st.search_focus = true;
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                }
+                LRESULT(0)
+            }
+            WM_CLOSE => {
+                request_close(hwnd);
+                LRESULT(0)
+            }
+            WM_DESTROY => {
+                let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut WindowState;
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                if !ptr.is_null() {
+                    drop(Box::from_raw(ptr));
+                }
+                let _ = KillTimer(Some(hwnd), TIMER_TOAST);
+                PostQuitMessage(0);
+                LRESULT(0)
+            }
+            _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+        }
+    }
+}
+
+// ---------------------------------------------------------------- 交互
+
+unsafe fn on_click(hwnd: HWND, pt: POINT) {
+    unsafe {
+        let Some(st) = state_of(hwnd) else {
+            return;
+        };
+        let layout = paint::Layout::build(st);
+        let hit = layout.hit(pt);
+        // 点空白处收起搜索焦点
+        if hit != Some(paint::Hit::Search) {
+            st.search_focus = false;
+        }
+        let Some(hit) = hit else {
+            let _ = InvalidateRect(Some(hwnd), None, true);
+            return;
+        };
+        match hit {
+            paint::Hit::Nav(index) => {
+                if st.pane != index {
+                    st.pane = index;
+                    st.scroll = 0;
+                    st.query.clear();
+                }
+            }
+            paint::Hit::Minimize => {
+                let _ = ShowWindow(hwnd, SW_MINIMIZE);
+            }
+            paint::Hit::Maximize => {
+                let _ = ShowWindow(
+                    hwnd,
+                    if IsZoomed(hwnd).as_bool() {
+                        SW_RESTORE
+                    } else {
+                        SW_MAXIMIZE
+                    },
+                );
+            }
+            paint::Hit::Close => {
+                request_close(hwnd);
+                return;
+            }
+            paint::Hit::ThemeToggle => {
+                let next = !st.dark;
+                st.settings.appearance.follow_system_theme = false;
+                st.settings.appearance.fixed_dark = Some(next);
+                st.recompute_dark();
+                style_caption(hwnd, st.dark);
+            }
+            paint::Hit::Search => {
+                st.search_focus = true;
+            }
+            paint::Hit::Switch(id) => toggle(st, id),
+            paint::Hit::Seg(id, index) | paint::Hit::Swatch(id, index) => {
+                spec::set(&mut st.settings, id, Value::Index(index));
+            }
+            paint::Hit::Step(id, delta) => bump(st, id, delta),
+            paint::Hit::Slider(id) => {
+                st.dragging = Some(id);
+                set_slider(st, &layout, id, pt.x);
+            }
+            paint::Hit::Select(id) => {
+                if let Some(rect) = layout.part(hit) {
+                    on_select(hwnd, st, id, rect);
+                }
+            }
+            paint::Hit::Hotkey(id) => {
+                let global = spec::row_of(&st.settings, &st.runtime, id)
+                    .map(|r| matches!(r.kind, Kind::Hotkey { global: true }))
+                    .unwrap_or(false);
+                st.recording = Some((id, global));
+            }
+            paint::Hit::Revert(id) => {
+                spec::set(&mut st.settings, id, spec::get(&st.saved, id));
+            }
+            paint::Hit::Chip(id, index) => {
+                if let Value::List(mut items) = spec::get(&st.settings, id) {
+                    if index < items.len() {
+                        items.remove(index);
+                        spec::set(&mut st.settings, id, Value::List(items));
+                    }
+                }
+            }
+            paint::Hit::Action(action) => run_action(st, action),
+            paint::Hit::Save => save(hwnd, st),
+            paint::Hit::Cancel => {
+                request_close(hwnd);
+                return;
+            }
+            paint::Hit::ResetAll => {
+                let defaults = Settings::default();
+                for id in Id::ALL {
+                    spec::set(&mut st.settings, id, spec::get(&defaults, id));
+                }
+                st.settings.sanitize();
+                st.recompute_dark();
+                st.toast("已恢复默认值，保存后生效");
+            }
+            paint::Hit::Scrollbar => {
+                let track = layout.scrollbar;
+                let h = (track.bottom - track.top).max(1);
+                let frac = ((pt.y - track.top) as f32 / h as f32).clamp(0.0, 1.0);
+                st.scroll = (frac * layout.max_scroll as f32) as i32;
+            }
+        }
+        // 任何点击都可能改变配色（主题、主题色）与布局（级联禁用）
+        st.recompute_dark();
+        let _ = InvalidateRect(Some(hwnd), None, false);
+    }
+}
+
+fn toggle(st: &mut WindowState, id: Id) {
+    if let Value::Bool(on) = spec::get(&st.settings, id) {
+        spec::set(&mut st.settings, id, Value::Bool(!on));
+        st.settings.sanitize();
+    }
+}
+
+fn bump(st: &mut WindowState, id: Id, delta: i32) {
+    let Some(row) = spec::row_of(&st.settings, &st.runtime, id) else {
+        return;
+    };
+    let (min, max, step) = match row.kind {
+        Kind::Spin { min, max, step, .. } => (min, max, step),
+        _ => return,
+    };
+    let Value::Int(current) = spec::get(&st.settings, id) else {
+        return;
+    };
+    let next = (current + delta as i64 * step.max(1)).clamp(min, max);
+    if next != current {
+        spec::set(&mut st.settings, id, Value::Int(next));
+    }
+}
+
+fn set_slider(st: &mut WindowState, layout: &paint::Layout, id: Id, x: i32) {
+    let Some(track) = layout.part(paint::Hit::Slider(id)) else {
+        return;
+    };
+    let Some(row) = spec::row_of(&st.settings, &st.runtime, id) else {
+        return;
+    };
+    let Kind::Slider { min, max, step, .. } = row.kind else {
+        return;
+    };
+    let inset = px(8.0, st.scale);
+    let x0 = track.left + inset;
+    let x1 = track.right - inset;
+    if x1 <= x0 {
+        return;
+    }
+    let frac = ((x - x0) as f32 / (x1 - x0) as f32).clamp(0.0, 1.0);
+    let span = (max - min).max(1) as f32;
+    let raw = min as f32 + frac * span;
+    let stepped = min + (((raw - min as f32) / step.max(1) as f32).round() as i64) * step.max(1);
+    spec::set(&mut st.settings, id, Value::Int(stepped.clamp(min, max)));
+}
+
+/// 下拉选择：用系统弹出菜单，位置贴住控件左下角。
+unsafe fn on_select(hwnd: HWND, st: &mut WindowState, id: Id, rect: RECT) {
+    unsafe {
+        let Some(row) = spec::row_of(&st.settings, &st.runtime, id) else {
+            return;
+        };
+        let Kind::Select(options) = row.kind else {
+            return;
+        };
+        let current = match spec::get(&st.settings, id) {
+            Value::Index(i) => i,
+            _ => 0,
+        };
+        let Ok(menu) = CreatePopupMenu() else {
+            return;
+        };
+        let mut keep: Vec<Vec<u16>> = Vec::new();
+        for (i, label) in options.iter().enumerate() {
+            let mut wide: Vec<u16> = label.encode_utf16().collect();
+            wide.push(0);
+            let flags = MF_STRING
+                | if i == current {
+                    MF_CHECKED
+                } else {
+                    MENU_ITEM_FLAGS(0)
+                };
+            let _ = AppendMenuW(menu, flags, i + 1, PCWSTR(wide.as_ptr()));
+            keep.push(wide);
+        }
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+
+        let mut origin = POINT {
+            x: rect.left,
+            y: rect.bottom,
+        };
+        let _ = ClientToScreen(hwnd, &mut origin);
+        let cmd = TrackPopupMenu(
+            menu,
+            TPM_RETURNCMD | TPM_RIGHTBUTTON,
+            origin.x,
+            origin.y,
+            None,
+            hwnd,
+            None,
+        );
+        let _ = DestroyMenu(menu);
+        // 不补这条空消息，下一次点下拉要连点两下
+        let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
+        drop(keep);
+
+        if cmd.0 > 0 {
+            spec::set(&mut st.settings, id, Value::Index(cmd.0 as usize - 1));
+            st.settings.sanitize();
+            st.recompute_dark();
+            let _ = InvalidateRect(Some(hwnd), None, false);
+        }
+    }
+}
+
+unsafe fn on_keydown(hwnd: HWND, vk: usize) {
+    unsafe {
+        let Some(st) = state_of(hwnd) else {
+            return;
+        };
+        let vk = vk as u16 & 0xFF;
+
+        // 录制热键时吞掉所有按键
+        if let Some((id, global)) = st.recording {
+            if vk == 0x1B {
+                st.recording = None;
+                let _ = InvalidateRect(Some(hwnd), None, false);
+                return;
+            }
+            // 只按修饰键不算一个完整热键
+            if matches!(vk, 0x10 | 0x11 | 0x12 | 0x5B | 0x5C) {
+                return;
+            }
+            let mut modifiers = Modifiers::NONE;
+            if key_down(0x11) {
+                modifiers |= Modifiers::CONTROL;
+            }
+            if key_down(0x12) {
+                modifiers |= Modifiers::ALT;
+            }
+            if key_down(0x10) {
+                modifiers |= Modifiers::SHIFT;
+            }
+            if key_down(0x5B) || key_down(0x5C) {
+                modifiers |= Modifiers::WIN;
+            }
+            let hotkey = Hotkey {
+                modifiers,
+                key: Vk(vk),
+            };
+            if global && !hotkey.is_plausible_global() {
+                st.recording = None;
+                st.toast("全局热键需要带 Ctrl / Alt / Shift / Win");
+            } else {
+                spec::set(&mut st.settings, id, Value::Hotkey(hotkey));
+                st.recording = None;
+            }
+            let _ = InvalidateRect(Some(hwnd), None, false);
+            return;
+        }
+
+        match vk {
+            0x1B => {
+                if st.search_focus || !st.query.is_empty() {
+                    st.search_focus = false;
+                    st.query.clear();
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                } else {
+                    request_close(hwnd);
+                }
+            }
+            // Ctrl+F：跳到搜索
+            0x46 if key_down(0x11) => {
+                st.search_focus = true;
+                let _ = InvalidateRect(Some(hwnd), None, false);
+            }
+            // Ctrl+S：保存
+            0x53 if key_down(0x11) => save(hwnd, st),
+            0x08 => {
+                if st.search_focus && st.query.pop().is_some() {
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                }
+            }
+            0x21 | 0x22 => {
+                let layout = paint::Layout::build(st);
+                let page =
+                    (layout.content.bottom - layout.content.top - px(60.0, st.scale)).max(80);
+                let dir = if vk == 0x21 { -1 } else { 1 };
+                st.scroll = (st.scroll + dir * page).clamp(0, layout.max_scroll);
+                let _ = InvalidateRect(Some(hwnd), None, false);
+            }
+            0x24 | 0x23 => {
+                let layout = paint::Layout::build(st);
+                st.scroll = if vk == 0x24 { 0 } else { layout.max_scroll };
+                let _ = InvalidateRect(Some(hwnd), None, false);
+            }
+            // Ctrl+V：往搜索框里粘中文
+            0x56 if key_down(0x11) && st.search_focus => {
+                if let Some(text) = clipboard_text() {
+                    let trimmed = text.trim();
+                    if !trimmed.is_empty() {
+                        st.query = trimmed.chars().take(40).collect();
+                        let _ = InvalidateRect(Some(hwnd), None, false);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn key_down(vk: i32) -> bool {
+    unsafe { (GetKeyState(vk) as u16 & 0x8000) != 0 }
+}
+
+unsafe fn clipboard_text() -> Option<String> {
+    unsafe {
+        const GMEM_LOCK: u32 = 0x0002;
+        let _ = GMEM_LOCK;
+        OpenClipboard(None).ok()?;
+        let handle = GetClipboardData(CF_UNICODETEXT.0 as u32).ok();
+        let text = handle.and_then(|h| {
+            let ptr = GlobalLock(windows::Win32::Foundation::HGLOBAL(h.0));
+            if ptr.is_null() {
+                return None;
+            }
+            let wide = ptr as *const u16;
+            let mut len = 0usize;
+            while *wide.add(len) != 0 && len < 4096 {
+                len += 1;
+            }
+            let slice = std::slice::from_raw_parts(wide, len);
+            let out = String::from_utf16_lossy(slice);
+            let _ = GlobalUnlock(windows::Win32::Foundation::HGLOBAL(h.0));
+            Some(out)
+        });
+        let _ = CloseClipboard();
+        text
+    }
+}
+
+fn run_action(st: &mut WindowState, action: Action) {
+    match action {
+        Action::OpenDictDir => open_path(&st.runtime.dict_dir),
+        Action::OpenUserDir => open_path(&st.runtime.user_dir),
+        Action::OpenConfig => open_path(&st.path),
+        Action::OpenStats => open_path(&st.runtime.stats_path),
+        Action::RestartEngine => {
+            let ok = srf_ipc::shm::request_shutdown();
+            st.toast(if ok {
+                "已通知引擎退出，下一次按键会自动重启"
+            } else {
+                "引擎当前没在运行，不需要重启"
+            });
+        }
+        Action::ResetFuzzy => {
+            let defaults = Settings::default().engine.fuzzy;
+            spec::set(&mut st.settings, Id::Fuzzy, Value::List(defaults));
+        }
+        Action::ResetCorrection => {
+            let defaults = Settings::default().engine.correction;
+            spec::set(&mut st.settings, Id::Correction, Value::List(defaults));
+        }
+    }
+}
+
+fn open_path(path: &std::path::Path) {
+    let wide: Vec<u16> = path
+        .to_string_lossy()
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    unsafe {
+        ShellExecuteW(
+            None,
+            w!("open"),
+            PCWSTR(wide.as_ptr()),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        );
+    }
+}
+
+unsafe fn request_close(hwnd: HWND) {
+    unsafe {
+        let Some(st) = state_of(hwnd) else {
+            return;
+        };
+        let dirty = spec::dirty_count(&st.settings, &st.saved);
+        if dirty > 0 {
+            let text: Vec<u16> = format!("有 {dirty} 项更改还没保存，确定放弃？")
+                .encode_utf16()
+                .chain(std::iter::once(0))
+                .collect();
+            let answer = MessageBoxW(Some(hwnd), PCWSTR(text.as_ptr()), w!("DLZ-SRF"), MB_YESNO);
+            if answer != windows::Win32::UI::WindowsAndMessaging::IDYES {
+                return;
+            }
+        }
+        let _ = DestroyWindow(hwnd);
+    }
+}
+
+fn save(hwnd: HWND, st: &mut WindowState) {
+    st.settings.sanitize();
+    if st.settings.appearance.enable_blur
+        && st.settings.appearance.mode == srf_config::BackdropMode::Solid
+    {
+        st.settings.appearance.mode = srf_config::BackdropMode::Blur;
+    }
+    match st.settings.save(&st.path) {
+        Ok(()) => {
+            st.saved = st.settings.clone();
+            let restarted = srf_ipc::shm::request_shutdown();
+            apply_autostart(
+                st.settings.app.autostart,
+                st.settings.hotkeys.paste_panel_enabled,
+                st.settings.app.tray_icon,
+            );
+            apply_tray_icon(st.settings.app.tray_icon);
+            st.runtime = spec::Runtime {
+                system_dark: st.runtime.system_dark,
+                ..spec::Runtime::load(&st.settings)
+            };
+            st.toast(if restarted {
+                "已保存，引擎正在重启"
+            } else {
+                "已保存，下一次按键生效"
+            });
+        }
+        Err(err) => {
+            st.toast(format!("保存失败：{err}"));
+        }
+    }
+    unsafe {
+        let _ = InvalidateRect(Some(hwnd), None, false);
+    }
+}
+
+/// 开机自启：在 `HKCU\...\Run` 里放常驻命令（引擎、面板、托盘）。
+///
+/// 只写 HKCU，不需要管理员。引擎常驻（`--idle-exit 0`）意味着开机后第一次切到
+/// 输入法就能立刻出候选，不必等那 1 秒的词库加载。用 `reg.exe` 而不是 Registry
+/// API，是因为这里一年执行两次，省下几十行 unsafe 更划算。
+fn apply_autostart(on: bool, panel: bool, tray: bool) {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    const RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
+    if !on {
+        for name in ["DLZ-SRF", "DLZ-SRF-Panel", "DLZ-SRF-Tray"] {
+            let _ = std::process::Command::new("reg")
+                .args(["delete", RUN_KEY, "/v", name, "/f"])
+                .creation_flags(CREATE_NO_WINDOW)
+                .status();
+        }
+        return;
+    }
+    let exe = srf_exe();
+    let dict = srf_client::dict_for(
+        &Settings::default_path()
+            .parent()
+            .map(PathBuf::from)
+            .unwrap_or_default(),
+    );
+    let value = format!(
+        "\"{}\" serve --dict \"{}\" --idle-exit 0",
+        exe.display(),
+        dict.display()
+    );
+    let _ = std::process::Command::new("reg")
+        .args(["add", RUN_KEY, "/v", "DLZ-SRF", "/t", "REG_SZ", "/d"])
+        .arg(&value)
+        .arg("/f")
+        .creation_flags(CREATE_NO_WINDOW)
+        .status();
+
+    // 粘贴板面板是另一个进程：全局热键只能有一个主人，不能跟着某个宿主进程生死
+    if panel {
+        let panel_value = format!("\"{}\" panel", exe.display());
+        let _ = std::process::Command::new("reg")
+            .args(["add", RUN_KEY, "/v", "DLZ-SRF-Panel", "/t", "REG_SZ", "/d"])
+            .arg(&panel_value)
+            .arg("/f")
+            .creation_flags(CREATE_NO_WINDOW)
+            .status();
+        let _ = std::process::Command::new(&exe)
+            .arg("panel")
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn();
+    } else {
+        let _ = std::process::Command::new("reg")
+            .args(["delete", RUN_KEY, "/v", "DLZ-SRF-Panel", "/f"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .status();
+    }
+
+    // 托盘：跟着「显示托盘图标」走。关掉图标时连自启项一起删，
+    // 否则下次登录又冒出来，等于没关。
+    if tray {
+        let tray_value = format!("\"{}\" tray", exe.display());
+        let _ = std::process::Command::new("reg")
+            .args(["add", RUN_KEY, "/v", "DLZ-SRF-Tray", "/t", "REG_SZ", "/d"])
+            .arg(&tray_value)
+            .arg("/f")
+            .creation_flags(CREATE_NO_WINDOW)
+            .status();
+        let _ = std::process::Command::new(&exe)
+            .arg("tray")
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn();
+    } else {
+        let _ = std::process::Command::new("reg")
+            .args(["delete", RUN_KEY, "/v", "DLZ-SRF-Tray", "/f"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .status();
+    }
+}
+
+/// 立刻生效的托盘图标开关：勾上拉起，取消撤掉。
+fn apply_tray_icon(on: bool) {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    if on {
+        let _ = std::process::Command::new(srf_exe())
+            .arg("tray")
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn();
+    } else {
+        crate::tray::request_close();
+    }
+}
+
+/// 圆角与深浅色：Win11 的圆角自动生效，深色标题栏要靠 DWM 属性。
+///
+/// 客户区整块是我们自己画的，系统标题栏不存在，所以这里只处理窗口边框与
+/// 任务栏预览的配色。属性号在 `windows` 里只有一部分有具名常量，缺的写数值。
+unsafe fn style_caption(hwnd: HWND, dark: bool) {
+    unsafe {
+        const USE_IMMERSIVE_DARK_MODE: i32 = 20;
+        const BORDER_COLOR: i32 = 34;
+        const CAPTION_COLOR: i32 = 35;
+        const TEXT_COLOR: i32 = 36;
+        let set = |attr: i32, value: &i32| {
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWINDOWATTRIBUTE(attr),
+                value as *const i32 as *const core::ffi::c_void,
+                std::mem::size_of::<i32>() as u32,
+            );
+        };
+        let flag = i32::from(dark);
+        set(USE_IMMERSIVE_DARK_MODE, &flag);
+        let pal = if dark {
+            theme::Palette::dark()
+        } else {
+            theme::Palette::light()
+        };
+        let bgr = pal.window.colorref().0 as i32;
+        set(CAPTION_COLOR, &bgr);
+        set(BORDER_COLOR, &bgr);
+        set(TEXT_COLOR, &(pal.txt1.colorref().0 as i32));
+    }
+}
+
+/// 居中到窗口所在显示器的工作区。
+unsafe fn center(hwnd: HWND) {
+    unsafe {
+        let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        let mut info = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        let work = if GetMonitorInfoW(monitor, &mut info).as_bool() {
+            info.rcWork
+        } else {
+            RECT {
+                left: 0,
+                top: 0,
+                right: 1920,
+                bottom: 1080,
+            }
+        };
+        let mut rect = RECT::default();
+        let _ = GetWindowRect(hwnd, &mut rect);
+        let (w, h) = (rect.right - rect.left, rect.bottom - rect.top);
+        let x = work.left + ((work.right - work.left) - w) / 2;
+        let y = work.top + ((work.bottom - work.top) - h) / 2;
+        let _ = SetWindowPos(hwnd, None, x, y, 0, 0, SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hotkey_capture_rejects_bare_letters_for_global() {
+        // 走的是 srf-config 的规则：字母必须有修饰键
+        assert!(
+            !Hotkey {
+                modifiers: Modifiers::NONE,
+                key: Vk(b'F' as u16)
+            }
+            .is_plausible_global()
+        );
+        assert!(
+            Hotkey {
+                modifiers: Modifiers::CONTROL | Modifiers::ALT,
+                key: Vk(b'F' as u16)
+            }
+            .is_plausible_global()
+        );
+    }
+
+    #[test]
+    fn px_scales_from_96_dpi() {
+        assert_eq!(px(1120.0, 1.0), 1120);
+        assert_eq!(px(1120.0, 1.75), 1960);
+    }
+}
