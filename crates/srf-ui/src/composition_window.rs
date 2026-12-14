@@ -14,7 +14,6 @@ use windows::Win32::Graphics::Gdi::{
     GetDC, GetTextExtentPoint32W, HFONT, HGDIOBJ, InvalidateRect, PAINTSTRUCT, ReleaseDC,
     SelectObject, SetBkMode, SetTextColor, SetWindowRgn, TRANSPARENT,
 };
-use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
     CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA,
     GetWindowLongPtrW, MA_NOACTIVATE, RegisterClassW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE,
@@ -23,7 +22,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{Result, w};
 
-use crate::candidate_window::{blend_over, colorref, create_font, system_dark, work_area};
+use crate::candidate_window::{blend_over, colorref, system_dark, work_area};
+use crate::fonts;
 
 /// 拼音条窗口句柄。
 pub struct CompositionWindow {
@@ -79,7 +79,7 @@ impl CompositionWindow {
                 height: 30,
                 corner: 8,
                 font_size: 18,
-                font_family: "Microsoft YaHei UI".encode_utf16().collect(),
+                font_family: fonts::family(fonts::DEFAULT_FAMILY),
                 font: HFONT::default(),
                 font_size_built: 0,
                 font_dirty: true,
@@ -91,6 +91,7 @@ impl CompositionWindow {
                 pos: RECT::default(),
             }));
 
+            // DPI 意识跟随宿主，理由见 `candidate_window.rs` 建窗处那段注释
             let hwnd = CreateWindowExW(
                 WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
                 class,
@@ -126,7 +127,6 @@ impl CompositionWindow {
             st.text.clear();
             st.text.push_str(text);
             st.caret = caret.min(st.text.chars().count());
-            st.corner = appearance.corner_radius.round() as i32;
 
             let dark = system_dark();
             let theme = appearance.theme(dark);
@@ -141,34 +141,38 @@ impl CompositionWindow {
             });
             st.accent = theme.accent;
 
-            let family: Vec<u16> = appearance.font_family.encode_utf16().collect();
+            let family = fonts::family(&appearance.font_family);
             if st.font_family != family {
                 st.font_family = family;
                 st.font_dirty = true;
             }
-            let dpi = GetDpiForWindow(self.hwnd).max(96);
-            let size = (appearance.font_size * dpi as f32 / 96.0).round().max(8.0) as i32;
+            let dpi_scale = crate::dpi::scale(self.hwnd);
+            let size = (appearance.font_size * dpi_scale).round().max(8.0) as i32;
             if st.font_size != size {
                 st.font_size = size;
                 st.font_dirty = true;
             }
+            // 和候选窗同一把尺子：圆角也按 DPI 放大
+            st.corner = (appearance.corner_radius * dpi_scale).round() as i32;
             layout(self.hwnd);
         }
     }
 
-    /// 贴着光标显示。坐标是屏幕物理像素。
+    /// 贴着光标显示。坐标与窗口同处一个坐标空间。
     pub fn show_at(&mut self, caret_x: i32, caret_y: i32, caret_h: i32) {
         unsafe {
             let st = &mut *self.state;
             let work = work_area(caret_x, caret_y);
+            // 拼音条和候选窗用同一把尺子算留白
+            let gap = (4.0 * crate::dpi::scale(self.hwnd)).round() as i32;
             let mut x = caret_x;
-            let mut y = caret_y + caret_h + 4;
+            let mut y = caret_y + caret_h + gap;
             if x + st.width > work.right {
                 x = (work.right - st.width).max(work.left);
             }
             if y + st.height > work.bottom {
                 // 光标在屏幕最下面：拼音条翻到光标上方
-                y = (caret_y - st.height - 4).max(work.top);
+                y = (caret_y - st.height - gap).max(work.top);
             }
             let rect = RECT {
                 left: x,
@@ -231,7 +235,7 @@ unsafe fn layout(hwnd: HWND) {
             if !st.font.is_invalid() {
                 let _ = DeleteObject(HGDIOBJ(st.font.0));
             }
-            st.font = create_font(st.font_size, &st.font_family);
+            st.font = fonts::create(st.font_size, &st.font_family);
             st.font_size_built = st.font_size;
             st.font_dirty = false;
         }
@@ -310,7 +314,7 @@ unsafe fn paint(hwnd: HWND) {
         let _ = DeleteObject(HGDIOBJ(bg.0));
 
         let font = if st.font.is_invalid() || st.font_size_built != st.font_size {
-            create_font(st.font_size, &st.font_family)
+            fonts::create(st.font_size, &st.font_family)
         } else {
             st.font
         };

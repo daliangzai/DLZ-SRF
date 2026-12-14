@@ -22,24 +22,31 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
-    DestroyWindow, DispatchMessageW, GWLP_USERDATA, GetCursorPos, GetMessageW, GetSystemMetrics,
-    GetWindowLongPtrW, HICON, HMENU, ICONINFO, IDI_APPLICATION, LoadIconW, MF_SEPARATOR, MF_STRING,
-    MSG, PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SM_CXSMICON,
-    SW_RESTORE, SetForegroundWindow, SetWindowLongPtrW, ShowWindow, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
-    TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, WM_DESTROY, WM_LBUTTONUP,
-    WM_NULL, WM_RBUTTONUP, WNDCLASSW, WS_EX_TOOLWINDOW, WS_POPUP,
+    DestroyWindow, DispatchMessageW, FindWindowW, GWLP_USERDATA, GetCursorPos, GetMessageW,
+    GetSystemMetrics, GetWindowLongPtrW, HICON, HMENU, ICONINFO, IDI_APPLICATION, KillTimer,
+    LoadIconW, MF_SEPARATOR, MF_STRING, MSG, PostMessageW, PostQuitMessage, RegisterClassW,
+    RegisterWindowMessageW, SM_CXSMICON, SetForegroundWindow, SetTimer, SetWindowLongPtrW,
+    TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu,
+    TranslateMessage, WM_CLOSE, WM_DESTROY, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WM_TIMER,
+    WNDCLASSW, WS_EX_TOOLWINDOW, WS_POPUP,
 };
 use windows::core::{PCWSTR, Result, w};
 
+use srf_config::Settings;
 use srf_config::color::Color;
 
-use crate::candidate_window::{colorref, create_font};
+use crate::candidate_window::colorref;
+use crate::fonts;
 
 /// 托盘给窗口发的回调消息。`WM_APP + 1` 之上是应用自留区。
 const WM_TRAY: u32 = 0x8001;
 const ID_SETTINGS: usize = 1;
 const ID_EXIT: usize = 2;
 const ICON_ID: u32 = 1;
+/// 配置轮询。设置界面保存时会直接给托盘发 `WM_CLOSE`，这个定时器是兜底：
+/// 手改 `config.toml` 或从别的机器同步过来配置时也能跟着关掉。
+const TIMER_ID: usize = 1;
+const POLL_MS: u32 = 2000;
 
 struct TrayState {
     icon: HICON,
@@ -85,7 +92,16 @@ pub fn run() -> Result<()> {
             taskbar_created: RegisterWindowMessageW(w!("TaskbarCreated")),
         }));
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, state as isize);
+        // 配置里关掉了托盘图标：连图标都不加，直接退出。TIP 那边也会先读配置，
+        // 不会再把这个进程拉起来。
+        if !tray_icon_enabled() {
+            crate::panel::log_line("配置关闭了托盘图标，托盘不启动");
+            let _ = DestroyWindow(hwnd);
+            return Ok(());
+        }
         add_icon(hwnd, (*state).icon);
+        // 兜底轮询：设置界面保存时会直接发 WM_CLOSE，这里管手改配置的情况
+        let _ = SetTimer(Some(hwnd), TIMER_ID, POLL_MS, None);
 
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
@@ -116,6 +132,19 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 if matches!(event, WM_LBUTTONUP | WM_RBUTTONUP) {
                     show_menu(hwnd);
                 }
+                LRESULT(0)
+            }
+            WM_TIMER if wparam.0 == TIMER_ID => {
+                // 手改配置把托盘关掉时，这里让图标自己退场
+                if !tray_icon_enabled() {
+                    crate::panel::log_line("配置关闭了托盘图标，撤掉");
+                    let _ = KillTimer(Some(hwnd), TIMER_ID);
+                    quit(hwnd);
+                }
+                LRESULT(0)
+            }
+            WM_CLOSE => {
+                let _ = DestroyWindow(hwnd);
                 LRESULT(0)
             }
             // 窗口没了图标还留在通知区里，鼠标移上去 Explorer 会去找一个不存在的 hwnd
@@ -186,15 +215,27 @@ unsafe fn build_menu() -> Option<HMENU> {
 
 /// 打开设置窗口。已经开着一份就把它顶到前面，不再开第二个。
 fn open_settings() {
-    if let Some(hwnd) = crate::settings_window::existing() {
-        unsafe {
-            let _ = ShowWindow(hwnd, SW_RESTORE);
-            let _ = SetForegroundWindow(hwnd);
+    crate::settings_window::open();
+}
+
+/// 通知正在跑的托盘进程撤图标并退出。设置界面取消「显示托盘图标」时调用。
+pub fn request_close() {
+    unsafe {
+        if let Ok(hwnd) = FindWindowW(w!("DLZSRF.Tray"), PCWSTR::null()) {
+            if !hwnd.is_invalid() {
+                let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+            }
         }
-        return;
     }
-    let exe = std::env::current_exe().unwrap_or_else(|_| std::path::PathBuf::from("srf.exe"));
-    srf_client::spawn_detached(&exe, "settings");
+}
+
+/// 配置里是否还要托盘图标。读不到配置时返回 `true`：宁可多一个图标，
+/// 也别因为一次读盘失败把用户唯一的设置入口弄丢。
+fn tray_icon_enabled() -> bool {
+    match Settings::load_or_create(&Settings::default_path()) {
+        Ok(s) => s.app.tray_icon,
+        Err(_) => true,
+    }
 }
 
 unsafe fn quit(hwnd: HWND) {
@@ -277,8 +318,9 @@ unsafe fn make_icon_inner() -> Option<HICON> {
         FillRect(dc, &full, bg);
         let _ = DeleteObject(HGDIOBJ(bg.0));
 
-        let family: Vec<u16> = "Microsoft YaHei UI".encode_utf16().collect();
-        let font = create_font((size as f32 * 0.72).round() as i32, &family);
+        let family: Vec<u16> = fonts::family(fonts::DEFAULT_FAMILY);
+        let font =
+            fonts::create_weighted((size as f32 * 0.72).round() as i32, &family, fonts::NORMAL);
         let old_font = SelectObject(dc, HGDIOBJ(font.0));
         SetBkMode(dc, TRANSPARENT);
         SetTextColor(dc, colorref(Color::rgb(255, 255, 255)));

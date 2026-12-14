@@ -175,8 +175,10 @@ impl TextService {
         // 提前把引擎拉起来，等用户真正开始打字时词库已经读完
         let engine = self.state.borrow().engine.clone();
         engine.ensure();
-        // 托盘是设置界面唯一的常规入口，跟着输入法一起起一份（单实例锁挡重复）
-        engine.ensure_tray();
+        // 托盘是设置界面的常规入口，跟着输入法一起起一份（单实例锁挡重复）。
+        // 配置里关掉了图标就不拉——设置入口改成右键候选窗。
+        let tray_icon = self.state.borrow().settings.app.tray_icon;
+        engine.ensure_tray(tray_icon);
         Ok(())
     }
 

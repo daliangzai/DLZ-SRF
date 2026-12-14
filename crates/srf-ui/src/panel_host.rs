@@ -12,6 +12,9 @@ use std::path::PathBuf;
 use srf_client::EngineHandle;
 use srf_config::{Appearance, Settings};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::UI::HiDpi::{
+    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
+};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     HOT_KEY_MODIFIERS, MOD_NOREPEAT, RegisterHotKey, UnregisterHotKey,
 };
@@ -37,6 +40,10 @@ struct HostState {
 /// 常驻。返回只可能是致命错误（建窗失败）。
 pub fn run(install_dir: PathBuf) -> Result<()> {
     unsafe {
+        // 面板是独立进程，可以按显示器声明 DPI 意识：不然 150% 缩放下窗口
+        // 会被系统整块位图拉伸，字发虚，和候选窗的清晰度对不上
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+
         let instance = windows::Win32::System::LibraryLoader::GetModuleHandleW(None)?;
         let class = w!("DLZSRF.PanelHost");
         let wc = WNDCLASSW {

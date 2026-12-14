@@ -17,23 +17,29 @@ use srf_config::color::Color;
 use std::sync::{Mutex, OnceLock};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BeginPaint, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS,
-    CreateCompatibleDC, CreateDIBSection, CreateFontW, CreateRoundRectRgn, CreateSolidBrush,
-    DEFAULT_CHARSET, DEFAULT_PITCH, DIB_RGB_COLORS, DeleteDC, DeleteObject, DrawTextW, EndPaint,
-    FF_DONTCARE, FW_NORMAL, FillRect, GetDC, GetMonitorInfoW, GetTextExtentPoint32W, HDC, HFONT,
-    HGDIOBJ, InvalidateRect, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
-    OUT_DEFAULT_PRECIS, PAINTSTRUCT, ReleaseDC, SelectObject, SetBkMode, SetTextColor,
-    SetWindowRgn, TRANSPARENT,
+    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BeginPaint, CreateCompatibleDC, CreateDIBSection,
+    CreateRoundRectRgn, CreateSolidBrush, DIB_RGB_COLORS, DeleteDC, DeleteObject, DrawTextW,
+    EndPaint, FillRect, GetDC, GetMonitorInfoW, GetTextExtentPoint32W, HDC, HFONT, HGDIOBJ,
+    InvalidateRect, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint, PAINTSTRUCT,
+    ReleaseDC, SelectObject, SetBkMode, SetTextColor, SetWindowRgn, TRANSPARENT,
 };
-use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA,
-    GetWindowLongPtrW, HTCLIENT, MA_NOACTIVATE, RegisterClassW, SW_HIDE, SW_SHOWNOACTIVATE,
-    SWP_NOACTIVATE, SWP_NOZORDER, SetWindowLongPtrW, SetWindowPos, ShowWindow, WM_ERASEBKGND,
-    WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCHITTEST, WM_PAINT, WM_PRINTCLIENT,
-    WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    AppendMenuW, CS_HREDRAW, CS_VREDRAW, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
+    DestroyMenu, DestroyWindow, GWLP_USERDATA, GetCursorPos, GetWindowLongPtrW, HMENU, HTCLIENT,
+    MA_NOACTIVATE, MB_ICONINFORMATION, MF_SEPARATOR, MF_STRING, MessageBoxW, PostMessageW,
+    RegisterClassW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOZORDER, SetWindowLongPtrW,
+    SetWindowPos, ShowWindow, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, WM_ERASEBKGND,
+    WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCHITTEST, WM_NULL, WM_PAINT, WM_PRINTCLIENT,
+    WM_RBUTTONUP, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows::core::{PCWSTR, Result, w};
+
+use crate::fonts;
+
+/// 右键菜单项。
+const ID_MENU_SETTINGS: usize = 1;
+const ID_MENU_ABOUT: usize = 2;
+const ID_MENU_HIDE_TRAY: usize = 3;
 
 /// 点击候选的回调。参数是候选在当前页里的下标（0 起）。
 type PickHandler = fn(usize);
@@ -79,8 +85,7 @@ struct WindowState {
     bg: Color,
     fg: Color,
     accent: Color,
-    /// 当前光标在屏幕上的高度，翻到光标上方时要用
-    caret_h: i32,
+
     /// 窗口此刻是否可见，避免每次都 ShowWindow
     visible: bool,
     /// 圆角区域是按什么尺寸建的，尺寸没变就不重建
@@ -126,14 +131,14 @@ impl CandidateWindow {
                 height: 40,
                 corner: 10,
                 font_size: 18,
-                font_family: "Microsoft YaHei UI".encode_utf16().collect(),
+                font_family: fonts::family(fonts::DEFAULT_FAMILY),
                 font: HFONT::default(),
                 font_size_built: 0,
                 font_dirty: true,
                 bg: Color::rgba(28, 28, 30, 1.0),
                 fg: Color::rgb(236, 236, 241),
                 accent: Color::rgb(10, 132, 255),
-                caret_h: 0,
+
                 visible: false,
                 rgn_size: (0, 0),
                 pos: RECT::default(),
@@ -144,6 +149,11 @@ impl CandidateWindow {
                 tint: Color::rgba(28, 28, 30, 0.9),
             }));
 
+            // DPI 意识**跟随宿主**：宿主感知 DPI 时窗口也感知（字清、坐标就是
+            // 物理像素）；宿主不感知时窗口也不感知（字被系统拉伸、略糊，但位置
+            // 和尺寸都对）。不要在这里偷偷把线程切成「每显示器感知」——窗口和
+            // 线程落在两个坐标空间里，SetWindowPos 会被系统再缩放一次，候选窗
+            // 跑到离光标 1.75 倍远的地方去。
             let hwnd = CreateWindowExW(
                 WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
                 class,
@@ -269,7 +279,6 @@ impl CandidateWindow {
                 st.hint.clear();
                 st.hint.push_str(hint);
             }
-            st.corner = appearance.corner_radius.round() as i32;
             // 系统深浅色查一次注册表，别在两个键之间反复查
             let dark = system_dark();
             let theme = appearance.theme(dark);
@@ -291,13 +300,15 @@ impl CandidateWindow {
                 }
             });
             st.accent = theme.accent;
-            let family: Vec<u16> = appearance.font_family.encode_utf16().collect();
+            let family = fonts::family(&appearance.font_family);
             if st.font_family != family {
                 st.font_family = family;
                 st.font_dirty = true;
             }
-            let dpi = GetDpiForWindow(self.hwnd).max(96);
-            let size = (appearance.font_size * dpi as f32 / 96.0).round().max(8.0) as i32;
+            let dpi_scale = crate::dpi::scale(self.hwnd);
+            // 圆角也要跟着 DPI 走，否则 175% 下 10px 圆角看起来像直角
+            st.corner = (appearance.corner_radius * dpi_scale).round() as i32;
+            let size = (appearance.font_size * dpi_scale).round().max(8.0) as i32;
             if st.font_size != size {
                 st.font_size = size;
                 st.font_dirty = true;
@@ -306,16 +317,16 @@ impl CandidateWindow {
             // 半径按 DPI 换算成物理像素——抓屏抓的是物理像素。
             st.blur_wanted =
                 appearance.effective_mode(false) != BackdropMode::Solid && st.blur_allowed;
-            st.blur_radius = (appearance.blur_radius * dpi as f32 / 96.0)
-                .round()
-                .max(0.0) as i32;
+            st.blur_radius = (appearance.blur_radius * dpi_scale).round().max(0.0) as i32;
             layout(self.hwnd);
         }
     }
 
-    /// 显示在光标下方。坐标是屏幕物理像素。
+    /// 显示在光标下方。坐标与窗口同处一个坐标空间。
     pub fn show_at(&mut self, caret_x: i32, caret_y: i32, caret_h: i32) {
-        self.show_below(caret_x, caret_y, caret_h, 6);
+        // 留白跟着 DPI 走：175% 下固定 6 像素只有 3 个逻辑像素，候选框会贴着光标
+        let gap = (6.0 * crate::dpi::scale(self.hwnd)).round() as i32;
+        self.show_below(caret_x, caret_y, caret_h, gap);
     }
 
     /// 同 `show_at`，但可以指定离光标多远。
@@ -324,7 +335,6 @@ impl CandidateWindow {
     pub fn show_below(&mut self, caret_x: i32, caret_y: i32, caret_h: i32, gap: i32) {
         unsafe {
             let st = &mut *self.state;
-            st.caret_h = caret_h;
             let mut x = caret_x;
             let mut y = caret_y + caret_h + gap;
             // 贴右边就左移，贴底就翻到光标上方。边界按**光标所在那块屏幕**算：
@@ -334,7 +344,9 @@ impl CandidateWindow {
                 x = (work.right - st.width).max(work.left);
             }
             if y + st.height > work.bottom {
-                y = (caret_y - st.height - 4).max(work.top);
+                // 翻到光标上方，同样留一道缩放后的缝
+                let above = (4.0 * crate::dpi::scale(self.hwnd)).round() as i32;
+                y = (caret_y - st.height - above).max(work.top);
             }
             let rect = RECT {
                 left: x,
@@ -435,7 +447,7 @@ unsafe fn layout(hwnd: HWND) {
             if !st.font.is_invalid() {
                 let _ = DeleteObject(HGDIOBJ(st.font.0));
             }
-            st.font = create_font(st.font_size, &st.font_family);
+            st.font = fonts::create(st.font_size, &st.font_family);
             st.font_size_built = st.font_size;
             st.font_dirty = false;
         }
@@ -547,6 +559,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 }
                 LRESULT(0)
             }
+            // 右键：设置界面还开得出来的两条路之一（另一条是托盘图标）。
+            // 用户把托盘图标藏了以后，这里是唯一入口，所以菜单必须一直可用。
+            WM_RBUTTONUP => {
+                show_context_menu(hwnd);
+                LRESULT(0)
+            }
             WM_MOUSEMOVE | WM_NCHITTEST => LRESULT(HTCLIENT as isize),
             // 离屏渲染：截图工具、任务栏预览、以及本仓库的排版自检都会走这条。
             // 少了它这些工具只能拿到一片空白，看图验排版就没法做。
@@ -565,6 +583,103 @@ unsafe fn paint(hwnd: HWND) {
         let hdc = BeginPaint(hwnd, &mut ps);
         paint_to(hwnd, hdc);
         let _ = EndPaint(hwnd, &ps);
+    }
+}
+
+/// 候选窗右键菜单。
+///
+/// 三项：设置、隐藏托盘图标、关于。候选窗是输入法唯一「常驻可见」的界面，
+/// 菜单越短越不会误点；翻页、选词这些高频操作都在键盘上。
+unsafe fn show_context_menu(hwnd: HWND) {
+    unsafe {
+        let Some(menu) = build_context_menu(tray_icon_visible()) else {
+            return;
+        };
+
+        let mut pt = POINT::default();
+        let _ = GetCursorPos(&mut pt);
+        // 不设前台窗口，点菜单外面不会自动收起。候选窗是 NOACTIVATE 的，
+        // 抢前台会打断正在打字的窗口，所以宁可接受这个小毛病。
+        let cmd = TrackPopupMenu(
+            menu,
+            TPM_RETURNCMD | TPM_RIGHTBUTTON,
+            pt.x,
+            pt.y,
+            None,
+            hwnd,
+            None,
+        );
+        let _ = DestroyMenu(menu);
+        // 不补这条空消息，下一次右键要连点两下才弹得出来
+        let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
+
+        match cmd.0 as usize {
+            ID_MENU_SETTINGS => crate::settings_window::open(),
+            ID_MENU_HIDE_TRAY => hide_tray_icon(),
+            ID_MENU_ABOUT => show_about(hwnd),
+            _ => {}
+        }
+    }
+}
+
+/// 拼出右键菜单。抽成单独的函数是为了能在自检里数菜单项：
+/// `TrackPopupMenu` 会阻塞到用户选完，自动化测不了，但「该有的项在不在」
+/// 可以在它之前验证。
+///
+/// `show_tray` 为假时不再出现「隐藏托盘图标」：已经藏了还提供「隐藏」是废话。
+unsafe fn build_context_menu(show_tray: bool) -> Option<HMENU> {
+    unsafe {
+        let menu = CreatePopupMenu().ok()?;
+        let _ = AppendMenuW(menu, MF_STRING, ID_MENU_SETTINGS, w!("设置(&S)..."));
+        // 托盘图标只负责「打开设置」这一件事。这里给一条就地关掉的路，
+        // 免得为了一件小事再进一趟设置窗。
+        if show_tray {
+            let _ = AppendMenuW(menu, MF_STRING, ID_MENU_HIDE_TRAY, w!("隐藏托盘图标(&T)"));
+        }
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+        let _ = AppendMenuW(menu, MF_STRING, ID_MENU_ABOUT, w!("关于 DLZ-SRF(&A)..."));
+        Some(menu)
+    }
+}
+/// 配置里「显示托盘图标」是否还开着。读不到配置时当作开着：多一个入口
+/// 总比让用户找不到设置强。
+fn tray_icon_visible() -> bool {
+    srf_config::Settings::load_or_create(&srf_config::Settings::default_path())
+        .map(|s| s.app.tray_icon)
+        .unwrap_or(true)
+}
+
+/// 就地关掉托盘图标：改配置 + 让托盘进程撤图标退出。
+///
+/// 只动 `app.tray_icon` 这一个字段，其余配置原样写回。设置窗开着的话它
+/// 下次保存会覆盖这一项，属于可接受的边界——两个入口同时动同一份配置本来
+/// 就少见，而且都是「用户刚点的」。
+fn hide_tray_icon() {
+    let path = srf_config::Settings::default_path();
+    if let Ok(mut settings) = srf_config::Settings::load_or_create(&path) {
+        settings.app.tray_icon = false;
+        if let Err(err) = settings.save(&path) {
+            tracing::warn!("隐藏托盘图标时写配置失败：{err}");
+            return;
+        }
+    }
+    crate::tray::request_close();
+}
+
+unsafe fn show_about(hwnd: HWND) {
+    unsafe {
+        let text = format!(
+            "DLZ-SRF 中文输入法 {}\n\n托盘图标被隐藏时，右键候选窗就能回到设置。\n配置文件：{}",
+            env!("CARGO_PKG_VERSION"),
+            srf_config::Settings::default_path().display()
+        );
+        let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+        MessageBoxW(
+            Some(hwnd),
+            PCWSTR(wide.as_ptr()),
+            w!("关于 DLZ-SRF"),
+            MB_ICONINFORMATION,
+        );
     }
 }
 
@@ -603,7 +718,7 @@ unsafe fn paint_to(hwnd: HWND, hdc: HDC) {
         }
 
         let font = if st.font.is_invalid() || st.font_size_built != st.font_size {
-            create_font(st.font_size, &st.font_family)
+            fonts::create(st.font_size, &st.font_family)
         } else {
             st.font
         };
@@ -672,27 +787,6 @@ unsafe fn state_of(hwnd: HWND) -> *mut WindowState {
     unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut WindowState }
 }
 
-pub(crate) unsafe fn create_font(size: i32, family: &[u16]) -> HFONT {
-    unsafe {
-        CreateFontW(
-            -size,
-            0,
-            0,
-            0,
-            FW_NORMAL.0 as i32,
-            0,
-            0,
-            0,
-            DEFAULT_CHARSET,
-            OUT_DEFAULT_PRECIS,
-            CLIP_DEFAULT_PRECIS,
-            CLEARTYPE_QUALITY,
-            DEFAULT_PITCH.0 as u32 | FF_DONTCARE.0 as u32,
-            PCWSTR(family.as_ptr()),
-        )
-    }
-}
-
 pub(crate) fn colorref(c: Color) -> COLORREF {
     COLORREF((c.r as u32) | ((c.g as u32) << 8) | ((c.b as u32) << 16))
 }
@@ -749,5 +843,40 @@ fn read_system_dark() -> bool {
         .is_ok();
         let _ = RegCloseKey(key);
         ok && u32::from_le_bytes(data) == 0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::UI::WindowsAndMessaging::{GetMenuItemCount, GetMenuItemID};
+
+    /// 把菜单读成「命令 ID 序列」，分隔符记作 -1。
+    unsafe fn ids(menu: HMENU) -> Vec<i32> {
+        unsafe {
+            let n = GetMenuItemCount(Some(menu));
+            (0..n).map(|i| GetMenuItemID(menu, i) as i32).collect()
+        }
+    }
+
+    #[test]
+    fn menu_has_settings_and_about_always() {
+        let menu = unsafe { build_context_menu(false) }.expect("建菜单");
+        let items = unsafe { ids(menu) };
+        let _ = unsafe { DestroyMenu(menu) };
+        assert!(items.contains(&(ID_MENU_SETTINGS as i32)), "{items:?}");
+        assert!(items.contains(&(ID_MENU_ABOUT as i32)), "{items:?}");
+        assert!(
+            !items.contains(&(ID_MENU_HIDE_TRAY as i32)),
+            "托盘已经藏了还提供「隐藏」是废话: {items:?}"
+        );
+    }
+
+    #[test]
+    fn menu_offers_hiding_the_tray_only_when_it_is_visible() {
+        let menu = unsafe { build_context_menu(true) }.expect("建菜单");
+        let items = unsafe { ids(menu) };
+        let _ = unsafe { DestroyMenu(menu) };
+        assert!(items.contains(&(ID_MENU_HIDE_TRAY as i32)), "{items:?}");
     }
 }

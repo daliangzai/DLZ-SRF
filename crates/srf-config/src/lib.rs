@@ -429,6 +429,11 @@ impl Default for Hotkeys {
 #[serde(default)]
 pub struct App {
     pub autostart: bool,
+    /// 通知区托盘图标。
+    ///
+    /// 关掉之后设置界面还有入口：右键候选窗 →「设置」。这个开关是给
+    /// 通知区洁癖准备的——图标本身只干「打开设置」这一件事。
+    pub tray_icon: bool,
     /// 日志级别，直接喂给 `RUST_LOG`。
     pub log_level: String,
     /// 拒绝注入的进程名，如游戏与密码框。空表示不加限制。
@@ -439,6 +444,7 @@ impl Default for App {
     fn default() -> Self {
         Self {
             autostart: false,
+            tray_icon: true,
             log_level: "info".into(),
             blocklist: Vec::new(),
         }

@@ -19,7 +19,7 @@
 | 中文模式末尾原样英文候选 | `lib.rs` `candidates()` |
 | Shift 单击切中英文、全角/半角、Shift+Space | `srf-tip/src/state.rs` |
 | 候选窗（GDI）、光标跟随、点击上屏、方向键高亮 | `srf-ui/src/candidate_window.rs` |
-| 通知区托盘图标（右键「设置」/「退出」）| `srf-ui/src/tray.rs`、`srf-cli` `tray` |
+| 通知区托盘图标（右键「设置」/「退出」，可在设置里关掉）| `srf-ui/src/tray.rs`、`srf-cli` `tray` |
 | 拼音与候选分窗显示（拼音走独立小窗，拿不到光标时退回同窗）| `srf-ui/src/composition_window.rs`、`srf-tip` `state.rs` |
 | 候选窗背景模糊（抓屏 + 三遍盒式模糊，跟着不透明度走）| `srf-ui/src/backdrop.rs`，设置界面「背景模糊」「模糊半径」|
 | 候选横排 / 竖排（竖排一行一词，点整行都选中）| `srf-ui/src/candidate_window.rs` `layout()`，`examples/candidates.rs` 可单独预览 |
@@ -29,6 +29,9 @@
 | 输入统计（每日字数、上屏次数、打字速度）| `crates/srf-stats`，`srf-cli` `serve` 收 `Op::Stats`，`srf stats` 查看 |
 | 粘贴板输入面板（全局热键，游戏用）| `srf-ui/src/panel.rs`、`panel_host.rs` |
 | 设置界面（页码、模糊、纠错、学习、标点、全角、语言模型、外观、自启、统计开关等）| `srf-ui/src/settings_window.rs` |
+| 隐藏托盘图标 + 右键候选窗菜单（「设置」「隐藏托盘图标」「关于」）| `settings_window.rs` `ID_TRAY`、`candidate_window.rs` `show_context_menu()` |
+| 全产品一套字体（候选窗、拼音条、面板、设置窗、托盘同族同色）| `srf-ui/src/fonts.rs`，各窗口统一走 `fonts::create()` |
+| 高分屏适配（按窗口 DPI 意识决定缩放比，175% 下字与圆角不再缩水或撑爆）| `srf-ui/src/dpi.rs` `scale()`；设置窗 `WM_DPICHANGED` 重建控件 |
 | 开机自启（引擎、面板、托盘三条 Run 项）| `settings_window.rs` |
 | 配置热更新、引擎自动拉起、闲置自退 | `srf-client`、`srf-cli` `serve` |
 | 安装/卸载脚本、TIP DLL 指纹命名 | `scripts/install.ps1`、`crates/srf-cli/src/install.rs` |
@@ -67,7 +70,7 @@
 | 32 位 TIP | 只构建并注册了 x64；i686 目标能编但安装脚本没装 |
 | IMM32 应用兼容 | 明确不做：优先级是先能打字，IMM32 只影响极老应用 |
 | uiAccess 签名 | 明确不做：不签名的代价是部分提权窗口里候选窗不能跟随 |
-| 每显示器 DPI 细化 | 现在跟随光标位置，混合 DPI 多屏下字号切换还可以更细 |
+| 每显示器 DPI 细化 | 候选窗已按所在屏的缩放比渲染（`dpi.rs` `scale()`）；拖到另一块缩放不同的屏时，要等下一次按键才重排字号，不会在拖动过程中实时跟 |
 | 游戏面板热键的界面配置 | 热键已在 `config.toml` 可改，设置界面没暴露这一项 |
 | 用户词库/学习数据的导出与合并 | `learning.txt` 只有读写，没有导出、合并、清空入口 |
 
@@ -76,7 +79,8 @@
 1. **把「开关骗人」的项补上或删掉** — 已完成（2026-12）。设置界面里每一个勾选框
    现在都真的接进了行为：模糊音、纠错、词频学习、中文标点、全角、语言模型、
    中英混输、时间感知排序、跟随系统深浅色、背景模糊、模糊半径、不透明度、圆角、
-   字体字号、每页候选数、页码、横排/竖排、分窗显示、开机自启、输入统计。
+   字体字号、每页候选数、页码、横排/竖排、分窗显示、开机自启、输入统计、
+   显示托盘图标、自造词。
    剩下的配置字段（云、细胞词库、应用感知、本地重排、候选槽、自动造词）没有在
    设置界面暴露，见上表的「半成品」——用户看不到就不算骗人。
 2. **搜狗个人词库导入**：手感迁移收益最大的一块，但成本最高（私有编码）。

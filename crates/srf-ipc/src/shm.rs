@@ -356,6 +356,11 @@ impl InstanceGuard {
     /// 按用途取锁。引擎与粘贴板面板各用一把，互不影响。
     pub fn try_acquire_named(role: &str) -> Option<Self> {
         let name = wide(&format!("{}.{role}", namespace()));
+        // `CreateMutexW` 只在「已经存在」时把 last error 设成 `ERROR_ALREADY_EXISTS`，
+        // 新建成功时**不动**它。不先清零，这个进程里更早某次失败调用留下的
+        // 183 就会被当成「已有一份在跑」，于是 `srf tray`、`srf settings`
+        // 静默退出，用户看到的是「点了没反应」。必须先 SetLastError(0)。
+        unsafe { SetLastError(ERROR_SUCCESS) };
         let mutex = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
         if mutex.is_null() {
             return None;
@@ -401,6 +406,8 @@ const WAIT_OBJECT_0: u32 = 0;
 const PROCESS_SYNCHRONIZE: u32 = 0x0010_0000;
 /// `CreateMutexW` 报告「同名对象已存在」的错误码。
 const ERROR_ALREADY_EXISTS: u32 = 183;
+/// `SetLastError` 的清零值。用 `ERROR_SUCCESS` 这个名字，调用处读起来才不像魔法数。
+const ERROR_SUCCESS: u32 = 0;
 
 #[link(name = "kernel32")]
 unsafe extern "system" {
@@ -435,6 +442,7 @@ unsafe extern "system" {
     fn CreateMutexW(attributes: *const std::ffi::c_void, owner: i32, name: *const u16) -> HANDLE;
     fn OpenProcess(access: u32, inherit: i32, pid: u32) -> HANDLE;
     fn GetLastError() -> u32;
+    fn SetLastError(code: u32);
 }
 
 fn create_event(name: &str, manual: bool, initial: bool) -> io::Result<HANDLE> {
@@ -625,5 +633,28 @@ mod tests {
         let name = wide(r"Local\DLZSRF.v1.nonexistent.map");
         let h = unsafe { OpenFileMappingW(FILE_MAP_ALL_ACCESS, 0, name.as_ptr()) };
         assert!(h.is_null(), "不存在的映射必须返回 NULL");
+    }
+
+    #[test]
+    fn stale_last_error_does_not_block_first_instance() {
+        // 进程里更早某次失败调用把 last error 留在 183 时，第一次取锁仍然要成功。
+        // 这一条曾经让 `srf tray` / `srf settings` 静默退出：点了没反应，
+        // 日志里也没有报错。
+        unsafe { SetLastError(ERROR_ALREADY_EXISTS) };
+        let first = InstanceGuard::try_acquire_named("last_error_probe");
+        assert!(first.is_some(), "last error 残留不该挡住第一次取锁");
+
+        // 真的第二份要挡住
+        assert!(
+            InstanceGuard::try_acquire_named("last_error_probe").is_none(),
+            "同时只允许一份"
+        );
+
+        // 放掉之后又能取到，说明锁是跟着句柄走的
+        drop(first);
+        assert!(
+            InstanceGuard::try_acquire_named("last_error_probe").is_some(),
+            "释放后要能重新取锁"
+        );
     }
 }

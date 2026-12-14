@@ -3,6 +3,8 @@
 pub mod backdrop;
 pub mod candidate_window;
 pub mod composition_window;
+pub mod dpi;
+pub mod fonts;
 pub mod keys;
 pub mod panel;
 pub mod panel_host;

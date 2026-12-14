@@ -23,7 +23,6 @@ use windows::Win32::Graphics::Gdi::{
     MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint, PAINTSTRUCT, ReleaseDC, SelectObject,
     SetBkMode, SetTextColor, SetWindowRgn, TRANSPARENT,
 };
-use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     SetFocus, VK_BACK, VK_ESCAPE, VK_RETURN, VK_SPACE,
 };
@@ -35,7 +34,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{Result, w};
 
-use crate::candidate_window::{blend_over, colorref, create_font, system_dark};
+use crate::candidate_window::{blend_over, colorref, system_dark};
+use crate::fonts;
 use crate::keys;
 
 /// 关窗回调。参数是被复制到剪贴板的文字（为空表示取消）。
@@ -146,7 +146,7 @@ impl PastePanel {
                 corner: 12,
                 font_size: 20,
                 small_size: 13,
-                font_family: "Microsoft YaHei UI".encode_utf16().collect(),
+                font_family: fonts::family(fonts::DEFAULT_FAMILY),
                 text_top: 0,
                 row_gap: 0,
                 hint_y: 0,
@@ -201,6 +201,12 @@ impl PastePanel {
             st.session = Session::new(page_size);
             st.committed.clear();
             st.pending_close.clear();
+            // 两遍排版：第一遍按窗口当前所在屏的 DPI 算字号，`place` 把窗口挪到
+            // 鼠标那块屏之后，再按新 DPI 重算一次。多屏缩放不同时，只做一遍会
+            // 让面板在副屏上字大一圈或小一圈。
+            apply_theme(self.hwnd, st, appearance);
+            layout(self.hwnd);
+            place(self.hwnd);
             apply_theme(self.hwnd, st, appearance);
             layout(self.hwnd);
             place(self.hwnd);
@@ -240,35 +246,35 @@ impl Drop for PastePanel {
     }
 }
 
-unsafe fn apply_theme(hwnd: HWND, st: &mut PanelState, appearance: &Appearance) {
-    unsafe {
-        let dark = system_dark();
-        let theme = appearance.theme(dark);
-        st.bg = blend_over(
-            appearance.background(dark),
-            if theme.is_dark() { 18 } else { 246 },
-        );
-        st.fg = theme.foreground.unwrap_or_else(|| {
-            if theme.is_dark() {
-                Color::rgb(236, 236, 241)
-            } else {
-                Color::rgb(28, 28, 30)
-            }
-        });
-        st.dim = mix(st.fg, st.bg, 0.45);
-        st.accent = theme.accent;
-        st.corner = appearance.corner_radius.round() as i32;
-
-        let family: Vec<u16> = appearance.font_family.encode_utf16().collect();
-        if st.font_family != family {
-            st.font_family = family;
-            st.font_key = (0, 0);
+fn apply_theme(hwnd: HWND, st: &mut PanelState, appearance: &Appearance) {
+    let dark = system_dark();
+    let theme = appearance.theme(dark);
+    st.bg = blend_over(
+        appearance.background(dark),
+        if theme.is_dark() { 18 } else { 246 },
+    );
+    st.fg = theme.foreground.unwrap_or_else(|| {
+        if theme.is_dark() {
+            Color::rgb(236, 236, 241)
+        } else {
+            Color::rgb(28, 28, 30)
         }
-        let dpi = GetDpiForWindow(hwnd).max(96);
-        let size = (appearance.font_size * dpi as f32 / 96.0).round().max(10.0) as i32;
-        st.font_size = size;
-        st.small_size = (size as f32 * 0.62).round().max(9.0) as i32;
+    });
+    st.dim = mix(st.fg, st.bg, 0.45);
+    st.accent = theme.accent;
+
+    let dpi_scale = crate::dpi::scale(hwnd);
+    // 圆角和候选窗同一把尺子：不按 DPI 放大，150% 下就成了直角
+    st.corner = (appearance.corner_radius * dpi_scale).round() as i32;
+
+    let family = fonts::family(&appearance.font_family);
+    if st.font_family != family {
+        st.font_family = family;
+        st.font_key = (0, 0);
     }
+    let size = (appearance.font_size * dpi_scale).round().max(10.0) as i32;
+    st.font_size = size;
+    st.small_size = (size as f32 * 0.62).round().max(9.0) as i32;
 }
 
 /// 重新量字、定尺寸。
@@ -287,8 +293,8 @@ unsafe fn layout(hwnd: HWND) {
             if !st.small_font.is_invalid() {
                 let _ = windows::Win32::Graphics::Gdi::DeleteObject(HGDIOBJ(st.small_font.0));
             }
-            st.font = create_font(st.font_size, &st.font_family);
-            st.small_font = create_font(st.small_size, &st.font_family);
+            st.font = fonts::create(st.font_size, &st.font_family);
+            st.small_font = fonts::create(st.small_size, &st.font_family);
             st.font_key = key;
         }
 

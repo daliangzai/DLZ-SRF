@@ -171,9 +171,13 @@ impl EngineHandle {
 
     /// 保证托盘图标在通知区里。TIP 每次激活调一次。
     ///
-    /// 托盘是设置界面唯一的常规入口，不能等用户手动敲命令；它常驻、跟引擎独立，
-    /// 引擎闲置自退也不会把图标带走。
-    pub fn ensure_tray(&self) {
+    /// 托盘是设置界面的常规入口，不能等用户手动敲命令；它常驻、跟引擎独立，
+    /// 引擎闲置自退也不会把图标带走。`enabled` 来自配置的「显示托盘图标」：
+    /// 关掉后设置入口改成右键候选窗，TIP 不该偷偷把它拉回来。
+    pub fn ensure_tray(&self, enabled: bool) {
+        if !enabled {
+            return;
+        }
         let dir = self.0.borrow().dir.clone();
         ensure_tray(&dir);
     }

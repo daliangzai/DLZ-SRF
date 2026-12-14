@@ -14,6 +14,16 @@ use windows::Win32::UI::WindowsAndMessaging::{
 fn main() {
     let vertical = std::env::args().any(|a| a == "--vertical");
     let with_stripes = std::env::args().any(|a| a == "--blur" || a == "--no-blur");
+    // `--aware` 把本进程切成每显示器感知，模拟 Chrome / Sublime 这类宿主。
+    // 不加时进程是不感知 DPI 的（Rust 二进制默认没有清单），模拟老程序。
+    // 两条路的缩放比完全不同，排版和坐标都要各验一遍。
+    if std::env::args().any(|a| a == "--aware") {
+        unsafe {
+            let _ = windows::Win32::UI::HiDpi::SetProcessDpiAwarenessContext(
+                windows::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+            );
+        }
+    }
     // 先把彩虹底纹铺好、让它画上去，再建候选窗。
     // 反过来（先显示候选再摆底纹）模糊层抓的是「底纹还不存在」的那一帧，
     // 截出来就是一片纯色——这正是快照式模糊唯一的坑，测试顺序要绕开它。
@@ -96,11 +106,14 @@ fn main() {
     unsafe {
         let mut rc = windows::Win32::Foundation::RECT::default();
         let _ = windows::Win32::UI::WindowsAndMessaging::GetWindowRect(win.hwnd(), &mut rc);
-        let dpi = windows::Win32::UI::HiDpi::GetDpiForWindow(win.hwnd());
+        let scale = srf_ui::dpi::scale(win.hwnd());
+        let awareness = srf_ui::dpi::awareness(win.hwnd()).0;
         println!(
-            "窗口 {}x{} dpi={dpi}",
+            "窗口 {}x{} at {},{} scale={scale:.2} awareness={awareness}",
             rc.right - rc.left,
-            rc.bottom - rc.top
+            rc.bottom - rc.top,
+            rc.left,
+            rc.top
         );
     }
 

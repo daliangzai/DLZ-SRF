@@ -749,11 +749,13 @@ impl TipState {
             self.settings.ui.horizontal,
             &appearance,
         );
-        // 分窗显示时拼音条占住光标正下方，候选要再往下让一个拼音条的高度
+        // 分窗显示时拼音条占住光标正下方，候选要再往下让一个拼音条的高度。
+        // 两者之间那道缝按缩放比放大：拼音条的高度已经是缩放后的像素了。
+        let seam = (10.0 * srf_ui::dpi::scale(win.hwnd())).round() as i32;
         let gap = if self.split_active {
-            self.comp_window.as_ref().map(|w| w.height()).unwrap_or(0) + 10
+            self.comp_window.as_ref().map(|w| w.height()).unwrap_or(0) + seam
         } else {
-            6
+            seam
         };
         match self.caret {
             Some((x, y, h)) => {
