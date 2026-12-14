@@ -164,6 +164,27 @@ enum DictAction {
         #[arg(long, default_value = "data/lexicon.txt")]
         dict: PathBuf,
     },
+    /// 往用户词库加一个词（词库不够时随手补，重启引擎后生效）
+    Add {
+        /// 要加的词，例如「控制器」
+        word: String,
+        /// 音节，空格分隔（`kong zhi qi`）。省略时按主词库里的单字读音自动注音；
+        /// 遇到多音字会报出所有读音让你自己挑
+        syllables: Vec<String>,
+        /// 权重，越大越靠前
+        #[arg(long, default_value_t = 1_000_000.0)]
+        weight: f32,
+        /// 主词库，自动注音时要用
+        #[arg(long, default_value = "data/lexicon.txt")]
+        dict: PathBuf,
+    },
+    /// 列出用户词库里的词
+    List,
+    /// 从用户词库删掉一个词
+    Rm {
+        /// 要删的词
+        word: String,
+    },
 }
 
 fn main() -> Result<()> {
@@ -188,6 +209,14 @@ fn main() -> Result<()> {
                 !drop_non_cjk,
             ),
             DictAction::Stats { dict } => dict_stats(&dict),
+            DictAction::Add {
+                word,
+                syllables,
+                weight,
+                dict,
+            } => dict_add(&word, &syllables, weight, &dict),
+            DictAction::List => dict_list(),
+            DictAction::Rm { word } => dict_rm(&word),
         },
         Command::Type {
             input,
@@ -439,6 +468,159 @@ fn dict_stats(dict: &Path) -> Result<()> {
     Ok(())
 }
 
+/// 用户词库路径。主词库是安装时的只读快照，补词一律落在这里。
+fn user_words_path() -> std::path::PathBuf {
+    load_settings().dict.user_dir.join("words.txt")
+}
+
+fn dict_add(word: &str, syllables: &[String], weight: f32, dict: &Path) -> Result<()> {
+    let word = word.trim();
+    if word.is_empty() {
+        anyhow::bail!("词不能为空");
+    }
+    let chars: Vec<char> = word.chars().collect();
+    let settings = load_settings();
+    let table = SyllableTable::with_correction(
+        &settings.engine.fuzzy_pairs(),
+        &settings.engine.correction_pairs(),
+    );
+
+    let syls: Vec<String> = if syllables.is_empty() {
+        // 自动注音：主词库对每个字都有单字词条，直接查它的读音。
+        // 一个字有多个读音时不猜，把选项摆出来让用户决定——猜错的词
+        // 永远打不出来，还会静默占着一条索引。
+        let mut lex = Lexicon::new();
+        lex.load_file(dict, &table)
+            .with_context(|| format!("读取主词库 {} 失败", dict.display()))?;
+        let mut out = Vec::with_capacity(chars.len());
+        for ch in &chars {
+            let readings = lex.char_readings(*ch, &table);
+            match readings.len() {
+                0 => {
+                    anyhow::bail!("词库不认识「{ch}」，请手动给出音节：srf dict add {word} <音节…>")
+                }
+                1 => out.push(readings[0].clone()),
+                _ => anyhow::bail!(
+                    "「{ch}」有多个读音：{}。请手动给出音节：srf dict add {word} <音节…>",
+                    readings.join(" / ")
+                ),
+            }
+        }
+        out
+    } else {
+        syllables.to_vec()
+    };
+
+    if syls.len() != chars.len() {
+        anyhow::bail!(
+            "音节数 {} 和字数 {} 不一致：{}",
+            syls.len(),
+            chars.len(),
+            syls.join(" ")
+        );
+    }
+    for s in &syls {
+        if table.lookup(s).is_none() {
+            anyhow::bail!("`{s}` 不是合法音节");
+        }
+    }
+
+    let path = user_words_path();
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)
+            .with_context(|| format!("创建用户目录 {} 失败", dir.display()))?;
+    }
+    let old = std::fs::read_to_string(&path).unwrap_or_default();
+    // 同一个词只留最新一条：改权重或改注音都走这一条路
+    let mut lines: Vec<String> = old
+        .lines()
+        .filter(|line| !line.trim().is_empty() && !line.starts_with('#'))
+        .filter(|line| line.split('\t').next().unwrap_or("").trim() != word)
+        .map(str::to_string)
+        .collect();
+    lines.push(format!("{word}\t{}\t{weight:.0}", syls.join(" ")));
+    let mut text =
+        String::from("# DLZ-SRF 用户词库：srf dict add / rm 维护，引擎每次启动都会叠在主词库上\n");
+    for line in &lines {
+        text.push_str(line);
+        text.push('\n');
+    }
+    std::fs::write(&path, text).with_context(|| format!("写入 {} 失败", path.display()))?;
+
+    println!("已加入：{word} → {}", syls.join(" "));
+    println!("文件：{}", path.display());
+    if srf_ipc::shm::request_shutdown() {
+        println!("已通知正在运行的引擎退出，下一次按键会用新词库重新加载");
+    } else {
+        println!("引擎当前没在运行，下次打字时自然会读到");
+    }
+    Ok(())
+}
+
+fn dict_list() -> Result<()> {
+    let path = user_words_path();
+    let text = match std::fs::read_to_string(&path) {
+        Ok(t) => t,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            println!("用户词库还是空的：{}", path.display());
+            println!("用法：srf dict add 控制器 kong zhi qi");
+            return Ok(());
+        }
+        Err(err) => return Err(err).with_context(|| format!("读取 {} 失败", path.display())),
+    };
+    let mut count = 0;
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let cols: Vec<&str> = line.split('\t').collect();
+        if cols.len() < 2 {
+            continue;
+        }
+        count += 1;
+        println!(
+            "{:<16} {:<28} {}",
+            cols[0],
+            cols[1],
+            cols.get(2).unwrap_or(&"")
+        );
+    }
+    println!("\n{count} 条，文件：{}", path.display());
+    Ok(())
+}
+
+fn dict_rm(word: &str) -> Result<()> {
+    let word = word.trim();
+    let path = user_words_path();
+    let text = match std::fs::read_to_string(&path) {
+        Ok(t) => t,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            anyhow::bail!("用户词库还是空的：{}", path.display())
+        }
+        Err(err) => return Err(err).with_context(|| format!("读取 {} 失败", path.display())),
+    };
+    let mut kept = 0;
+    let mut out = String::new();
+    for line in text.lines() {
+        let is_empty = line.trim().is_empty();
+        let same = line.split('\t').next().unwrap_or("").trim() == word;
+        if is_empty || line.starts_with('#') || !same {
+            out.push_str(line);
+            out.push('\n');
+            if !is_empty && !line.starts_with('#') {
+                kept += 1;
+            }
+        }
+    }
+    std::fs::write(&path, out).with_context(|| format!("写入 {} 失败", path.display()))?;
+    println!("已删除：{word}（剩余 {kept} 条）");
+    if srf_ipc::shm::request_shutdown() {
+        println!("已通知正在运行的引擎退出，下一次按键会用新词库重新加载");
+    }
+    Ok(())
+}
+
 fn type_input(
     input: &str,
     dict: &Path,
@@ -463,9 +645,15 @@ fn type_input(
     let (added, _) = lex
         .load_file(dict, &table)
         .with_context(|| format!("读取词库 {} 失败", dict.display()))?;
+    // 试打也要带上用户词库，否则刚加的词用 `srf type` 验证不出来
+    let user_words = load_settings().dict.user_dir.join("words.txt");
+    let user_added = lex
+        .load_user_file(&user_words, &table)
+        .map(|(n, _)| n)
+        .unwrap_or(0);
     let load_time = started.elapsed();
     if verbose {
-        eprintln!("词库 {added} 条，加载 {load_time:.0?}");
+        eprintln!("词库 {added} 条 + 用户词 {user_added} 条，加载 {load_time:.0?}");
     }
 
     let mut engine = Engine::new(
@@ -615,6 +803,25 @@ fn serve(dict: &Path, idle_exit: u64, max_requests: u64) -> Result<()> {
     let (added, skipped) = lex
         .load_file(dict, &table)
         .with_context(|| format!("读取词库 {} 失败", dict.display()))?;
+    // 用户词库：`srf dict add` 写的那一份，叠在主词库上面。
+    // 装好的主词库是只读快照，补词不该动它。
+    let user_words = settings.dict.user_dir.join("words.txt");
+    let user_added = match lex.load_user_file(&user_words, &table) {
+        Ok((n, bad)) => {
+            if bad > 0 {
+                emit!("用户词库有 {bad} 行读不出来（音节不合法或格式不对）");
+            }
+            n
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => 0,
+        Err(err) => {
+            emit!("用户词库读不出来（{err}），按空处理");
+            0
+        }
+    };
+    if user_added > 0 {
+        emit!("用户词库 {user_added} 条（{}）", user_words.display());
+    }
 
     let learning = match Learning::load(&learn_path) {
         Ok(l) => l,

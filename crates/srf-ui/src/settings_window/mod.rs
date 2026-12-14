@@ -45,11 +45,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, FindWindowW, GWLP_USERDATA, GetMessageW, GetWindowLongPtrW, GetWindowRect,
     HTCLIENT, IDC_ARROW, IsZoomed, KillTimer, LoadCursorW, MB_YESNO, MSG, MessageBoxW,
     PostQuitMessage, RegisterClassW, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL,
-    SWP_NOACTIVATE, SWP_NOZORDER, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos,
-    ShowWindow, TranslateMessage, WINDOW_STYLE, WM_CHAR, WM_CLOSE, WM_CREATE, WM_DESTROY,
-    WM_DPICHANGED, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST, WM_PAINT, WM_PRINTCLIENT, WM_SIZE, WM_TIMER,
-    WNDCLASSW, WS_EX_APPWINDOW, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU,
+    SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow, SetTimer, SetWindowLongPtrW,
+    SetWindowPos, ShowWindow, TranslateMessage, WINDOW_STYLE, WM_CHAR, WM_CLOSE, WM_CREATE,
+    WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST, WM_PAINT, WM_PRINTCLIENT, WM_SIZE,
+    WM_TIMER, WNDCLASSW, WS_EX_APPWINDOW, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU,
     WS_THICKFRAME,
 };
 use windows::core::{PCWSTR, Result, w};
@@ -86,6 +86,10 @@ pub const WM_TEST_SEARCH: u32 = 0x8000 + 0x55;
 /// 自检：展开某个下拉列表（`wparam` = `Id` 的序号）。
 #[cfg(debug_assertions)]
 pub const WM_TEST_SELECT: u32 = 0x8000 + 0x56;
+
+/// 自检：把悬停状态钉到客户区某一点。
+#[cfg(debug_assertions)]
+pub const WM_TEST_HOVER: u32 = 0x8000 + 0x57;
 
 /// 自检：下拉列表是不是开着。
 #[cfg(debug_assertions)]
@@ -637,6 +641,21 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                             toggle_select(hwnd, st, id, anchor);
                         }
                     }
+                }
+                LRESULT(0)
+            }
+            #[cfg(debug_assertions)]
+            WM_TEST_HOVER => {
+                // `wparam` = 客户区 x，`lparam` = 客户区 y：把 hover 钉到该点上。
+                // 真鼠标一移开，`TrackMouseEvent` 就会补一个 leave 把 hover 清掉，
+                // 截图核对悬停样式只能从这里进。
+                if let Some(st) = state_of(hwnd) {
+                    let pt = POINT {
+                        x: wparam.0 as i32,
+                        y: lparam.0 as i32,
+                    };
+                    st.hover = paint::Layout::build(st).hit(pt);
+                    let _ = InvalidateRect(Some(hwnd), None, false);
                 }
                 LRESULT(0)
             }
@@ -1298,7 +1317,18 @@ unsafe fn center(hwnd: HWND) {
         let (w, h) = (rect.right - rect.left, rect.bottom - rect.top);
         let x = work.left + ((work.right - work.left) - w) / 2;
         let y = work.top + ((work.bottom - work.top) - h) / 2;
-        let _ = SetWindowPos(hwnd, None, x, y, 0, 0, SWP_NOZORDER | SWP_NOACTIVATE);
+        // 必须带 `SWP_NOSIZE`：不带的话这里的 0×0 会把窗口缩没，
+        // 再被 WM_GETMINMAXINFO 的最小尺寸夹成 900×600（正好是最小尺寸，
+        // 一度被误读成「DPI 算错了」）。
+        let _ = SetWindowPos(
+            hwnd,
+            None,
+            x,
+            y,
+            0,
+            0,
+            SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOSIZE,
+        );
     }
 }
 

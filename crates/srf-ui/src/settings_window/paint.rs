@@ -11,10 +11,10 @@ use windows::Win32::Foundation::{POINT, RECT, SIZE};
 use windows::Win32::Graphics::Gdi::HDC;
 use windows::Win32::Graphics::Gdi::{
     BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreatePen, CreateRoundRectRgn,
-    CreateSolidBrush, DeleteDC, DeleteObject, Ellipse, GetTextExtentPoint32W, GetTextMetricsW,
-    HFONT, HGDIOBJ, IntersectClipRect, LineTo, MoveToEx, PS_SOLID, ReleaseDC, RestoreDC, RoundRect,
-    SRCCOPY, SaveDC, SelectClipRgn, SelectObject, SetBkMode, SetTextColor, TEXTMETRICW,
-    TRANSPARENT, TextOutW,
+    CreateSolidBrush, DeleteDC, DeleteObject, Ellipse, ExtSelectClipRgn, GetTextExtentPoint32W,
+    GetTextMetricsW, HFONT, HGDIOBJ, IntersectClipRect, LineTo, MoveToEx, PS_SOLID, RGN_AND,
+    ReleaseDC, RestoreDC, RoundRect, SRCCOPY, SaveDC, SelectObject, SetBkMode, SetTextColor,
+    TEXTMETRICW, TRANSPARENT, TextOutW,
 };
 use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
 
@@ -189,26 +189,32 @@ impl Layout {
         };
 
         // ---- 标题栏：品牌 + 搜索 + 主题按钮 + 三个系统按钮 ----
-        let cap_w = p(46.0);
+        // 三个系统按钮做成 34×34 的圆角按钮，彼此留 4px 缝、右侧留 12px，
+        // 垂直居中。标题栏整条同一个底色，按钮只在悬停时浮出一块圆角色块：
+        // 贴着边框通到顶的大色块在深色主题下会切出两条细边，看着像没画背景。
+        let btn = p(34.0);
+        let gap = p(4.0);
+        let btn_top = (p(TITLE_H) - btn) / 2;
         let close = RECT {
-            left: w - cap_w,
-            top: 0,
-            right: w,
-            bottom: p(TITLE_H),
+            left: w - p(12.0) - btn,
+            top: btn_top,
+            right: w - p(12.0),
+            bottom: btn_top + btn,
         };
         let maximize = RECT {
-            left: close.left - cap_w,
+            left: close.left - gap - btn,
+            right: close.left - gap,
             ..close
         };
         let minimize = RECT {
-            left: maximize.left - cap_w,
+            left: maximize.left - gap - btn,
+            right: maximize.left - gap,
             ..close
         };
         let theme_btn = RECT {
-            left: minimize.left - p(42.0),
-            top: p(9.0),
-            right: minimize.left - p(10.0),
-            bottom: p(TITLE_H) - p(9.0),
+            left: minimize.left - p(14.0) - btn,
+            right: minimize.left - p(14.0),
+            ..close
         };
         let search = RECT {
             left: p(196.0),
@@ -1202,6 +1208,10 @@ impl<'a> Painter<'a> {
     }
 
     /// 裁到卡片圆角内，返回需要 `RestoreDC` 的层级。
+    ///
+    /// 必须用 `ExtSelectClipRgn` + `RGN_AND` 与已有裁剪区求交。`SelectClipRgn`
+    /// 是**替换**当前裁剪区：在内容区里每画一行都把「内容区」裁掉换成一个卡片矩形，
+    /// 滚动后行就画到标题栏上去了，看起来像标题栏没有背景、文字互相压着。
     unsafe fn clip_card(&self, card: &RECT, radius: i32) -> i32 {
         unsafe {
             let saved = SaveDC(self.hdc);
@@ -1213,7 +1223,7 @@ impl<'a> Painter<'a> {
                 radius.max(1) * 2,
                 radius.max(1) * 2,
             );
-            let _ = SelectClipRgn(self.hdc, Some(rgn));
+            let _ = ExtSelectClipRgn(self.hdc, Some(rgn), RGN_AND);
             let _ = DeleteObject(HGDIOBJ(rgn.0));
             saved
         }
@@ -1391,8 +1401,9 @@ unsafe fn draw_title(pt: &Painter, st: &WindowState, l: &Layout) {
             let Some(rect) = rect else { continue };
             let hovered = st.hover == Some(hit);
             if hovered {
-                pt.fill(
+                pt.round(
                     &rect,
+                    pt.p(8.0),
                     if hit == Hit::Close {
                         pal.danger
                     } else {
@@ -1402,6 +1413,8 @@ unsafe fn draw_title(pt: &Painter, st: &WindowState, l: &Layout) {
             }
             let glyph = if hovered && hit == Hit::Close {
                 Rgb(255, 255, 255)
+            } else if hovered {
+                pal.txt1
             } else {
                 pal.txt2
             };
@@ -1446,7 +1459,7 @@ unsafe fn draw_logo(pt: &Painter, r: RECT, text: &str, font: HFONT, bg: Rgb) {
             radius * 2,
             radius * 2,
         );
-        let _ = SelectClipRgn(pt.hdc, Some(rgn));
+        let _ = ExtSelectClipRgn(pt.hdc, Some(rgn), RGN_AND);
         let _ = DeleteObject(HGDIOBJ(rgn.0));
         for i in 0..h {
             let t = i as f32 / h as f32;
@@ -2513,11 +2526,16 @@ unsafe fn draw_preview(pt: &Painter, st: &WindowState, row: &RowBox) {
         let item_gap = pt.p(10.0);
         let slot_gap = item_gap * 2;
         let num_w = pt.text_width("8", small) + pt.p(6.0);
-        let mut total = pt.text_width(comp, comp_font) + pt.p(16.0);
-        for w in words {
-            total += num_w + pt.text_width(w, font) + slot_gap;
-        }
-        total += pt.text_width("1/3 ›", small) + pt.p(10.0);
+        // 宽度一次算清：每个槽位的实际占位与下面绘制走同一份 `slots`，
+        // 结尾再把左右留白与页码算进去。分两处估算时，页码那一段会被切掉半截。
+        let slots: Vec<i32> = words
+            .iter()
+            .map(|w| num_w + pt.text_width(w, font) + slot_gap)
+            .collect();
+        let comp_w = pt.text_width(comp, comp_font);
+        let page_text = "1/3 ›";
+        let page_w = pt.text_width(page_text, small);
+        let total = pad + comp_w + pt.p(8.0) + pt.p(8.0) + slots.iter().sum::<i32>() + page_w + pad;
         let bar_h = size + pt.p(16.0);
         let bar_w = total.min(stage.right - stage.left - pt.p(48.0));
         let bar = RECT {
@@ -2556,8 +2574,7 @@ unsafe fn draw_preview(pt: &Painter, st: &WindowState, row: &RowBox) {
         );
         x += pt.p(8.0);
         for (i, word) in words.iter().enumerate() {
-            let w = pt.text_width(word, font);
-            let slot = num_w + w + slot_gap;
+            let slot = slots[i];
             if i == 0 {
                 pt.round(
                     &RECT {
@@ -2588,7 +2605,7 @@ unsafe fn draw_preview(pt: &Painter, st: &WindowState, row: &RowBox) {
             );
             x += slot;
         }
-        pt.text("1/3 ›", x, cy - pt.line_height(small) / 2, small, sub);
+        pt.text(page_text, x, cy - pt.line_height(small) / 2, small, sub);
         let _ = RestoreDC(pt.hdc, saved);
         let _ = RestoreDC(pt.hdc, saved_stage);
 

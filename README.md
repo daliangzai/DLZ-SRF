@@ -9,7 +9,8 @@
 | --- | --- |
 | 410+ 音节表、DAG 切分、模糊音等价类 | 完成 |
 | 拼音智能纠错（打反/连按/邻键/漏字/规则表）| 完成（可开关）|
-| 55 万词条词库（Rime 词表导入）| 完成 |
+| 85 万词条词库（Rime 词表导入：base + 8105 + ext + tencent）| 完成 |
+| 用户词库 `srf dict add/rm/list`（补词不动主词库）| 完成 |
 | 波束搜索排序、bigram、用户学习 | 完成 |
 | 词级语言模型（Rime octagram `.gram`）| 完成（39 MB，整句搭配）|
 | 逐字组词：段落候选 + 拼音内光标 + 音节分隔显示 | 完成 |
@@ -121,12 +122,25 @@ abort 一次会带崩宿主。
 搜狗系统词库是私有熵编码，逐版本漂移，逆向不划算。手感由两件事决定：哪些词存在、
 词之间怎么排。所以词表用公开语料重建——[rime-ice](https://github.com/iDvel/rime-ice)
 的 `base.dict.yaml`（54 万词，带语料频次）出词，`8105.dict.yaml`（通用规范汉字表）
-出单字，`others.dict.yaml` 补多音字和口语词。转换由 `srf dict import` 完成，
+出单字，`others.dict.yaml` 补多音字和口语词，`ext.dict.yaml` 与 `tencent.dict.yaml`
+补三四字术语和专有名词（三份合起来 85 万条）。转换由 `srf dict import` 完成，
 源文件与产物都随本机生成，不入库；版本锁在脚本里。
 
 ```powershell
 .\scripts\build-lexicon.ps1
 ```
+
+主词库是安装时的只读快照，补词不用重建它。遇到词库里没有的词，直接加进用户词库
+（`user\words.txt`，格式与主词库一致，引擎启动时叠加上去）：
+
+```powershell
+srf dict add 算力池            # 省略音节时按单字读音自动注音
+srf dict add 长大 zhang da     # 多音字会报出所有读音，让你自己指定
+srf dict list                  # 看加过什么
+srf dict rm 算力池             # 删掉
+```
+
+加完会自动通知正在运行的引擎退出，下一次按键用新词库重新加载。
 
 搜狗那边提供的是**手感校准**而不是词表：个人词库、个人 bigram、模糊音/纠错/标点表。
 规则文件已经能解析。个人词库和二元模型的容器头都已识别，但载荷是私有熵编码

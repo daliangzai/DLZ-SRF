@@ -14,6 +14,9 @@ pub enum Key {
     /// 字母、数字以外的可见字符只可能是分隔符，统一按字符传
     Char(char),
     Backspace,
+    /// Delete：删插入点后面那个字符。组字中改拼音用得上——
+    /// 光标挪到中间后按 Delete 删右半边，和编辑普通文本一致。
+    Delete,
     /// 空格：选第一个候选
     Space,
     /// 回车：上屏原始字母
@@ -203,6 +206,7 @@ impl Session {
         match key {
             Key::Char(c) => self.insert_char(c, source),
             Key::Backspace => self.backspace(source),
+            Key::Delete => self.delete_forward(source),
             Key::Space => self.select_index(self.highlight, source),
             Key::Digit(n) if (1..=9).contains(&n) => {
                 // 数字键必须真的选中了候选才上屏，否则它就是一个普通的数字
@@ -371,6 +375,28 @@ impl Session {
             self.caret -= 1;
             self.input.remove(self.caret);
         }
+        if self.input.is_empty() {
+            self.candidates.clear();
+            self.page = 0;
+            return Outcome::Cancelled;
+        }
+        self.refresh(source);
+        Outcome::Updated
+    }
+
+    /// 删插入点后面那个字符。组字中改拼音用得上：光标挪到中间后按
+    /// Delete 删右半边，和编辑普通文本一致。
+    ///
+    /// 光标已经在末尾时吞掉按键——放给应用就会把文档里光标后那个字删掉，
+    /// 而用户此刻明显是在改拼音。
+    fn delete_forward(&mut self, source: &mut dyn CandidateSource) -> Outcome {
+        if self.input.is_empty() {
+            return Outcome::PassThrough;
+        }
+        if self.caret >= self.input.len() {
+            return Outcome::Updated;
+        }
+        self.input.remove(self.caret);
         if self.input.is_empty() {
             self.candidates.clear();
             self.page = 0;
@@ -671,6 +697,37 @@ mod tests {
         assert_eq!(sess.handle(Key::Backspace, &mut eng), Outcome::Cancelled);
         assert!(!sess.is_active());
         assert!(sess.candidates().is_empty());
+    }
+
+    #[test]
+    fn delete_removes_the_letter_after_the_caret() {
+        let mut eng = engine();
+        let mut sess = Session::new(9);
+        type_str("nihao", &mut sess, &mut eng);
+        // 光标挪到中间：删的是右边那个字母
+        assert_eq!(sess.handle(Key::Left, &mut eng), Outcome::Updated);
+        assert_eq!(sess.handle(Key::Left, &mut eng), Outcome::Updated);
+        assert_eq!(sess.input(), "nihao");
+        assert_eq!(sess.handle(Key::Delete, &mut eng), Outcome::Updated);
+        assert_eq!(sess.input(), "nihao".replace('a', ""));
+        // 删到空就取消组字：每次删完把光标往回挪一位，Delete 才会继续往后吃
+        for _ in 0..4 {
+            let _ = sess.handle(Key::Delete, &mut eng);
+            let _ = sess.handle(Key::Left, &mut eng);
+        }
+        assert!(!sess.is_active(), "删空后应退出组字：{:?}", sess.input());
+    }
+
+    #[test]
+    fn delete_at_the_end_is_swallowed() {
+        // 光标在末尾时按 Delete：组字区里没东西可删，但绝不能漏给应用，
+        // 否则文档里光标后面那个字会被吃掉
+        let mut eng = engine();
+        let mut sess = Session::new(9);
+        type_str("ni", &mut sess, &mut eng);
+        assert_eq!(sess.handle(Key::Delete, &mut eng), Outcome::Updated);
+        assert_eq!(sess.input(), "ni");
+        assert!(sess.is_active());
     }
 
     #[test]

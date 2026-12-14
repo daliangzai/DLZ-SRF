@@ -126,7 +126,7 @@ fn main() {
         unsafe {
             use srf_ui::settings_window::spec::Id;
             use srf_ui::settings_window::{
-                WM_TEST_PANE, WM_TEST_SEARCH, WM_TEST_SELECT, WM_TEST_SET,
+                WM_TEST_HOVER, WM_TEST_PANE, WM_TEST_SEARCH, WM_TEST_SELECT, WM_TEST_SET,
             };
             SendMessageW(f.hwnd, WM_TEST_SET, Id::FollowTheme.index(), 0);
             SendMessageW(f.hwnd, WM_TEST_SET, Id::ManualTheme.index(), dark as isize);
@@ -181,6 +181,15 @@ fn main() {
                         SendMessageW(f.hwnd, 0x020A, wparam, 0);
                     }
                 }
+            }
+            if let Ok(spec) = std::env::var("SRF_SHOT_HOVER") {
+                // 把悬停状态钉到某个命中区上：标题栏三个按钮的 hover 底色
+                // 只有真的移动鼠标才会出现，截图核对时用这个代替人手。
+                let (x, y) = spec.split_once(',').unwrap_or(("0", "0"));
+                let (x, y): (usize, usize) =
+                    (x.trim().parse().unwrap_or(0), y.trim().parse().unwrap_or(0));
+                SendMessageW(f.hwnd, WM_TEST_HOVER, x, y as isize);
+                println!("悬停在 {x},{y}");
             }
             if let Ok(spec) = std::env::var("SRF_SHOT_CLICK") {
                 // 用真实鼠标消息点一下下拉列表里的第 N 项：验证「点选 → 值变化 → 收起」

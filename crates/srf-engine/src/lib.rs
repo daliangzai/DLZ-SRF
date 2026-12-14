@@ -568,7 +568,12 @@ impl Engine {
             // 简拼与混拼都走索引：导入时为每个多字词建了「全拼前缀 + 首字母后缀」的
             // 全部变体，查询是一次哈希。`nh` → 女孩、`zg` → 这个、
             // `zhongg` → 中国、`beijdx` → 北京大学 都从这里出。
-            let extra = self.index_candidates(&normalized, !lattice.complete, limit);
+            //
+            // 「一个音节都切不出来」= 纯简拼。`kzq` 的 `k` 不是音节，整串只能按
+            // 首字母查；之前这里一律按混拼查，纯简拼全部落空，`nh`、`zg`、`kzq`
+            // 只能看到原样字母。
+            let pure_initials = lattice.prefix_len == 0;
+            let extra = self.index_candidates(&normalized, pure_initials, limit);
             merge_unique(&mut out, extra, limit);
         }
         if out.is_empty() && !lattice.complete && !lattice.separator_beyond_prefix() {
@@ -741,22 +746,18 @@ impl Engine {
     /// 扣完之后，只要有全拼切法，它就一定排在这些候选前面——「能打全就打全」
     /// 是搜狗手感的底线。
     ///
-    /// `partial` 表示输入末尾还有半个音节（`zheg` 的 `g`）。这时纯简拼索引是错的：
-    /// `zheg` 会被当成 `zh e g` 的首字母串，命中「找活儿干」（zhao huo **e**r gan）
-    /// 这种八竿子打不着的词；而混拼索引恰好是对的——「zhe」+「g」开头的第二个音节，
-    /// 命中「这个」「这股」「遮盖」。所以半个音节只查混拼。
-    fn index_candidates(&self, input: &str, partial: bool, limit: usize) -> Vec<Candidate> {
-        let ids = if partial {
-            self.lexicon.by_mixed(input)
+    /// `pure_initials` 区分两种缩写形态，判据是「整串能不能切出一个完整音节」：
+    ///
+    /// - `nh`、`kzq`、`bjdx` 一个音节都切不出来（`k` 本身不是音节），每个字母都是
+    ///   某个音节的首字母，只能查首字母串索引。
+    /// - `zheg`、`kongzq` 开头就是完整音节，末尾挂着半个音节。这时查首字母串是错的：
+    ///   `zheg` 会被当成 `zh e g` 的首字母串，命中「找活儿干」这种八竿子打不着的词；
+    ///   混拼索引恰好是对的——「zhe」+「g」开头的第二个音节，命中「这个」「这股」。
+    fn index_candidates(&self, input: &str, pure_initials: bool, limit: usize) -> Vec<Candidate> {
+        let ids = if pure_initials {
+            self.lexicon.by_initials(input)
         } else {
-            let ids = self.lexicon.by_initials(input);
-            if ids.is_empty() {
-                self.lexicon.by_mixed(input)
-            } else {
-                // 纯简拼命中就不再查混拼：`nh` 既是「女孩」的首字母串，
-                // 也可能是「你哈」这种混拼，前者才是用户要的
-                ids
-            }
+            self.lexicon.by_mixed(input)
         };
         if ids.is_empty() {
             return Vec::new();
@@ -1373,6 +1374,35 @@ mod tests {
             c.iter().any(|x| x.text == "你好"),
             "应把尾部 h 展开成音节给出「你好」: {c:?}"
         );
+    }
+
+    #[test]
+    fn pure_initials_hit_the_initials_index() {
+        // 全简拼：一个音节都切不出来时，每个字母都是某个音节的首字母。
+        // 这里曾经一律按混拼索引查，于是 `nh`、`zg`、`kzq` 全部落空，
+        // 候选里只剩原样字母。
+        let table = SyllableTable::new(&[]);
+        let mut lex = Lexicon::new();
+        lex.insert("控制器", &["kong", "zhi", "qi"], 235_835.0, &table);
+        lex.insert("控制权", &["kong", "zhi", "quan"], 51_395.0, &table);
+        lex.insert("女孩", &["nv", "hai"], 500_470.0, &table);
+        lex.insert("这个", &["zhe", "ge"], 503_750.0, &table);
+        let eng = Engine::new(
+            table,
+            lex,
+            Bigram::new(),
+            Learning::new(),
+            EngineConfig::default(),
+        );
+
+        for (input, want) in [("kzq", "控制器"), ("nh", "女孩"), ("zg", "这个")] {
+            let c = eng.candidates(input, 9);
+            assert_eq!(
+                c.first().map(|x| x.text.as_str()),
+                Some(want),
+                "`{input}` 的首选应是「{want}」: {c:?}"
+            );
+        }
     }
 
     #[test]

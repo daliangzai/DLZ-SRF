@@ -114,6 +114,28 @@ impl Lexicon {
         })
     }
 
+    /// 这个字在词库里所有的读音，按音节名返回（去重、按音节表顺序）。
+    ///
+    /// `srf dict add` 靠它把用户手输的词自动注音：单读音的字直接填，
+    /// 多读音（长 zhang/chang、行 xing/hang）就报出来让用户自己指定。
+    ///
+    /// 只扫音节表（411 个）而不是整张词表：单字词条一律按音节挂了索引。
+    pub fn char_readings(&self, ch: char, table: &SyllableTable) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for i in 0..table.len() {
+            let syl = Syl(i as u16);
+            let hit = self.by_syls(&[syl]).iter().any(|&id| {
+                let text = &self.words[id as usize].text;
+                let mut it = text.chars();
+                it.next() == Some(ch) && it.next().is_none()
+            });
+            if hit {
+                out.push(table.name(syl).to_string());
+            }
+        }
+        out
+    }
+
     /// 混拼查词（`zhongg` → 中国，`beijdx` → 北京大学）。
     pub fn by_mixed(&self, input: &str) -> &[u32] {
         self.by_mixed.get(input).map(Vec::as_slice).unwrap_or(&[])
@@ -243,6 +265,27 @@ impl Lexicon {
 
     /// 解析 KVD 文本。返回 `(词条数, 丢弃行数)`。
     pub fn load_str(&mut self, text: &str, table: &SyllableTable) -> (usize, usize) {
+        self.load_lines(text, table, false)
+    }
+
+    /// 解析用户词库（同 KVD 格式），词条全部标成用户层。
+    ///
+    /// 用户词库是「词库不够」的补丁层：装好的主词库是只读快照，
+    /// 手加的词、自造词都落在 `user/words.txt`，加载完主词库再叠上去。
+    pub fn load_user_str(&mut self, text: &str, table: &SyllableTable) -> (usize, usize) {
+        self.load_lines(text, table, true)
+    }
+
+    pub fn load_user_file(
+        &mut self,
+        path: &Path,
+        table: &SyllableTable,
+    ) -> std::io::Result<(usize, usize)> {
+        let text = std::fs::read_to_string(path)?;
+        Ok(self.load_user_str(&text, table))
+    }
+
+    fn load_lines(&mut self, text: &str, table: &SyllableTable, user: bool) -> (usize, usize) {
         let mut added = 0;
         let mut skipped = 0;
         for raw in text.lines() {
@@ -258,7 +301,12 @@ impl Lexicon {
             };
             let weight: f32 = weight.and_then(|w| w.trim().parse().ok()).unwrap_or(1.0);
             let syllables: Vec<&str> = syllables.split_whitespace().collect();
-            if self.insert(word.trim(), &syllables, weight, table) {
+            let ok = if user {
+                self.insert_user(word.trim(), &syllables, weight, table)
+            } else {
+                self.insert(word.trim(), &syllables, weight, table)
+            };
+            if ok {
                 added += 1;
             } else {
                 skipped += 1;
@@ -376,6 +424,25 @@ mod tests {
         assert_eq!(added, 2);
         assert_eq!(skipped, 2);
         assert_eq!(lex.word(lex.by_initials("zg")[0]).text, "中国");
+    }
+
+    #[test]
+    fn user_dict_entries_are_marked_and_searchable() {
+        let t = table();
+        let mut lex = Lexicon::new();
+        lex.insert("算", &["suan"], 50.0, &t);
+        lex.insert("算力", &["suan", "li"], 900.0, &t);
+        let (added, skipped) =
+            lex.load_user_str("算力池\tsuan li chi\t1000000\n坏词\tqq qq\t1\n", &t);
+        assert_eq!((added, skipped), (1, 1));
+        let ids = lex.by_initials("slc");
+        assert!(!ids.is_empty(), "用户词也要进简拼索引");
+        let w = lex.word(ids[0]);
+        assert_eq!(w.text, "算力池");
+        assert!(w.user, "用户词库的条目要标成用户层");
+        assert!(!lex.word(lex.by_initials("sl")[0]).user);
+        // 自动注音靠它：单字读音要能查出来
+        assert_eq!(lex.char_readings('算', &t), vec!["suan".to_string()]);
     }
 
     #[test]

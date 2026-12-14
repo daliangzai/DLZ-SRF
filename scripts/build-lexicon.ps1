@@ -1,4 +1,4 @@
-# 拉取 rime-ice 词典并生成引擎词库
+﻿# 拉取 rime-ice 词典并生成引擎词库
 #
 # 词库来源固定在 rime-ice 的一个 commit 上：词表会变，锁版本才能复现同一套候选排序。
 # 升级时改 $Commit 再跑一遍，然后用 `srf type` 抽查几个高频词有没有跑偏。
@@ -23,8 +23,16 @@ $src = Join-Path $root 'data\lexicon-src'
 $out = Join-Path $root 'data\lexicon.txt'
 New-Item -ItemType Directory -Force -Path $src | Out-Null
 
-# base 出词，8105 出字（单字候选靠它），others 补多音字和口语词
-$files = @('base.dict.yaml', '8105.dict.yaml', 'others.dict.yaml')
+# base 出词，8105 出字（单字候选靠它），others 补多音字和口语词，
+# ext 与 tencent 是扩展词表：+30 万条，主要补三四字术语与专有名词。
+# 实测常用输入的前 5 候选不变（权重总和只涨 0.3%，新词是填空而不是抢排序）。
+$files = @(
+    'base.dict.yaml',
+    '8105.dict.yaml',
+    'others.dict.yaml',
+    'ext.dict.yaml',
+    'tencent.dict.yaml'
+)
 
 foreach ($f in $files) {
     $dest = Join-Path $src $f
@@ -49,6 +57,9 @@ try {
         (Join-Path $src 'base.dict.yaml') `
         (Join-Path $src '8105.dict.yaml') `
         (Join-Path $src 'others.dict.yaml') `
+        (Join-Path $src 'ext.dict.yaml') `
+        (Join-Path $src 'tencent.dict.yaml') `
+        --max-syllables 6 `
         --out $out
     if ($LASTEXITCODE -ne 0) { throw "srf dict import 失败（exit $LASTEXITCODE）" }
 } finally {

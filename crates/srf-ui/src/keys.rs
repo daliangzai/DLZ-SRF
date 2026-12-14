@@ -26,6 +26,8 @@ pub fn key_from_vk(vk: u32) -> Option<Key> {
         0x0D => Some(Key::Enter),
         0x1B => Some(Key::Escape),
         0x08 => Some(Key::Backspace),
+        // Delete 只在组字中接住：改拼音时删插入点右边那个字母
+        0x2E => Some(Key::Delete),
         0x21 => Some(Key::PageUp),
         0x22 => Some(Key::PageDown),
         // 搜狗习惯：组字时 `-` / `=` 翻页，比伸手去按 PageUp/PageDown 顺手
