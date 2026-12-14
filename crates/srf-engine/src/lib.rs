@@ -364,7 +364,10 @@ impl Engine {
         // 中文输入里也给一个英文候选：搜狗把原样字母挂在候选表末尾，想打出这串
         // 英文选它就行，不用切到英文再打回来。追加在 `limit` 之后，所以它永远
         // 落在最后一个位置，不挤占中文候选。
-        if !out.iter().any(|c| c.text == input) {
+        //
+        // 「中英混输」关掉时这条也一起去掉：关掉这个开关的用户要的是
+        // 「候选里全是中文」，留着一条英文反而碍眼。
+        if self.config.enable_mixed_en && !out.iter().any(|c| c.text == input) {
             out.push(Candidate {
                 text: input.to_string(),
                 score: 0.0,
@@ -1036,6 +1039,24 @@ mod tests {
         assert_eq!(last.kind, CandidateKind::English);
         // 中文候选照旧排在最前面
         assert_eq!(c[0].text, "你好", "{c:?}");
+    }
+
+    #[test]
+    fn mixed_en_off_removes_the_raw_letters_candidate() {
+        let mut e = build();
+        e.config_mut().enable_mixed_en = false;
+        let c = e.candidates("nihao", 9);
+        assert!(
+            c.iter().all(|x| x.kind != CandidateKind::English),
+            "关掉中英混输后不该再有原样英文候选: {c:?}"
+        );
+        assert_eq!(c[0].text, "你好", "{c:?}");
+        // 打一半（不成音节）时仍要原样透传，否则屏幕上一个字都没有
+        let half = e.candidates("zhon", 9);
+        assert!(
+            half.iter().any(|x| x.text == "zhon"),
+            "半个音节必须能看到自己打的字母: {half:?}"
+        );
     }
 
     #[test]

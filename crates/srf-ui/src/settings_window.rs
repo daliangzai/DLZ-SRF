@@ -61,6 +61,7 @@ const ID_LEARNING: i32 = 2004;
 const ID_PUNCT: i32 = 2005;
 const ID_WIDTH: i32 = 2006;
 const ID_GRAMMAR: i32 = 2007;
+const ID_MIXED_EN: i32 = 2008;
 
 const ID_FOLLOW: i32 = 3001;
 const ID_BLUR: i32 = 3002;
@@ -299,6 +300,7 @@ unsafe fn populate(hwnd: HWND, s: &Settings) {
         check(hwnd, ID_PUNCT, s.engine.chinese_punct);
         check(hwnd, ID_WIDTH, s.engine.full_width);
         check(hwnd, ID_GRAMMAR, s.engine.grammar_weight > 0.0);
+        check(hwnd, ID_MIXED_EN, s.engine.enable_mixed_en);
 
         check(hwnd, ID_FOLLOW, s.appearance.follow_system_theme);
         check(hwnd, ID_BLUR, s.appearance.enable_blur);
@@ -339,6 +341,14 @@ unsafe fn build_controls(hwnd: HWND, state: &mut WindowState) {
         group(hwnd, "输入引擎", 16, 8, 592, 152);
         label(hwnd, "每页候选数", 32, 36, 90);
         edit(hwnd, ID_PAGE_SIZE, 126, 32, 52, true);
+        checkbox(
+            hwnd,
+            "中英混输（候选末尾附原样英文）",
+            ID_MIXED_EN,
+            310,
+            34,
+            280,
+        );
 
         checkbox(
             hwnd,
@@ -546,6 +556,7 @@ unsafe fn collect(hwnd: HWND, state: &mut WindowState) {
         s.engine.enable_fuzzy = is_checked(hwnd, ID_FUZZY);
         s.engine.enable_correction = is_checked(hwnd, ID_CORRECTION);
         s.engine.enable_learning = is_checked(hwnd, ID_LEARNING);
+        s.engine.enable_mixed_en = is_checked(hwnd, ID_MIXED_EN);
         s.engine.chinese_punct = is_checked(hwnd, ID_PUNCT);
         s.engine.full_width = is_checked(hwnd, ID_WIDTH);
         // 勾上就是 1.0（与 Rime 默认一致），取消就是 0（彻底关掉语言模型）
