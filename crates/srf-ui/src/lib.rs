@@ -1,5 +1,6 @@
 //! 输入法界面：候选窗、设置窗、粘贴板面板、托盘图标，都在这里。
 
+pub mod backdrop;
 pub mod candidate_window;
 pub mod composition_window;
 pub mod keys;

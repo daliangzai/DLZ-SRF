@@ -12,13 +12,15 @@
 //! `SetWindowPos`。一个键省下的几十微秒，落在手感上就是「跟不跟手」。
 
 use srf_config::Appearance;
+use srf_config::BackdropMode;
 use srf_config::color::Color;
 use std::sync::{Mutex, OnceLock};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, CreateFontW, CreateRoundRectRgn,
-    CreateSolidBrush, DEFAULT_CHARSET, DEFAULT_PITCH, DeleteObject, DrawTextW, EndPaint,
-    FF_DONTCARE, FW_NORMAL, FillRect, GetDC, GetMonitorInfoW, GetTextExtentPoint32W, HFONT,
+    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BeginPaint, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS,
+    CreateCompatibleDC, CreateDIBSection, CreateFontW, CreateRoundRectRgn, CreateSolidBrush,
+    DEFAULT_CHARSET, DEFAULT_PITCH, DIB_RGB_COLORS, DeleteDC, DeleteObject, DrawTextW, EndPaint,
+    FF_DONTCARE, FW_NORMAL, FillRect, GetDC, GetMonitorInfoW, GetTextExtentPoint32W, HDC, HFONT,
     HGDIOBJ, InvalidateRect, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
     OUT_DEFAULT_PRECIS, PAINTSTRUCT, ReleaseDC, SelectObject, SetBkMode, SetTextColor,
     SetWindowRgn, TRANSPARENT,
@@ -28,8 +30,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA,
     GetWindowLongPtrW, HTCLIENT, MA_NOACTIVATE, RegisterClassW, SW_HIDE, SW_SHOWNOACTIVATE,
     SWP_NOACTIVATE, SWP_NOZORDER, SetWindowLongPtrW, SetWindowPos, ShowWindow, WM_ERASEBKGND,
-    WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCHITTEST, WM_PAINT, WNDCLASSW,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCHITTEST, WM_PAINT, WM_PRINTCLIENT,
+    WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows::core::{PCWSTR, Result, w};
 
@@ -85,6 +87,17 @@ struct WindowState {
     rgn_size: (i32, i32),
     /// 窗口当前矩形，位置没变就不调 SetWindowPos
     pos: RECT,
+    /// 模糊层。位置/尺寸变了才重抓，其余帧直接复用。
+    backdrop: crate::backdrop::Backdrop,
+    /// 这台机器上能不能用模糊：配置开着 + 窗口能把自己排除出截图。
+    /// 两个条件缺一个就老老实实刷实色。
+    blur_wanted: bool,
+    /// 按 DPI 换算过的模糊半径（物理像素）
+    blur_radius: i32,
+    /// 这台机器上模糊到底能不能用（截图排除成功与否），`update` 里再叠上配置开关
+    blur_allowed: bool,
+    /// 蒙在模糊层上的底色，alpha 就是不透明度
+    tint: Color,
 }
 
 impl CandidateWindow {
@@ -124,6 +137,11 @@ impl CandidateWindow {
                 visible: false,
                 rgn_size: (0, 0),
                 pos: RECT::default(),
+                backdrop: Default::default(),
+                blur_wanted: false,
+                blur_radius: 0,
+                blur_allowed: false,
+                tint: Color::rgba(28, 28, 30, 0.9),
             }));
 
             let hwnd = CreateWindowExW(
@@ -141,12 +159,91 @@ impl CandidateWindow {
                 None,
             )?;
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, state as isize);
+            // 模糊要抓窗口背后的画面，必须先把这扇窗从截图里摘出去，
+            // 否则每次重抓都把上一帧的自己再糊一遍。摘不出去就永远不糊。
+            let blur_allowed = crate::backdrop::Backdrop::exclude_from_capture(hwnd);
+            if !blur_allowed {
+                tracing::info!("候选窗拿不到截图排除能力，背景模糊改成实色");
+            }
+            (*state).blur_allowed = blur_allowed;
             Ok(Self { hwnd, state })
         }
     }
 
     pub fn hwnd(&self) -> HWND {
         self.hwnd
+    }
+
+    /// 把模糊快照原样导出（32 位 BGRA），供 `examples/candidates` 做视觉自检。
+    /// 返回是否真的写出了文件。
+    pub fn dump_backdrop(&self, path: &std::path::Path) -> bool {
+        unsafe { (*self.state).backdrop.dump(path) }
+    }
+
+    /// 把窗口按当前的绘制代码渲染到内存位图并导出（32 位 BGRA）。
+    ///
+    /// 这条路径完全绕开窗口合成：拿到的是 `paint_to` 的输出，也就是「窗口自己
+    /// 到底画了什么」。用屏幕截图核对样式时会同时被 DWM、缩放、遮挡干扰，
+    /// 这个入口没有那些变量。
+    pub fn dump_render(&self, path: &std::path::Path) -> bool {
+        unsafe {
+            let st = &*self.state;
+            let width = st.width.max(1);
+            let height = st.height.max(1);
+            let screen = GetDC(None);
+            if screen.is_invalid() {
+                return false;
+            }
+            let mut info = BITMAPINFO::default();
+            info.bmiHeader = BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: width,
+                biHeight: -height,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0 as u32,
+                ..Default::default()
+            };
+            let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
+            let Ok(bmp) = CreateDIBSection(Some(screen), &info, DIB_RGB_COLORS, &mut bits, None, 0)
+            else {
+                let _ = ReleaseDC(None, screen);
+                return false;
+            };
+            let dc = CreateCompatibleDC(Some(screen));
+            let old = SelectObject(dc, HGDIOBJ(bmp.0));
+            // 先刷黑：绘制代码里「没画到的地方」会留下这个颜色，
+            // 一眼就能看出是不是有区域漏画了
+            let black = CreateSolidBrush(colorref(Color::rgb(0, 0, 0)));
+            let rect = RECT {
+                left: 0,
+                top: 0,
+                right: width,
+                bottom: height,
+            };
+            FillRect(dc, &rect, black);
+            let _ = DeleteObject(HGDIOBJ(black.0));
+
+            paint_to(self.hwnd, dc);
+
+            let len = (width * height) as usize * 4;
+            let pixels = std::slice::from_raw_parts_mut(bits as *mut u8, len);
+            // GDI 不维护 alpha 通道，画出来的像素 alpha 全是 0。直接当 PNG 看
+            // 会变成「透明」，看图工具都显示成白底。导出时补成不透明。
+            for px in pixels.chunks_exact_mut(4) {
+                px[3] = 0xFF;
+            }
+            let mut ok = std::fs::write(path, &*pixels).is_ok();
+            if ok {
+                let meta = format!("{width} {height}\n");
+                ok = std::fs::write(path.with_extension("size"), meta).is_ok();
+            }
+            let _ = SelectObject(dc, old);
+            let _ = DeleteObject(HGDIOBJ(bmp.0));
+            let _ = DeleteDC(dc);
+            let _ = ReleaseDC(None, screen);
+            ok
+        }
     }
 
     /// 换一批候选并重新排版。窗口大小按实测文字宽度算，不会截断。
@@ -177,9 +274,15 @@ impl CandidateWindow {
             let dark = system_dark();
             let theme = appearance.theme(dark);
             let bg = appearance.background(dark);
-            // GDI 没有逐像素 alpha。底色按 alpha 与假定背景混合，视觉上接近半透明，
-            // 真正的模糊/透明要等 GPU 那条路。
+            // GDI 没有逐像素 alpha：模糊层铺好之后，底色按 alpha 蒙在上面，
+            // 拿不到模糊时退回「与假定背景混合」的实色。
             st.bg = blend_over(bg, if theme.is_dark() { 18 } else { 246 });
+            // 模糊层上的底色：直接跟着用户在设置里调的不透明度走，不再压一个
+            // 固定的下限——那样「调透明」就失效了。系数 0.7 是为了给背后的
+            // 模糊留出可见的余地（主题里的 0.85 原本是给实色路径挡内容用的）。
+            let mut tint = bg;
+            tint.a = (bg.a * 0.7).clamp(0.0, 0.75);
+            st.tint = tint;
             st.fg = theme.foreground.unwrap_or_else(|| {
                 if theme.is_dark() {
                     Color::rgb(236, 236, 241)
@@ -199,6 +302,13 @@ impl CandidateWindow {
                 st.font_size = size;
                 st.font_dirty = true;
             }
+            // 模糊开关：配置里开着、窗口又能把自己排除出截图，才真的糊。
+            // 半径按 DPI 换算成物理像素——抓屏抓的是物理像素。
+            st.blur_wanted =
+                appearance.effective_mode(false) != BackdropMode::Solid && st.blur_allowed;
+            st.blur_radius = (appearance.blur_radius * dpi as f32 / 96.0)
+                .round()
+                .max(0.0) as i32;
             layout(self.hwnd);
         }
     }
@@ -232,6 +342,14 @@ impl CandidateWindow {
                 right: x + st.width,
                 bottom: y + st.height,
             };
+            // 位置变了才重抓屏幕。窗口这时还没移动，抓的是「接下来要盖住的那块」
+            // 背后原来的画面；因为窗口已把自己排除出截图，就算它此刻正压在那儿，
+            // 抓到也不会是自己。
+            if st.blur_wanted {
+                st.backdrop.refresh(&rect, st.blur_radius, st.tint);
+            } else if st.backdrop.is_active() {
+                st.backdrop.release();
+            }
             if rect != st.pos {
                 // 置顶靠 WS_EX_TOPMOST 属性，不靠每次插入 z 序：
                 // SWP_NOZORDER 省掉一次跨进程的窗口管理器操作
@@ -260,6 +378,9 @@ impl CandidateWindow {
             if st.visible {
                 let _ = ShowWindow(self.hwnd, SW_HIDE);
                 st.visible = false;
+                // 藏起来之后这张快照没用了：一个候选窗宽几百、高一两百，
+                // 留着就是几百 KB 白占着。下次显示会重抓。
+                st.backdrop.release();
             }
         }
     }
@@ -427,6 +548,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 LRESULT(0)
             }
             WM_MOUSEMOVE | WM_NCHITTEST => LRESULT(HTCLIENT as isize),
+            // 离屏渲染：截图工具、任务栏预览、以及本仓库的排版自检都会走这条。
+            // 少了它这些工具只能拿到一片空白，看图验排版就没法做。
+            WM_PRINTCLIENT => {
+                paint_to(hwnd, HDC(wparam.0 as *mut _));
+                LRESULT(0)
+            }
             _ => DefWindowProcW(hwnd, msg, wparam, lparam),
         }
     }
@@ -434,9 +561,18 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
 
 unsafe fn paint(hwnd: HWND) {
     unsafe {
-        let st = &mut *state_of(hwnd);
         let mut ps = PAINTSTRUCT::default();
         let hdc = BeginPaint(hwnd, &mut ps);
+        paint_to(hwnd, hdc);
+        let _ = EndPaint(hwnd, &ps);
+    }
+}
+
+/// 把候选窗画到给定 DC 上。`WM_PAINT` 与 `WM_PRINTCLIENT` 共用这一份，
+/// 屏幕上看到的和离屏导出的就是同一张图。
+unsafe fn paint_to(hwnd: HWND, hdc: HDC) {
+    unsafe {
+        let st = &mut *state_of(hwnd);
 
         // 圆角只在尺寸变化时重建：SetWindowRgn 会让整个窗口重算形状，
         // 每帧都做等于每帧强制一次额外的窗口更新
@@ -453,15 +589,18 @@ unsafe fn paint(hwnd: HWND) {
             st.rgn_size = (st.width, st.height);
         }
 
-        let bg = CreateSolidBrush(colorref(st.bg));
         let rect = RECT {
             left: 0,
             top: 0,
             right: st.width,
             bottom: st.height,
         };
-        FillRect(hdc, &rect, bg);
-        let _ = DeleteObject(HGDIOBJ(bg.0));
+        // 有模糊层就铺模糊层（底色已经烘在里面），没有就照老样子刷实色。
+        if !st.backdrop.draw(hdc) {
+            let bg = CreateSolidBrush(colorref(st.bg));
+            FillRect(hdc, &rect, bg);
+            let _ = DeleteObject(HGDIOBJ(bg.0));
+        }
 
         let font = if st.font.is_invalid() || st.font_size_built != st.font_size {
             create_font(st.font_size, &st.font_family)
@@ -526,7 +665,6 @@ unsafe fn paint(hwnd: HWND) {
         if font != st.font {
             let _ = DeleteObject(HGDIOBJ(font.0));
         }
-        let _ = EndPaint(hwnd, &ps);
     }
 }
 
