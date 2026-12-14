@@ -42,7 +42,7 @@ fn main() {
 
         // 枚举这个语言下系统认识的全部配置文件
         match profiles.EnumLanguageProfiles(LANGID_ZH_CN) {
-            Ok(mut e) => {
+            Ok(e) => {
                 println!("已注册配置文件：");
                 loop {
                     let mut buf = [Default::default(); 8];

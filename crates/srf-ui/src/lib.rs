@@ -1,6 +1,7 @@
 //! 输入法界面：候选窗、设置窗、粘贴板面板、托盘图标，都在这里。
 
 pub mod candidate_window;
+pub mod composition_window;
 pub mod keys;
 pub mod panel;
 pub mod panel_host;
@@ -8,6 +9,7 @@ pub mod settings_window;
 pub mod tray;
 
 pub use candidate_window::{CandidateWindow, set_pick_handler};
+pub use composition_window::CompositionWindow;
 pub use panel::{PastePanel, copy_to_clipboard};
 
 /// 关掉所有常驻窗口（托盘、面板宿主、设置窗口）。

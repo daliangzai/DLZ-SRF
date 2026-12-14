@@ -41,6 +41,9 @@ pub enum EditOp {
     /// 只把插入点往右挪 `usize` 个字符，不插任何东西。
     /// 右边已经是闭符号时用：再按一次引号就是「收尾」，不该补出第二对。
     SkipRight(usize),
+    /// 什么都不改，只读一次光标位置。分窗显示用：拼音不进文档，
+    /// 候选窗与拼音条还得知道贴在哪儿。
+    Caret,
 }
 
 impl EditOp {
@@ -54,6 +57,7 @@ impl EditOp {
             Self::Peek => "Peek",
             Self::Pair(..) => "Pair",
             Self::SkipRight(_) => "SkipRight",
+            Self::Caret => "Caret",
         }
     }
 }
@@ -216,6 +220,17 @@ impl EditSession {
                 unsafe { range.Collapse(ec, TF_ANCHOR_END) }?;
                 set_selection_within(&self.context, ec, &range, *n as i32)?;
                 Ok(EditOutcome::default())
+            }
+            EditOp::Caret => {
+                // 没组字对象可问，位置从当前选区取；选区都拿不到就退到系统插入符
+                let caret = match self.selection_range(ec) {
+                    Some(range) => self.caret_of(ec, &range),
+                    None => system_caret(),
+                };
+                Ok(EditOutcome {
+                    caret,
+                    ..Default::default()
+                })
             }
         }
     }

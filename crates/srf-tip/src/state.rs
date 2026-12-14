@@ -10,7 +10,7 @@ use std::rc::Rc;
 use srf_config::Settings;
 use srf_engine::session::{Key, Outcome, Session};
 use srf_engine::syllable::SyllableTable;
-use srf_ui::CandidateWindow;
+use srf_ui::{CandidateWindow, CompositionWindow};
 use windows::Win32::UI::TextServices::{
     ITfCompartment, ITfComposition, ITfCompositionSink, ITfContext, ITfEditSession,
     ITfKeyEventSink, ITfThreadMgr, ITfThreadMgrEventSink, TF_CONTEXT_EDIT_CONTEXT_FLAGS,
@@ -57,6 +57,14 @@ pub struct TipState {
     pub settings_mtime: Option<std::time::SystemTime>,
     pub last_settings_check: std::time::Instant,
     pub window: Option<CandidateWindow>,
+    /// 分窗显示时的拼音条。同窗显示时不建这个窗口。
+    pub comp_window: Option<CompositionWindow>,
+    /// 这一次组字是不是走的分窗显示。探不到光标位置时为 `false`，退回写文档。
+    pub split_active: bool,
+    /// 这一次组字已经探过光标位置。探失败也只探一次，别每键一次 IPC 往返。
+    pub split_probed: bool,
+    /// 这次组字的第一个键按下的时间，用来算打字速度。
+    pub compose_start: Option<std::time::Instant>,
     pub engine: EngineHandle,
     /// Shift 单独按下、还没被别的键"用掉"。松开时若仍为真就切换中英文。
     pub shift_alone: bool,
@@ -123,6 +131,10 @@ impl TipState {
             settings_mtime,
             last_settings_check: std::time::Instant::now(),
             window: None,
+            comp_window: None,
+            split_active: false,
+            split_probed: false,
+            compose_start: None,
             engine: EngineHandle::new(install_dir),
             shift_alone: false,
             full_width,
@@ -235,6 +247,11 @@ impl TipState {
                     // 每次开始组字记一行：这是「按键到底有没有进 TIP」的第一手证据
                     crate::log::log(format!("开始组字 vk=0x{vk:02X}"));
                 }
+                if self.compose_start.is_none() {
+                    self.compose_start = Some(std::time::Instant::now());
+                    // 新的一次组字：光标可能已经不在原处了，分窗显示要重新定位
+                    self.split_probed = false;
+                }
                 let mut src = self.engine.source();
                 let t = std::time::Instant::now();
                 let outcome = self.session.handle(key, &mut src);
@@ -248,6 +265,7 @@ impl TipState {
                             crate::log::log(format!("组字写不进文档 vk=0x{vk:02X}"));
                             if !was_composing {
                                 self.session.cancel();
+                                self.compose_start = None;
                             }
                             false
                         }
@@ -466,6 +484,36 @@ impl TipState {
         // 组字区显示按音节加了分隔符（`zhe'ge'ci`），用户能看到音节边界；
         // 候选仍按原始输入算。
         let (display, display_caret) = self.display_input(&input, caret);
+
+        if self.settings.ui.split_composition {
+            // 分窗显示：拼音不写进文档，画在自己的小窗里。这里先探一次光标位置——
+            // 探不到（某些应用不给选区矩形）就这一次退回同窗，拼音照旧写进文档，
+            // 不能让候选窗落在屏幕角上。
+            if !self.split_probed {
+                self.split_probed = true;
+                self.split_active = self.probe_caret(ctx);
+                if self.split_active {
+                    crate::log::log("分窗显示：拼音走独立窗口，文档里不留组字");
+                } else {
+                    crate::log::log("分窗显示开启，但拿不到光标位置，这次仍写进文档");
+                }
+            }
+            if self.split_active {
+                if self.update_comp_window(&display, display_caret) {
+                    let t = std::time::Instant::now();
+                    self.update_window();
+                    self.last_window_us += t.elapsed().as_micros();
+                    return true;
+                }
+                // 拼音条建不出来：这一次退回同窗显示，拼音照旧写进文档，
+                // 至少候选还能用。下次组字再试。
+                self.split_active = false;
+                self.split_probed = true;
+            }
+        } else if self.split_active {
+            self.split_active = false;
+        }
+
         let op = match self.composition.clone() {
             Some(comp) => EditOp::Update(comp, display, display_caret),
             None => EditOp::Start(display, self.comp_sink.clone()),
@@ -481,6 +529,20 @@ impl TipState {
         true
     }
 
+    /// 只读一次光标位置，不改文档。分窗显示靠它定位。
+    fn probe_caret(&mut self, ctx: &ITfContext) -> bool {
+        let Some(outcome) = self.apply_read(ctx, EditOp::Caret) else {
+            return false;
+        };
+        match outcome.caret {
+            Some((x, y, h)) => {
+                self.caret = Some((x, y, h));
+                true
+            }
+            None => false,
+        }
+    }
+
     /// 组字区里显示的拼音：按音节插 `'`（`zhegeci` → `zhe'ge'ci`），
     /// 并把插入点换算到显示串里的位置。
     ///
@@ -493,8 +555,30 @@ impl TipState {
     fn end_composition(&mut self, ctx: &ITfContext, text: Option<&str>) {
         let comp = self.composition.take();
         let _ = self.apply(ctx, EditOp::End(comp, text.map(str::to_string)));
+        self.split_active = false;
+        self.split_probed = false;
+        self.record_stats(text);
         self.caret = None;
         self.hide_window();
+    }
+
+    /// 记一次上屏的耗时，交给引擎累加。
+    ///
+    /// 统计开关关着时只把计时清掉、不发消息：模式切换后不该把上一段的时间
+    /// 攒到下一段上。
+    fn record_stats(&mut self, text: Option<&str>) {
+        let elapsed = self
+            .compose_start
+            .take()
+            .map(|t| t.elapsed().as_millis().min(u32::MAX as u128) as u32)
+            .unwrap_or(0);
+        let Some(text) = text else {
+            return;
+        };
+        if !self.settings.stats.enabled || text.is_empty() {
+            return;
+        }
+        self.engine.record_stats(text, elapsed);
     }
 
     /// 上屏首选。组字中敲标点、按空格都走这里。
@@ -659,9 +743,15 @@ impl TipState {
             return;
         };
         win.update(&items, &hint, self.session.highlight(), &appearance);
+        // 分窗显示时拼音条占住光标正下方，候选要再往下让一个拼音条的高度
+        let gap = if self.split_active {
+            self.comp_window.as_ref().map(|w| w.height()).unwrap_or(0) + 10
+        } else {
+            6
+        };
         match self.caret {
             Some((x, y, h)) => {
-                win.show_at(x, y, h);
+                win.show_below(x, y, h, gap);
                 // 窗口是否真的可见、落在哪块屏幕上：候选窗「显示了却看不见」时靠这行定位
                 let mut rc = windows::Win32::Foundation::RECT::default();
                 let visible =
@@ -687,6 +777,33 @@ impl TipState {
         if let Some(win) = &self.window {
             win.hide();
         }
+        if let Some(win) = &self.comp_window {
+            win.hide();
+        }
+    }
+
+    /// 刷新拼音条。分窗显示时每键都调，和候选窗一样吃同一份外观设置。
+    /// 返回窗口是否可用：建不出来就返回 `false`，让调用方退回同窗显示。
+    fn update_comp_window(&mut self, display: &str, caret: usize) -> bool {
+        if self.comp_window.is_none() {
+            match CompositionWindow::new() {
+                Ok(win) => self.comp_window = Some(win),
+                Err(err) => {
+                    crate::log::log(format!("拼音条建不出来：{}", err.code()));
+                    return false;
+                }
+            }
+        }
+        let appearance = self.settings.appearance.clone();
+        let caret_pos = self.caret;
+        let Some(win) = self.comp_window.as_mut() else {
+            return false;
+        };
+        win.update(display, caret, &appearance);
+        if let Some((x, y, h)) = caret_pos {
+            win.show_at(x, y, h);
+        }
+        true
     }
 
     /// 切换全角/半角。Shift+Space 走这条路：全角状态是全局的（存在共享内存头部），

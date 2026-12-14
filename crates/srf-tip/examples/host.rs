@@ -28,7 +28,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     KLF_SETFORPROCESS, LoadKeyboardLayoutW, MAPVK_VK_TO_VSC, MapVirtualKeyW, SetFocus,
 };
 use windows::Win32::UI::TextServices::{
-    CLSID_TF_InputProcessorProfiles, CLSID_TF_ThreadMgr, ITfInputProcessorProfileMgr,
+    CLSID_TF_InputProcessorProfiles, ITfInputProcessorProfileMgr,
     ITfKeystrokeMgr, ITfThreadMgr,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -36,7 +36,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     RegisterClassW, SW_SHOW, ShowWindow, WM_CHAR, WNDCLASSW, WS_CHILD, WS_OVERLAPPEDWINDOW,
     WS_VISIBLE, WS_VSCROLL,
 };
-use windows::core::{BOOL, GUID, Interface, Result, w};
+use windows::core::{GUID, Interface, Result, w};
 
 const CLSID_SRF: GUID = GUID::from_u128(0x2f7c2a10_5b6d_4e8f_9a21_7c3d5e6f8a90);
 const GUID_PROFILE: GUID = GUID::from_u128(0x9d4e1b62_7c3a_4f58_b0d1_2e6a9c7b4f35);
@@ -199,7 +199,7 @@ fn main() -> Result<()> {
         )?;
         let _ = ShowWindow(frame, SW_SHOW);
         pump(120);
-        let focus = unsafe { SetFocus(Some(edit)) };
+        let focus = SetFocus(Some(edit));
         println!("SetFocus → {focus:?}");
         // 焦点给 TSF 一点时间建文档、激活 TIP
         pump(600);

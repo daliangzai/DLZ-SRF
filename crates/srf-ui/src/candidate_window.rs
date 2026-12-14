@@ -199,11 +199,18 @@ impl CandidateWindow {
 
     /// 显示在光标下方。坐标是屏幕物理像素。
     pub fn show_at(&mut self, caret_x: i32, caret_y: i32, caret_h: i32) {
+        self.show_below(caret_x, caret_y, caret_h, 6);
+    }
+
+    /// 同 `show_at`，但可以指定离光标多远。
+    ///
+    /// 分窗显示时拼音条要先占住光标正下方那一块，候选得再往下让一个拼音条的高度。
+    pub fn show_below(&mut self, caret_x: i32, caret_y: i32, caret_h: i32, gap: i32) {
         unsafe {
             let st = &mut *self.state;
             st.caret_h = caret_h;
             let mut x = caret_x;
-            let mut y = caret_y + caret_h + 6;
+            let mut y = caret_y + caret_h + gap;
             // 贴右边就左移，贴底就翻到光标上方。边界按**光标所在那块屏幕**算：
             // 多屏下用主屏尺寸会把副屏上的候选窗硬拽回主屏。
             let work = work_area(caret_x, caret_y);
@@ -269,7 +276,7 @@ impl Drop for CandidateWindow {
 }
 
 /// 取光标所在显示器的可用区域（不含任务栏）。
-fn work_area(x: i32, y: i32) -> RECT {
+pub(crate) fn work_area(x: i32, y: i32) -> RECT {
     unsafe {
         let monitor = MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST);
         let mut info = MONITORINFO {

@@ -74,12 +74,18 @@ pub enum Op {
     Candidates = 0,
     /// 记录一次上屏，供引擎更新词频。
     Learn = 1,
+    /// 记录一次上屏的用时，供引擎累加输入统计。
+    ///
+    /// 与 `Learn` 分开是因为两者不同步：学习可以关，统计可以关，
+    /// 关掉其中一个不该顺手带走另一个。
+    Stats = 2,
 }
 
 impl Op {
     pub fn from_u8(v: u8) -> Self {
         match v {
             1 => Self::Learn,
+            2 => Self::Stats,
             _ => Self::Candidates,
         }
     }
@@ -109,7 +115,9 @@ pub struct Request {
     pub caret_x: i32,
     pub caret_y: i32,
     pub caret_h: i32,
-    pub _pad1: [u8; 4],
+    /// 这次组字从第一个字母到上屏花了多少毫秒，只有 `Stats` 用。
+    pub elapsed_ms: u16,
+    pub _pad1: [u8; 2],
     /// 前台窗口句柄。
     pub target_hwnd: u64,
     /// 当前输入串（小写字母）。
@@ -165,6 +173,18 @@ impl Request {
         if let Some(prev) = previous {
             req.set_previous(prev);
         }
+        req
+    }
+
+    /// 造一条统计消息：这次上屏的内容与用时。序号由 `Channel::submit` 填。
+    ///
+    /// 字数不在这里数：引擎拿到的就是上屏文本，由它决定怎么算，
+    /// 这样「TIP 数 4 个、引擎记 3 个」的错位不会发生。
+    pub fn stats(text: &str, elapsed_ms: u32) -> Self {
+        let mut req = Request::zeroed();
+        req.op = Op::Stats as u8;
+        req.set_composition(text);
+        req.elapsed_ms = elapsed_ms.min(u16::MAX as u32) as u16;
         req
     }
 }
@@ -259,6 +279,16 @@ mod tests {
         assert_eq!(req.composition_text(), "nihao");
         assert_eq!(req.page_start, 9);
         assert_eq!(req.page_size, 9);
+    }
+
+    #[test]
+    fn stats_message_carries_text_and_time() {
+        let req = Request::stats("你好", 4321);
+        assert_eq!(req.op, Op::Stats as u8);
+        assert_eq!(req.composition_text(), "你好");
+        assert_eq!(req.elapsed_ms, 4321);
+        // 超过 u16 的用时截断，不让它回绕成一个很小的值
+        assert_eq!(Request::stats("你好", 90_000).elapsed_ms, u16::MAX);
     }
 
     #[test]

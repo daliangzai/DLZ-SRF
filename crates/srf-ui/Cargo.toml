@@ -10,6 +10,7 @@ srf-config.workspace = true
 srf-engine.workspace = true
 srf-ipc.workspace = true
 srf-client.workspace = true
+srf-stats.workspace = true
 tracing.workspace = true
 windows = { version = "0.62", features = [
     "Win32_Foundation",

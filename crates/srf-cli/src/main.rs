@@ -92,6 +92,9 @@ enum Command {
         /// 超时毫秒
         #[arg(long, default_value_t = 1000)]
         timeout: u32,
+        /// 不发候选请求，改成模拟一次「上屏 + 用时」，用来验证统计落盘
+        #[arg(long)]
+        stats: Option<u32>,
     },
     /// 安装输入法：复制文件并注册到系统（需要管理员权限，会弹 UAC）
     Install {
@@ -112,6 +115,12 @@ enum Command {
     Status,
     /// 打开设置界面（原生窗口，改完保存即生效）
     Settings,
+    /// 看输入统计：今日字数、上屏次数、打字速度
+    Stats {
+        /// 表格里列出最近多少天
+        #[arg(long, default_value_t = 7)]
+        days: usize,
+    },
     /// 常驻托盘图标：右键菜单里的「设置」进设置界面
     Tray,
     /// 常驻运行粘贴板面板：注册全局热键，给游戏等 TSF 进不去的地方用
@@ -199,11 +208,19 @@ fn main() -> Result<()> {
             idle_exit,
             max_requests,
         } => serve(&dict, idle_exit, max_requests),
-        Command::Probe { input, timeout } => probe(&input, timeout),
+        Command::Probe {
+            input,
+            timeout,
+            stats,
+        } => match stats {
+            Some(elapsed_ms) => probe_stats(&input, elapsed_ms, timeout),
+            None => probe(&input, timeout),
+        },
         Command::Install { dict, stage_only } => install(&dict, stage_only),
         Command::Uninstall { keep_files } => uninstall(keep_files),
         Command::Status => install::status(),
         Command::Settings => settings(),
+        Command::Stats { days } => show_stats(days),
         Command::Tray => tray(),
         Command::Panel { dir } => panel(dir),
     }
@@ -232,6 +249,41 @@ fn settings() -> Result<()> {
         return Ok(());
     };
     srf_ui::settings_window::show().context("设置窗口启动失败")
+}
+
+/// 打一份统计。数据全在本地 `stats.tsv`，这里只读不写。
+fn show_stats(days: usize) -> Result<()> {
+    let settings = load_settings();
+    let path = srf_stats::path_in(&settings.dict.user_dir);
+    let store = srf_stats::Store::load(&path);
+    let today = srf_stats::today();
+
+    emit!("统计文件：{}", path.display());
+    if !settings.stats.enabled {
+        emit!("统计开关是关的（设置界面 →「输入统计」），已有的数字仍然保留");
+    }
+    if store.is_empty() {
+        emit!("还没有记录：中文状态下上屏一次，这里就会出现数据");
+        return Ok(());
+    }
+    emit!("今日 {}：{}", today, row_line(&store.on(&today)));
+    emit!("总计：{}", row_line(&store.total()));
+    let shown = days.max(1);
+    emit!("");
+    emit!("最近 {shown} 天：");
+    for row in store.rows().iter().rev().take(shown) {
+        emit!("{}  {}", row.date, row_line(row));
+    }
+    Ok(())
+}
+
+/// 一行统计的正文：字数、上屏次数、速度。
+fn row_line(row: &srf_stats::Row) -> String {
+    let speed = match row.speed() {
+        Some(v) => format!("{v:.0} 字/分"),
+        None => String::from("速度样本不足"),
+    };
+    format!("{} 字，{} 次上屏，{}", row.chars, row.commits, speed)
 }
 
 /// 常驻面板。单实例守护放在这里：注册热键失败时用户按不出面板，
@@ -529,6 +581,10 @@ fn serve(dict: &Path, idle_exit: u64, max_requests: u64) -> Result<()> {
     // 结果是「TIP 里改的模糊音、每页候选数、纠错在引擎这边完全不生效」。
     let settings = load_settings();
     let learn_path = settings.dict.user_dir.join("learning.txt");
+    // 统计与学习各存各的文件：关掉统计不该影响词频，反过来也一样。
+    let stats_path = srf_stats::path_in(&settings.dict.user_dir);
+    let stats_on = settings.stats.enabled;
+    let mut stats = srf_stats::Store::load(&stats_path);
 
     // 模糊音与纠错是两种不同的东西，分开交给音节表：
     // 模糊音是「两种写法都对」（`zong` ↔ `zhong`），做成等价类；
@@ -595,6 +651,24 @@ fn serve(dict: &Path, idle_exit: u64, max_requests: u64) -> Result<()> {
         match channel.wait_request(wait_ms) {
             Some(req) => {
                 idle_ms = 0;
+                if req.op == Op::Stats as u8 {
+                    // 上屏统计：字数由引擎数，TIP 只报耗时
+                    if stats_on {
+                        let chars = req
+                            .composition_text()
+                            .chars()
+                            .filter(|c| !c.is_whitespace())
+                            .count() as u64;
+                        stats.add(&srf_stats::today(), chars, req.elapsed_ms as u64);
+                    }
+                    channel.publish(&Response::empty(req.seq));
+                    handled += 1;
+                    if last_save.elapsed() >= SAVE_EVERY && stats.is_dirty() {
+                        let _ = stats.save(&stats_path);
+                        last_save = Instant::now();
+                    }
+                    continue;
+                }
                 if req.op == Op::Learn as u8 {
                     // 上屏记录：更新词频与搭配，不产生候选
                     engine.observe(req.composition_text(), req.previous_text());
@@ -641,8 +715,13 @@ fn serve(dict: &Path, idle_exit: u64, max_requests: u64) -> Result<()> {
                     emit!("已处理 {handled} 个请求，退出");
                     break;
                 }
-                if last_save.elapsed() >= SAVE_EVERY && engine.learning().is_dirty() {
-                    let _ = engine.learning_mut().save(&learn_path);
+                if last_save.elapsed() >= SAVE_EVERY {
+                    if engine.learning().is_dirty() {
+                        let _ = engine.learning_mut().save(&learn_path);
+                    }
+                    if stats.is_dirty() {
+                        let _ = stats.save(&stats_path);
+                    }
                     last_save = Instant::now();
                 }
             }
@@ -665,6 +744,12 @@ fn serve(dict: &Path, idle_exit: u64, max_requests: u64) -> Result<()> {
             engine.learning().word_count(),
             learn_path.display()
         );
+    }
+    if stats.is_dirty() {
+        match stats.save(&stats_path) {
+            Ok(()) => emit!("输入统计已更新 → {}", stats_path.display()),
+            Err(err) => emit!("输入统计保存失败：{err}"),
+        }
     }
     // 退出信号是手动重置事件，不清掉的话下一个引擎一启动就会被立刻打死
     if let Some(h) = shutdown {
@@ -719,6 +804,20 @@ fn probe(input: &str, timeout: u32) -> Result<()> {
             c.kind
         );
     }
+    Ok(())
+}
+
+/// 模拟一次上屏统计。验证「TIP 发 → 引擎算 → 落盘」这条链路，
+/// 不用真去打字，也不用等引擎那 10 秒的落盘周期（这里直接让引擎退出落盘）。
+fn probe_stats(text: &str, elapsed_ms: u32, timeout: u32) -> Result<()> {
+    use srf_ipc::shm::Channel;
+
+    let channel = Channel::connect().context("连不上引擎进程：先运行 `srf serve`")?;
+    let seq = channel.submit(&srf_ipc::Request::stats(text, elapsed_ms));
+    channel
+        .wait_response(seq, timeout)
+        .context("引擎没有在超时内应答")?;
+    println!("已发送统计：{text:?}，用时 {elapsed_ms} ms");
     Ok(())
 }
 

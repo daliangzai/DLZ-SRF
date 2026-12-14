@@ -9,6 +9,7 @@ members = [
     "crates/srf-ui",
     "crates/srf-tip",
     "crates/srf-cli",
+    "crates/srf-stats",
 ]
 
 [workspace.package]
@@ -26,6 +27,7 @@ srf-ipc = { path = "crates/srf-ipc" }
 srf-client = { path = "crates/srf-client" }
 srf-ui = { path = "crates/srf-ui" }
 srf-tip = { path = "crates/srf-tip" }
+srf-stats = { path = "crates/srf-stats" }
 
 anyhow = "1.0.105"
 thiserror = "2.0.21"

@@ -154,6 +154,21 @@ impl EngineHandle {
         }
     }
 
+    /// 记一次上屏：上屏内容 + 这次组字用掉多少毫秒。
+    ///
+    /// 发完就走，不等应答。统计是背景信息，为了它让上屏多等一帧不值得；
+    /// 引擎没在跑时这条记录直接丢掉，也不为了统计去拉一个引擎进程。
+    pub fn record_stats(&self, text: &str, elapsed_ms: u32) {
+        if text.is_empty() {
+            return;
+        }
+        let slot = self.0.borrow();
+        let Some(channel) = slot.channel.as_ref() else {
+            return;
+        };
+        let _ = channel.submit(&srf_ipc::Request::stats(text, elapsed_ms));
+    }
+
     /// 保证托盘图标在通知区里。TIP 每次激活调一次。
     ///
     /// 托盘是设置界面唯一的常规入口，不能等用户手动敲命令；它常驻、跟引擎独立，

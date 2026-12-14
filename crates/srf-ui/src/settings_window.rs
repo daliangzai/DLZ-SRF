@@ -75,6 +75,7 @@ const ID_SPLIT: i32 = 3010;
 
 const ID_AUTOSTART: i32 = 4001;
 const ID_STATS: i32 = 4002;
+const ID_STATS_LINE: i32 = 4003;
 
 const CLASS_NAME: PCWSTR = w!("DLZSRF.SettingsWindow");
 const WINDOW_W: i32 = 640;
@@ -307,7 +308,28 @@ unsafe fn populate(hwnd: HWND, s: &Settings) {
 
         check(hwnd, ID_AUTOSTART, s.app.autostart);
         check(hwnd, ID_STATS, s.stats.enabled);
+        let _ = set_edit(hwnd, ID_STATS_LINE, &stats_summary(s));
     }
+}
+
+/// 统计摘要那一行：`今日 1234 字 · 45 字/分`。开关关着时留空。
+///
+/// 直接读 `stats.tsv`，不走 IPC：设置窗口一年打开几次，多读一个几 KB 的文本文件
+/// 比为此再加一条进程间消息划算。
+fn stats_summary(settings: &Settings) -> String {
+    if !settings.stats.enabled {
+        return String::new();
+    }
+    let store = srf_stats::Store::load(&srf_stats::path_in(&settings.dict.user_dir));
+    let today = store.on(&srf_stats::today());
+    if today.chars == 0 {
+        return String::from("今天还没有记录");
+    }
+    let speed = match today.speed() {
+        Some(v) => format!("{v:.0} 字/分"),
+        None => String::from("速度样本不足"),
+    };
+    format!("今日 {} 字 · {speed}", today.chars)
 }
 
 /// 窗口创建后把控件摆上去。
@@ -367,7 +389,7 @@ unsafe fn build_controls(hwnd: HWND, state: &mut WindowState) {
         edit(hwnd, ID_FONT_SIZE, 318, 284, 60, false);
 
         // ---- 界面与启动 ----
-        group(hwnd, "界面与启动", 16, 334, 592, 62);
+        group(hwnd, "界面与启动", 16, 334, 592, 74);
         checkbox(
             hwnd,
             "开机自启（引擎、面板、托盘，首键不等加载）",
@@ -376,7 +398,18 @@ unsafe fn build_controls(hwnd: HWND, state: &mut WindowState) {
             360,
             330,
         );
-        checkbox(hwnd, "输入统计（只在本地）", ID_STATS, 388, 360, 200);
+        checkbox(hwnd, "输入统计（只在本地）", ID_STATS, 372, 360, 230);
+        create_child(
+            hwnd,
+            w!("STATIC"),
+            &stats_summary(&state.settings),
+            0,
+            ID_STATS_LINE,
+            372,
+            386,
+            230,
+            20,
+        );
 
         label(
             hwnd,
@@ -552,6 +585,8 @@ unsafe fn on_save(hwnd: HWND, state: &mut WindowState) {
                 state.settings.app.autostart,
                 state.settings.hotkeys.paste_panel_enabled,
             );
+            // 刚勾上统计时摘要还空着，这里顺手补上（引擎要到下一次落盘才有新数字）
+            let _ = unsafe { set_edit(hwnd, ID_STATS_LINE, &stats_summary(&state.settings)) };
             let detail = if restarted {
                 "引擎会重启，下一次按键起生效。"
             } else {

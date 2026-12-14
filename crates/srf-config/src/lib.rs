@@ -372,14 +372,14 @@ impl Default for Ui {
 }
 
 /// 本地统计。全部写本地，不上报。
+///
+/// 只有一个总开关：打开就同时记每日字数、上屏次数和打字速度。
+/// 早先还分过「记录速度」「记录每日字数」两个小开关，实际用起来没人会只关掉其中一个，
+/// 留着反而让人以为关了就能少写点什么。
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct Stats {
     pub enabled: bool,
-    /// 记录打字速度。
-    pub speed: bool,
-    /// 记录每日字数。
-    pub daily_count: bool,
 }
 
 /// 热键。

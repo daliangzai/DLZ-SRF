@@ -530,6 +530,7 @@ dependencies = [
  "srf-data",
  "srf-engine",
  "srf-ipc",
+ "srf-stats",
  "srf-tip",
  "srf-ui",
  "tracing",
@@ -591,6 +592,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "srf-stats"
+version = "0.1.0"
+dependencies = [
+ "tracing",
+ "windows",
+]
+
+[[package]]
 name = "srf-tip"
 version = "0.1.0"
 dependencies = [
@@ -614,6 +623,7 @@ dependencies = [
  "srf-config",
  "srf-engine",
  "srf-ipc",
+ "srf-stats",
  "toml",
  "tracing",
  "windows",
