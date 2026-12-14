@@ -53,6 +53,15 @@ pub trait CandidateSource {
 
     /// 记录一次上屏。跨进程实现发一条 `Learn` 消息给引擎。
     fn observe(&mut self, text: &str, previous: Option<&str>);
+
+    /// 记录一次上屏，同时带上「这串字是用哪段拼音打出来的」。
+    ///
+    /// 引擎靠它自造词。默认实现退回 [`observe`]：不学自造词的来源（测试用的
+    /// 假源、只做词频的调用方）不用关心拼音。
+    fn observe_phrase(&mut self, text: &str, pinyin: &str, previous: Option<&str>) {
+        let _ = pinyin;
+        self.observe(text, previous);
+    }
 }
 /// 一次按键的结果。
 #[derive(Debug, Clone, PartialEq)]
@@ -391,7 +400,9 @@ impl Session {
                 self.phrase_prev = self.last_committed.clone();
             }
             self.committed.push_str(&cand.text);
-            self.record(&cand.text, source);
+            // 这一段吃掉的拼音是 `input[..consumed]`，自造词用它当读音
+            let pinyin = self.input[..cand.consumed].to_string();
+            self.record_phrase(&cand.text, &pinyin, source);
             self.input = rest;
             // 光标落在剩下的拼音末尾：上屏一段后立刻能看到下一段的候选
             self.caret = self.input.len();
@@ -405,13 +416,15 @@ impl Session {
         // 每段已经各自记过一次，这里补的是「这几段合起来是一个词」。
         if !self.committed.is_empty() {
             let phrase = format!("{}{}", std::mem::take(&mut self.committed), cand.text);
-            source.observe(&phrase, self.phrase_prev.as_deref());
+            // 整串拼音就是组字区里的全部内容：这正是自造词最该学的情形
+            source.observe_phrase(&phrase, &self.input, self.phrase_prev.as_deref());
             self.last_committed = Some(phrase);
             self.reset();
             return Outcome::Commit(cand.text);
         }
+        let pinyin = std::mem::take(&mut self.input);
         self.reset();
-        self.record(&cand.text, source);
+        self.record_phrase(&cand.text, &pinyin, source);
         Outcome::Commit(cand.text)
     }
 
@@ -431,6 +444,12 @@ impl Session {
 
     fn record(&mut self, text: &str, source: &mut dyn CandidateSource) {
         source.observe(text, self.last_committed.as_deref());
+        self.last_committed = Some(text.to_string());
+    }
+
+    /// 上屏一段字，并把它是用哪段拼音打出来的一起交给引擎（自造词用）。
+    fn record_phrase(&mut self, text: &str, pinyin: &str, source: &mut dyn CandidateSource) {
+        source.observe_phrase(text, pinyin, self.last_committed.as_deref());
         self.last_committed = Some(text.to_string());
     }
 
@@ -522,6 +541,11 @@ mod tests {
         fn observe(&mut self, text: &str, previous: Option<&str>) {
             Engine::observe(self, text, previous);
         }
+
+        fn observe_phrase(&mut self, text: &str, pinyin: &str, previous: Option<&str>) {
+            Engine::observe(self, text, previous);
+            Engine::learn_phrase(self, text, pinyin);
+        }
     }
 
     fn engine() -> Engine {
@@ -553,6 +577,50 @@ mod tests {
             last = sess.handle(Key::Char(c), eng);
         }
         last
+    }
+
+    /// 记下 `observe_phrase` 收到的 (字, 拼音)，用来确认 session 真把拼音传下去了。
+    struct Recorder {
+        engine: Engine,
+        seen: Vec<(String, String)>,
+    }
+
+    impl CandidateSource for Recorder {
+        fn candidates(&self, input: &str, limit: usize) -> Vec<Candidate> {
+            self.engine.candidates(input, limit)
+        }
+
+        fn observe(&mut self, text: &str, previous: Option<&str>) {
+            let _ = previous;
+            self.seen.push((text.to_string(), String::new()));
+        }
+
+        fn observe_phrase(&mut self, text: &str, pinyin: &str, previous: Option<&str>) {
+            let _ = previous;
+            self.seen.push((text.to_string(), pinyin.to_string()));
+        }
+    }
+
+    #[test]
+    fn commit_hands_the_pinyin_to_the_engine() {
+        let mut rec = Recorder {
+            engine: engine(),
+            seen: Vec::new(),
+        };
+        let mut sess = Session::new(9);
+        for c in "nihao".chars() {
+            sess.handle(Key::Char(c), &mut rec);
+        }
+        assert_eq!(
+            sess.handle(Key::Space, &mut rec),
+            Outcome::Commit("你好".into())
+        );
+        assert_eq!(
+            rec.seen.last().map(|(t, p)| (t.as_str(), p.as_str())),
+            Some(("你好", "nihao")),
+            "上屏时要带上打这段字用的拼音: {:?}",
+            rec.seen
+        );
     }
 
     #[test]

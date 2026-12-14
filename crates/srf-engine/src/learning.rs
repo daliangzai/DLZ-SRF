@@ -9,6 +9,7 @@
 //! # srf-learning v1
 //! w	你好	42          # 词 你好 被选过 42 次
 //! p	你好	世界	7      # 你好 之后选 世界 7 次
+//! u	张三丰	zhang san feng   # 自造词：张三丰 的拼音是 zhang san feng
 //! ```
 
 use std::collections::HashMap;
@@ -21,6 +22,12 @@ pub struct Learning {
     words: HashMap<String, u32>,
     /// (前一个词, 当前词) → 连续次数。
     pairs: HashMap<(String, String), u32>,
+    /// 自造词：词文本 → 音节串（空格分开）。
+    ///
+    /// 这里只记「哪个字配哪串拼音」，权重由引擎插入词库时给固定初值，
+    /// 之后的排序交给 `words` 里的次数。词库重建（换公开词表、重新解析搜狗数据）
+    /// 之后这些词照样能插回去——和 `words` 一样按文本存而不是按词条 id。
+    phrases: HashMap<String, String>,
     dirty: bool,
 }
 
@@ -81,15 +88,51 @@ impl Learning {
         self.dirty
     }
 
+    pub fn phrase_count(&self) -> usize {
+        self.phrases.len()
+    }
+
+    pub fn has_phrase(&self, text: &str) -> bool {
+        self.phrases.contains_key(text)
+    }
+
+    /// 记一个自造词。`syllables` 是空格分开的音节（`zhang san feng`）。
+    ///
+    /// 同一个词换了拼音（多音字、重新分词）时覆盖旧的：文本才是身份，
+    /// 一个词不该有两条拼音互相抢候选。
+    pub fn remember_phrase(&mut self, text: &str, syllables: &str) -> bool {
+        if text.is_empty() || syllables.is_empty() {
+            return false;
+        }
+        if self.phrases.get(text).is_some_and(|old| old == syllables) {
+            return false;
+        }
+        self.phrases.insert(text.to_string(), syllables.to_string());
+        self.dirty = true;
+        true
+    }
+
+    /// 全部自造词，`(词, 音节串)`。引擎启动时按它把词插回词库。
+    pub fn phrases(&self) -> Vec<(String, String)> {
+        self.phrases
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect()
+    }
+
     pub fn clear(&mut self) {
         self.words.clear();
         self.pairs.clear();
+        self.phrases.clear();
         self.dirty = true;
     }
 
     /// 忘记一个词（用户删词）。
     pub fn forget(&mut self, word: &str) {
         if self.words.remove(word).is_some() {
+            self.dirty = true;
+        }
+        if self.phrases.remove(word).is_some() {
             self.dirty = true;
         }
         let before = self.pairs.len();
@@ -127,6 +170,13 @@ impl Learning {
                         out.pairs.insert(((*a).to_string(), (*b).to_string()), n);
                     }
                 }
+                ["u", word, syllables] => {
+                    let syllables = syllables.trim();
+                    if !word.is_empty() && !syllables.is_empty() {
+                        out.phrases
+                            .insert((*word).to_string(), syllables.to_string());
+                    }
+                }
                 _ => {}
             }
         }
@@ -145,6 +195,11 @@ impl Learning {
         pairs.sort_by(|a, b| b.1.cmp(a.1).then_with(|| a.0.cmp(b.0)));
         for ((a, b), n) in pairs {
             s.push_str(&format!("p\t{a}\t{b}\t{n}\n"));
+        }
+        let mut phrases: Vec<_> = self.phrases.iter().collect();
+        phrases.sort_by(|a, b| a.0.cmp(b.0));
+        for (word, syllables) in phrases {
+            s.push_str(&format!("u\t{word}\t{syllables}\n"));
         }
         s
     }
@@ -236,5 +291,39 @@ mod tests {
         assert_eq!(l.boost("坏词"), 0.0);
         assert_eq!(l.pair_boost("前", "坏词"), 0.0);
         assert!(l.boost("好词") > 0.0);
+    }
+
+    #[test]
+    fn phrases_roundtrip() {
+        let mut l = Learning::new();
+        assert!(l.remember_phrase("张三丰", "zhang san feng"));
+        // 同样的词、同样的拼音：不重复写盘
+        assert!(!l.remember_phrase("张三丰", "zhang san feng"));
+        // 换了拼音要覆盖，不能同一个词两条拼音抢候选
+        assert!(l.remember_phrase("张三丰", "zhang shan feng"));
+        assert_eq!(l.phrase_count(), 1);
+
+        let text = l.to_text();
+        let back = Learning::parse(&text);
+        assert_eq!(
+            back.phrases(),
+            vec![("张三丰".to_string(), "zhang shan feng".to_string())]
+        );
+    }
+
+    #[test]
+    fn forget_also_drops_the_phrase() {
+        let mut l = Learning::new();
+        l.remember_phrase("张三丰", "zhang san feng");
+        l.forget("张三丰");
+        assert_eq!(l.phrase_count(), 0, "删词要连自造词一起删，否则还会冒出来");
+    }
+
+    #[test]
+    fn empty_phrase_is_rejected() {
+        let mut l = Learning::new();
+        assert!(!l.remember_phrase("", "zhang"));
+        assert!(!l.remember_phrase("张三丰", ""));
+        assert_eq!(l.phrase_count(), 0);
     }
 }

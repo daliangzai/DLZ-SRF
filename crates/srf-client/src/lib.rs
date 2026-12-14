@@ -216,6 +216,42 @@ impl CandidateSource for SourceRef {
             slot.channel = None;
         }
     }
+
+    /// 上屏记录 + 自造词：两条消息，先记词频再记读音。
+    ///
+    /// 分两条是因为它们各自可关：`enable_learning` 关掉只丢词频，
+    /// 自造词仍能学；`enable_auto_phrase` 关掉只丢读音，词频照常。
+    fn observe_phrase(&mut self, text: &str, pinyin: &str, previous: Option<&str>) {
+        if text.is_empty() {
+            return;
+        }
+        let mut slot = self.slot.borrow_mut();
+        // 拼音为空（标点、快捷短语）就不必发第二条
+        let extra = if pinyin.is_empty() {
+            None
+        } else {
+            Some(srf_ipc::Request::learn_phrase(text, pinyin))
+        };
+        let alive = {
+            let Some(channel) = slot.channel.as_ref() else {
+                return;
+            };
+            let mut ok = true;
+            for req in
+                std::iter::once(srf_ipc::Request::learn(text, previous)).chain(extra.into_iter())
+            {
+                let seq = channel.submit(&req);
+                if channel.wait_response(seq, LEARN_TIMEOUT_MS).is_none() {
+                    ok = false;
+                    break;
+                }
+            }
+            ok
+        };
+        if !alive {
+            slot.channel = None;
+        }
+    }
 }
 
 impl SourceRef {

@@ -104,6 +104,21 @@ const MAX_SPANS: usize = 96;
 /// 一个词最多跨几个音节。与导入器默认的 `max_syllables` 对齐，否则长词导进来也永远用不上。
 const MAX_WORD_SYLLABLES: usize = 12;
 
+/// 自造词最多几个汉字。
+///
+/// 与混拼索引的上限（8 个音节）对齐：再长的词用户只会整串打，学到也用不上，
+/// 却会一直占着学习文件。
+const MAX_PHRASE_CHARS: usize = 8;
+/// 一个音节最多几个字母（`zhuang` 六个）。
+const MAX_SYLLABLE_LEN: usize = 6;
+/// 自造词入库时的权重。词库中位数约 1900、九十分位约 26000，所以 800 让新词
+/// 稳在「有就用、没有就整句/单字」的位置，不会一把挤掉常用词。
+const PHRASE_WEIGHT: f32 = 800.0;
+/// 自造词上限。用满之后不再学新词，已有词的词频照常学。
+const MAX_PHRASES: usize = 4000;
+/// 拆音节时最多搜多少个结点。超过就放弃这次造词——正常输入几个结点就够了。
+const MAX_PHRASE_NODES: usize = 4096;
+
 /// 整个输入允许花掉的纠错代价总和。
 ///
 /// 一次规则纠错 1.5、一次相邻字母打反 2.0、一次连按 2.5、一次相邻键 4.0。
@@ -355,6 +370,149 @@ impl Engine {
         if self.config.enable_learning {
             self.learning.observe(chosen, previous);
         }
+    }
+
+    /// 自造词：把「这次上屏的字 + 用的是哪串拼音」变成一条词库里的词。
+    ///
+    /// 只在能唯一确定「每个字对应哪个音节」时才记：`zhangsanfeng` 选了「张三丰」
+    /// 可以，`nh` 选了「你好」不行（`nh` 是简拼，展开成哪几个音节没有定论），
+    /// 打错了更不行。记录时用词库里那个字的**规范音节**而不是用户打的字面音节，
+    /// 这样模糊音（`zong` ↔ `zhong`）下次两种写法都能找到这个词。
+    ///
+    /// 返回是否真的往词库里加了一条。
+    pub fn learn_phrase(&mut self, text: &str, pinyin: &str) -> bool {
+        if !self.config.enable_auto_phrase {
+            return false;
+        }
+        let Some(syls) = self.canonical_syllables(text, pinyin) else {
+            return false;
+        };
+        // 词库本来就有这个词：什么都不做。重复插入会让候选表出现两条一样的
+        if self.lexicon.has_word(&syls, text) {
+            return false;
+        }
+        // 词表有上限：自造词是用得越多越值钱的东西，但磁盘和内存不能被它吃掉
+        if self.learning.phrase_count() >= MAX_PHRASES && !self.learning.has_phrase(text) {
+            return false;
+        }
+        let names: Vec<&str> = syls.iter().map(|&s| self.table.name(s)).collect();
+        let inserted = {
+            let Engine { lexicon, table, .. } = self;
+            lexicon.insert_user(text, &names, PHRASE_WEIGHT, table)
+        };
+        if inserted {
+            self.learning.remember_phrase(text, &names.join(" "));
+        }
+        inserted
+    }
+
+    /// 把学习层里记着的自造词重新插回词库。启动时调用一次。
+    ///
+    /// 返回真的插进去几条。词库已经有（换过词表、上次导入过）就跳过。
+    pub fn restore_phrases(&mut self) -> usize {
+        let mut added = 0;
+        for (text, syllables) in self.learning.phrases() {
+            let names: Vec<&str> = syllables.split_whitespace().collect();
+            if names.is_empty() {
+                continue;
+            }
+            let mut syls = Vec::with_capacity(names.len());
+            let mut ok = true;
+            for name in &names {
+                match self.table.lookup(name) {
+                    Some(s) => syls.push(s),
+                    None => {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if !ok || self.lexicon.has_word(&syls, &text) {
+                continue;
+            }
+            let inserted = {
+                let Engine { lexicon, table, .. } = self;
+                lexicon.insert_user(&text, &names, PHRASE_WEIGHT, table)
+            };
+            if inserted {
+                added += 1;
+            }
+        }
+        added
+    }
+
+    /// 把「字 + 拼音」拆成音节，并核对每个字是不是真这么念。
+    ///
+    /// 返回 `None` 表示说不清：字数对不上、拼音切不出正好这么多音节、
+    /// 有多于一种切法、或者某个字在那条切法下念不通。宁可少学一个词，
+    /// 也不要造出一条打不出来的词。
+    fn canonical_syllables(&self, text: &str, pinyin: &str) -> Option<Vec<Syl>> {
+        let chars: Vec<char> = text.chars().collect();
+        let n = chars.len();
+        // 太长的不学：混拼索引只建到 8 个音节，更长的词只能整串打，收益也低
+        if !(2..=MAX_PHRASE_CHARS).contains(&n) {
+            return None;
+        }
+        // 只认纯字母：英文、符号、带空格的内容不造词
+        let pinyin: String = pinyin.chars().filter(|&c| c != '\'').collect();
+        if !pinyin.chars().all(|c| c.is_ascii_lowercase())
+            || pinyin.len() < n
+            || pinyin.len() > n * MAX_SYLLABLE_LEN
+        {
+            return None;
+        }
+        let bytes = pinyin.as_bytes();
+        // 深度优先枚举所有「正好 n 个音节」的切法。找到第二种就收工：
+        // 两种切法意味着有两种读音，说不清用哪个。
+        let mut found: Option<Vec<Syl>> = None;
+        let mut stack: Vec<(usize, usize, Vec<Syl>)> = vec![(0, 0, Vec::with_capacity(n))];
+        let mut nodes = 0usize;
+        while let Some((pos, idx, chosen)) = stack.pop() {
+            nodes += 1;
+            if nodes > MAX_PHRASE_NODES {
+                return None;
+            }
+            if idx == n {
+                if pos == bytes.len() {
+                    match &found {
+                        Some(prev) if *prev != chosen => return None,
+                        Some(_) => {}
+                        None => found = Some(chosen),
+                    }
+                }
+                continue;
+            }
+            let left = n - idx;
+            let rest = bytes.len() - pos;
+            // 剩下的字母要够每个字至少一个字母，也不能多到每个字都超长
+            if rest < left || rest > left * MAX_SYLLABLE_LEN {
+                continue;
+            }
+            for len in 1..=MAX_SYLLABLE_LEN.min(rest) {
+                let seg = &pinyin[pos..pos + len];
+                if self.table.lookup(seg).is_none() {
+                    continue;
+                }
+                // 这个字是不是真这么念。模糊音按等价类算：打 `zong` 也能对上「中」
+                let mut matched: Option<Syl> = None;
+                for &alt in self.table.variants(seg) {
+                    if self.lexicon.has_char_syllable(chars[idx], alt) {
+                        if matched.is_some() {
+                            matched = None; // 一个字两种念法都说得通，不学
+                            break;
+                        }
+                        matched = Some(alt);
+                    }
+                }
+                let Some(syl) = matched else {
+                    continue;
+                };
+                let mut next = chosen.clone();
+                next.push(syl);
+                stack.push((pos + len, idx + 1, next));
+            }
+        }
+        found
     }
 
     /// 生成候选。
@@ -956,6 +1114,11 @@ mod tests {
     use srf_config::Engine as EngineConfig;
 
     fn build() -> Engine {
+        build_with(Learning::new())
+    }
+
+    /// 同一套小词库，配一份指定的学习记录（用来模拟「重启后带回来」）。
+    fn build_with(learning: Learning) -> Engine {
         let mut cfg = EngineConfig::default();
         cfg.enable_fuzzy = false;
         let table = SyllableTable::new(&[]);
@@ -968,7 +1131,62 @@ mod tests {
         lex.insert("大家好", &["da", "jia", "hao"], 800.0, &table);
         lex.insert("大", &["da"], 400.0, &table);
         lex.insert("家", &["jia"], 300.0, &table);
-        Engine::new(table, lex, Bigram::new(), Learning::new(), cfg)
+        Engine::new(table, lex, Bigram::new(), learning, cfg)
+    }
+
+    #[test]
+    fn auto_phrase_learns_a_name_and_offers_it_next_time() {
+        let mut e = build();
+        // 词库里有「你好」，不该再插一条同音同形的
+        assert!(!e.learn_phrase("你好", "nihao"), "词库已有的词不重复插入");
+
+        // 「你耗」不在词库：打 nihao 选这两个字，就该被记住
+        assert!(e.learn_phrase("你耗", "nihao"), "读得通的词组要能学下来");
+        assert_eq!(e.learning().phrase_count(), 1);
+        let cands = e.candidates("nihao", 10);
+        assert!(
+            cands.iter().any(|c| c.text == "你耗"),
+            "学过的词下次要能出现在候选里: {:?}",
+            cands.iter().map(|c| &c.text).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn auto_phrase_needs_a_readable_reading() {
+        let mut e = build();
+        // 简拼 `nh` 展开成什么音节没有定论，不能拿它当读音
+        assert!(!e.learn_phrase("你耗", "nh"), "简拼不学");
+        // 「好」不念 `hei`
+        assert!(!e.learn_phrase("你好", "nihei"), "读音对不上不学");
+        // 词库外的字（`呀`）无法核对读音
+        assert!(!e.learn_phrase("你好呀", "nihaoya"), "有不认识的字不学");
+        // 长度对不上：两个字配一个音节
+        assert!(!e.learn_phrase("你耗", "nihaoaa"), "音节数和字数对不上不学");
+        assert_eq!(e.learning().phrase_count(), 0, "一条都不该学下来");
+    }
+
+    #[test]
+    fn auto_phrase_switch_off_learns_nothing() {
+        let mut e = build();
+        e.config_mut().enable_auto_phrase = false;
+        assert!(!e.learn_phrase("你耗", "nihao"));
+        assert_eq!(e.learning().phrase_count(), 0);
+    }
+
+    #[test]
+    fn phrases_come_back_after_a_restart() {
+        let mut e = build();
+        assert!(e.learn_phrase("你耗", "nihao"));
+        // 模拟重启：新引擎拿同一份学习记录
+        let mut restarted = build_with(e.learning().clone());
+        assert_eq!(restarted.restore_phrases(), 1, "自造词要插回词库");
+        assert!(
+            restarted
+                .candidates("nihao", 10)
+                .iter()
+                .any(|c| c.text == "你耗"),
+            "重启后候选里还得有"
+        );
     }
 
     #[test]

@@ -92,6 +92,28 @@ impl Lexicon {
             .unwrap_or(&[])
     }
 
+    /// 这串音节下是否已经有这个词。
+    ///
+    /// 自造词入库前先问一句：词库本来就有「你好」时，别再加一条同音同形的，
+    /// 否则候选表里会出现两条一模一样的。
+    pub fn has_word(&self, syls: &[Syl], text: &str) -> bool {
+        self.by_syls(syls)
+            .iter()
+            .any(|&id| self.words[id as usize].text == text)
+    }
+
+    /// 查「这个词是哪个音节的字」：`('长', zhang)`、`('长', chang)` 都可能为真。
+    ///
+    /// 自造词要靠它验证「这个字确实这么念」，否则用户打 `zhangsanfeng` 选了
+    /// 「张三风」，就会造出一条读音对不上的词。
+    pub fn has_char_syllable(&self, ch: char, syl: Syl) -> bool {
+        self.by_syls(&[syl]).iter().any(|&id| {
+            let text = &self.words[id as usize].text;
+            let mut it = text.chars();
+            it.next() == Some(ch) && it.next().is_none()
+        })
+    }
+
     /// 混拼查词（`zhongg` → 中国，`beijdx` → 北京大学）。
     pub fn by_mixed(&self, input: &str) -> &[u32] {
         self.by_mixed.get(input).map(Vec::as_slice).unwrap_or(&[])
@@ -202,6 +224,21 @@ impl Lexicon {
         if let Some(w) = self.words.get_mut(id as usize) {
             w.user = true;
         }
+    }
+
+    /// 插入一个用户层的词（自造词、个人词库）。音节不合法时返回 `false`。
+    pub fn insert_user(
+        &mut self,
+        text: &str,
+        syllables: &[&str],
+        weight: f32,
+        table: &SyllableTable,
+    ) -> bool {
+        if !self.insert(text, syllables, weight, table) {
+            return false;
+        }
+        self.mark_user(self.words.len() as u32 - 1);
+        true
     }
 
     /// 解析 KVD 文本。返回 `(词条数, 丢弃行数)`。

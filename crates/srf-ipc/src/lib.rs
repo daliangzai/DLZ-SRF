@@ -79,6 +79,12 @@ pub enum Op {
     /// 与 `Learn` 分开是因为两者不同步：学习可以关，统计可以关，
     /// 关掉其中一个不该顺手带走另一个。
     Stats = 2,
+    /// 记录「这串字是用哪段拼音打的」，供引擎自造词。
+    ///
+    /// 单独一条消息而不是塞进 `Learn`：`Learn` 已经占了 `composition`（上屏文本）
+    /// 和 `previous`（上一个词）两个缓冲，再往里塞拼音就得改共享区布局、升版本号。
+    /// 拆成两条消息则一份布局都不用动—— `Learn` 照旧学词频，这一条只学读音。
+    LearnPhrase = 3,
 }
 
 impl Op {
@@ -86,6 +92,7 @@ impl Op {
         match v {
             1 => Self::Learn,
             2 => Self::Stats,
+            3 => Self::LearnPhrase,
             _ => Self::Candidates,
         }
     }
@@ -186,6 +193,28 @@ impl Request {
         req.set_composition(text);
         req.elapsed_ms = elapsed_ms.min(u16::MAX as u32) as u16;
         req
+    }
+
+    /// 造一条自造词消息：上屏的字 + 打它的拼音。
+    ///
+    /// 缓冲是复用的：`composition` 放拼音，`previous` 放上屏文本。拼音最长
+    /// 128 字节（约 21 个音节），上屏文本最长 96 字节（32 个汉字），都够用。
+    pub fn learn_phrase(text: &str, pinyin: &str) -> Self {
+        let mut req = Request::zeroed();
+        req.op = Op::LearnPhrase as u8;
+        req.set_composition(pinyin);
+        req.set_previous(text);
+        req
+    }
+
+    /// 自造词消息里的拼音。
+    pub fn phrase_pinyin(&self) -> &str {
+        self.composition_text()
+    }
+
+    /// 自造词消息里上屏的字。
+    pub fn phrase_text(&self) -> &str {
+        self.previous_text().unwrap_or("")
     }
 }
 
@@ -289,6 +318,16 @@ mod tests {
         assert_eq!(req.elapsed_ms, 4321);
         // 超过 u16 的用时截断，不让它回绕成一个很小的值
         assert_eq!(Request::stats("你好", 90_000).elapsed_ms, u16::MAX);
+    }
+
+    #[test]
+    fn phrase_message_carries_text_and_pinyin() {
+        let req = Request::learn_phrase("张三丰", "zhangsanfeng");
+        assert_eq!(req.op, Op::LearnPhrase as u8);
+        assert_eq!(req.phrase_pinyin(), "zhangsanfeng");
+        assert_eq!(req.phrase_text(), "张三丰");
+        // 两条学习消息共用一块缓冲，不能互相踩
+        assert_eq!(req.composition_text(), "zhangsanfeng");
     }
 
     #[test]

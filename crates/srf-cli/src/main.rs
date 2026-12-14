@@ -625,6 +625,9 @@ fn serve(dict: &Path, idle_exit: u64, max_requests: u64) -> Result<()> {
     };
     let learned_words = learning.word_count();
     let mut engine = Engine::new(table, lex, Bigram::new(), learning, settings.engine.clone());
+    // 自造词：上次学到的词按文本重新插回词库。换过词表也照样认，
+    // 只有「词表本来就有这个词」时才跳过。
+    let restored = engine.restore_phrases();
     if settings.engine.grammar_weight > 0.0
         && let Some(path) = find_grammar(dict)
     {
@@ -640,7 +643,7 @@ fn serve(dict: &Path, idle_exit: u64, max_requests: u64) -> Result<()> {
         }
     }
     emit!(
-        "词库 {added} 条（跳过 {skipped}），加载 {:.0?}；学习记录 {learned_words} 词",
+        "词库 {added} 条（跳过 {skipped}），加载 {:.0?}；学习记录 {learned_words} 词，自造词 {restored} 条",
         started.elapsed()
     );
 
@@ -697,6 +700,19 @@ fn serve(dict: &Path, idle_exit: u64, max_requests: u64) -> Result<()> {
                 if req.op == Op::Learn as u8 {
                     // 上屏记录：更新词频与搭配，不产生候选
                     engine.observe(req.composition_text(), req.previous_text());
+                    channel.publish(&Response::empty(req.seq));
+                    handled += 1;
+                    if last_save.elapsed() >= SAVE_EVERY && engine.learning().is_dirty() {
+                        let _ = engine.learning_mut().save(&learn_path);
+                        last_save = Instant::now();
+                    }
+                    continue;
+                }
+                if req.op == Op::LearnPhrase as u8 {
+                    // 自造词：上屏的字 + 打它的拼音。学不学由引擎按开关和读音判断，
+                    // 这里只管转发——TIP 不该知道「哪种拼音算说得清」。
+                    let pinyin = req.phrase_pinyin().to_ascii_lowercase();
+                    engine.learn_phrase(req.phrase_text(), &pinyin);
                     channel.publish(&Response::empty(req.seq));
                     handled += 1;
                     if last_save.elapsed() >= SAVE_EVERY && engine.learning().is_dirty() {
