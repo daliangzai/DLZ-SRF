@@ -15,6 +15,7 @@
 | 逐字组词：段落候选 + 拼音内光标 + 音节分隔显示 | 完成 |
 | 拼音与候选分窗显示（拼音走独立小窗）| 完成（可开关）|
 | 输入统计（每日字数、上屏次数、打字速度）| 完成（`srf stats`，只存本地）|
+| 候选横排 / 竖排 | 完成（竖排一行一词）|
 | 中文标点成对自动补全（`【】`、`（）`、`“”`）| 完成 |
 | 中文输入下的原样英文候选 | 完成 |
 | 命令行试打 `srf type` | 完成 |
@@ -57,6 +58,16 @@ cargo run -p srf-cli --release -- type nihao --verbose
 cargo run -p srf-cli --release -- type zongguo --fuzzy
 cargo run -p srf-cli --release -- type woxihuannizuodecai --grammar-weight 0   # 关掉语言模型对照
 ```
+
+看输入统计（打多少字、多快，只存本机 `user\stats.tsv`）：
+
+```powershell
+"%LOCALAPPDATA%\DLZ-SRF\bin\srf.exe" stats            # 今日 + 总计 + 最近 7 天
+"%LOCALAPPDATA%\DLZ-SRF\bin\srf.exe" stats --days 30  # 看最近 30 天
+```
+
+统计开关在设置界面「输入统计（只在本地）」。关掉之后 TIP 不再上报，文件原样留着；
+再打开是接着累加，不会清零。
 
 ## 目录
 

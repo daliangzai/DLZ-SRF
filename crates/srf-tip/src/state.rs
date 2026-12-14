@@ -742,7 +742,13 @@ impl TipState {
         let Some(win) = self.window.as_mut() else {
             return;
         };
-        win.update(&items, &hint, self.session.highlight(), &appearance);
+        win.update(
+            &items,
+            &hint,
+            self.session.highlight(),
+            self.settings.ui.horizontal,
+            &appearance,
+        );
         // 分窗显示时拼音条占住光标正下方，候选要再往下让一个拼音条的高度
         let gap = if self.split_active {
             self.comp_window.as_ref().map(|w| w.height()).unwrap_or(0) + 10

@@ -28,8 +28,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     KLF_SETFORPROCESS, LoadKeyboardLayoutW, MAPVK_VK_TO_VSC, MapVirtualKeyW, SetFocus,
 };
 use windows::Win32::UI::TextServices::{
-    CLSID_TF_InputProcessorProfiles, ITfInputProcessorProfileMgr,
-    ITfKeystrokeMgr, ITfThreadMgr,
+    CLSID_TF_InputProcessorProfiles, ITfInputProcessorProfileMgr, ITfKeystrokeMgr, ITfThreadMgr,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, PostMessageW,

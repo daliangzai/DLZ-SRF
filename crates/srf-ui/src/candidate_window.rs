@@ -62,6 +62,8 @@ struct WindowState {
     hint: String,
     /// 本页里被高亮的候选下标，方向键移动它
     highlight: usize,
+    /// 横排（一行排开）还是竖排（每个候选一行）
+    horizontal: bool,
     width: i32,
     height: i32,
     corner: i32,
@@ -106,6 +108,7 @@ impl CandidateWindow {
                 rects: Vec::new(),
                 hint: String::new(),
                 highlight: 0,
+                horizontal: true,
                 width: 240,
                 height: 40,
                 corner: 10,
@@ -149,11 +152,13 @@ impl CandidateWindow {
     /// 换一批候选并重新排版。窗口大小按实测文字宽度算，不会截断。
     ///
     /// `highlight` 是本页里要强调的那个，空格上屏的就是它。
+    /// `horizontal` 决定横排还是竖排：横排一页一行，竖排每个候选占一行。
     pub fn update(
         &mut self,
         items: &[String],
         hint: &str,
         highlight: usize,
+        horizontal: bool,
         appearance: &Appearance,
     ) {
         unsafe {
@@ -162,6 +167,7 @@ impl CandidateWindow {
             st.items.clear();
             st.items.extend(items.iter().cloned());
             st.highlight = highlight.min(st.items.len().saturating_sub(1));
+            st.horizontal = horizontal;
             if st.hint != hint {
                 st.hint.clear();
                 st.hint.push_str(hint);
@@ -295,7 +301,10 @@ pub(crate) fn work_area(x: i32, y: i32) -> RECT {
     }
 }
 
-/// 按实测宽度排一行，再把窗口收紧到内容大小。
+/// 按实测宽度排版，再把窗口收紧到内容大小。
+///
+/// 横排：一页一行，候选首尾相接；竖排：每个候选一行，序号与文字左对齐。
+/// 两条路都不截断文字，宽度按最长的那一条算。
 unsafe fn layout(hwnd: HWND) {
     unsafe {
         let st = &mut *state_of(hwnd);
@@ -316,23 +325,8 @@ unsafe fn layout(hwnd: HWND) {
 
         let pad = (st.font_size / 3).max(5);
         let gap = pad;
-        let mut x = pad;
         st.rects.clear();
         let mut widest = 0;
-        for (i, item) in st.items.iter().enumerate() {
-            let label = format!("{}.{}", i + 1, item);
-            let wide: Vec<u16> = label.encode_utf16().collect();
-            let mut size = SIZE::default();
-            let _ = GetTextExtentPoint32W(hdc, &wide, &mut size);
-            st.rects.push(RECT {
-                left: x,
-                top: pad,
-                right: x + size.cx,
-                bottom: pad + size.cy,
-            });
-            widest = widest.max(size.cy);
-            x += size.cx + gap;
-        }
         let mut hint_w = 0;
         if !st.hint.is_empty() {
             let wide: Vec<u16> = st.hint.encode_utf16().collect();
@@ -341,14 +335,67 @@ unsafe fn layout(hwnd: HWND) {
             hint_w = size.cx + gap;
         }
 
+        let mut content_w = 0;
+        if st.horizontal {
+            let mut x = pad;
+            for (i, item) in st.items.iter().enumerate() {
+                let label = format!("{}.{}", i + 1, item);
+                let wide: Vec<u16> = label.encode_utf16().collect();
+                let mut size = SIZE::default();
+                let _ = GetTextExtentPoint32W(hdc, &wide, &mut size);
+                st.rects.push(RECT {
+                    left: x,
+                    top: pad,
+                    right: x + size.cx,
+                    bottom: pad + size.cy,
+                });
+                widest = widest.max(size.cy);
+                x += size.cx + gap;
+            }
+            content_w = x;
+        } else {
+            // 竖排：先量最长的一行，再按这个宽度排每一行，行与行之间留半个字高
+            let line_h = st.font_size + st.font_size / 2;
+            let mut widths = Vec::with_capacity(st.items.len());
+            for (i, item) in st.items.iter().enumerate() {
+                let wide: Vec<u16> = format!("{}.{}", i + 1, item).encode_utf16().collect();
+                let mut size = SIZE::default();
+                let _ = GetTextExtentPoint32W(hdc, &wide, &mut size);
+                widths.push(size.cy);
+                content_w = content_w.max(size.cx);
+            }
+            // 页码挤在右上角，别让它把每行都撑宽
+            content_w = content_w.max(hint_w.saturating_sub(gap));
+            let mut y = pad;
+            for cy in widths {
+                // 逐行的 rect 撑满整行宽度：点一行里任何位置都能选中它
+                st.rects.push(RECT {
+                    left: pad,
+                    top: y,
+                    right: pad + content_w,
+                    bottom: y + cy,
+                });
+                widest = widest.max(cy);
+                y += line_h;
+            }
+        }
+
         SelectObject(hdc, old);
         ReleaseDC(Some(hwnd), hdc);
 
-        // 只有一两个候选时窗口会窄到几十像素，看着像闪一下。
-        // 给个最小宽度，让它在拼音还没敲全的时候也稳得住。
-        let min_width = st.font_size * 7;
-        st.width = (x + hint_w + pad).max(min_width);
-        st.height = (widest.max(st.font_size)).max(pad * 2) + pad * 2;
+        if st.horizontal {
+            // 只有一两个候选时窗口会窄到几十像素，看着像闪一下。
+            // 给个最小宽度，让它在拼音还没敲全的时候也稳得住。
+            let min_width = st.font_size * 7;
+            st.width = (content_w + hint_w + pad).max(min_width);
+            st.height = (widest.max(st.font_size)).max(pad * 2) + pad * 2;
+        } else {
+            // 竖排的高度由行数决定，行距已经算进每个 rect 的 top；
+            // 末行下面留一个 pad 的余量，别让文字贴着圆角
+            let last_bottom = st.rects.last().map(|r| r.bottom).unwrap_or(pad);
+            st.width = (content_w + hint_w + pad * 2).max(st.font_size * 6);
+            st.height = last_bottom + pad * 2;
+        }
     }
 }
 
@@ -446,18 +493,32 @@ unsafe fn paint(hwnd: HWND) {
         if !st.hint.is_empty() {
             SetTextColor(hdc, colorref(Color::rgb(128, 128, 138)));
             let mut wide: Vec<u16> = st.hint.encode_utf16().collect();
+            // 横排时页码靠右居中；竖排时窗口很高，页码要留在顶端那一行，
+            // 不能让 DT_SINGLELINE 把它垂直居中到整窗中间。
+            let (top, bottom) = if st.horizontal {
+                (
+                    st.rects.first().map(|x| x.top).unwrap_or(0),
+                    st.rects.first().map(|x| x.bottom).unwrap_or(st.height),
+                )
+            } else {
+                (
+                    st.rects.first().map(|x| x.top).unwrap_or(0),
+                    st.font_size + 8,
+                )
+            };
             let mut r = RECT {
                 left: (st.width - st.font_size * 4).max(0),
-                top: st.rects.first().map(|x| x.top).unwrap_or(0),
+                top,
                 right: st.width - 6,
-                bottom: st.height,
+                bottom,
             };
             DrawTextW(
                 hdc,
                 &mut wide,
                 &mut r,
                 windows::Win32::Graphics::Gdi::DT_RIGHT
-                    | windows::Win32::Graphics::Gdi::DT_SINGLELINE,
+                    | windows::Win32::Graphics::Gdi::DT_SINGLELINE
+                    | windows::Win32::Graphics::Gdi::DT_VCENTER,
             );
         }
 

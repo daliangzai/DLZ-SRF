@@ -21,6 +21,7 @@
 | 候选窗（GDI）、光标跟随、点击上屏、方向键高亮 | `srf-ui/src/candidate_window.rs` |
 | 通知区托盘图标（右键「设置」/「退出」）| `srf-ui/src/tray.rs`、`srf-cli` `tray` |
 | 拼音与候选分窗显示（拼音走独立小窗，拿不到光标时退回同窗）| `srf-ui/src/composition_window.rs`、`srf-tip` `state.rs` |
+| 候选横排 / 竖排（竖排一行一词，点整行都选中）| `srf-ui/src/candidate_window.rs` `layout()`，`examples/candidates.rs` 可单独预览 |
 | 输入统计（每日字数、上屏次数、打字速度）| `crates/srf-stats`，`srf-cli` `serve` 收 `Op::Stats`，`srf stats` 查看 |
 | 粘贴板输入面板（全局热键，游戏用）| `srf-ui/src/panel.rs`、`panel_host.rs` |
 | 设置界面（页码、模糊、纠错、学习、标点、全角、语言模型、外观、自启、统计开关等）| `srf-ui/src/settings_window.rs` |
@@ -36,7 +37,6 @@
 | 功能 | 配置字段 | 缺什么 |
 | --- | --- | --- |
 | 候选窗高斯模糊 | `appearance.enable_blur` / `mode` / `blur_radius` | 候选窗是 GDI 实色绘制，没有 GPU 层；`BackdropMode::{Acrylic,Refraction}` 和 `effective_mode()` 全无调用点 |
-| 候选横排 / 竖排 | `ui.horizontal` | 绘制层只实现了横排，字段只在设置界面里读写 |
 | 时间感知排序 | `rank.time_aware` | 排序里没有时间因子 |
 | 应用感知排序 | `rank.app_aware` | 设计上先搁置，字段先留着 |
 | 本地小模型重排 | `rank.local_rerank` | 没有模型、没有重排钩子 |
@@ -72,8 +72,8 @@
 
 ## 建议顺序
 
-1. **把「开关骗人」的项补上或删掉**：统计与分窗显示已经落地（2026-06），
-   剩下候选横竖排与模糊背景；模糊要引入 GPU 绘制，是候选窗的一次重写，单独排期。
+1. **把「开关骗人」的项补上或删掉**：统计、分窗显示、候选横竖排已经落地（2026-06），
+   剩下模糊背景——它要引入 GPU 绘制，是候选窗的一次重写，单独排期。
 2. **搜狗个人词库导入**：手感迁移收益最大的一块，但成本最高（私有编码）。
    可以先做「导出为文本再导入」的折中，绕开熵编码。
 3. **细胞词库与手动同步**：依赖 2 的读取路径，做完 2 之后是顺手的延伸。
