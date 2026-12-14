@@ -22,6 +22,7 @@ use clap::{Parser, Subcommand};
 use srf_config::Settings;
 use srf_data::gram::Grammar;
 use srf_engine::Engine;
+use srf_engine::TimeSlot;
 use srf_engine::import::{ImportOptions, convert};
 use srf_engine::learning::Learning;
 use srf_engine::lexicon::{Bigram, Lexicon};
@@ -73,6 +74,10 @@ enum Command {
         /// 语言模型权重，0 表示不用
         #[arg(long)]
         grammar_weight: Option<f32>,
+        /// 假装现在是几点（0–23），用来对照时间感知排序的效果。
+        /// 省略时用系统时钟；传 `--hour 24` 表示「不知道几点」，不加时段分。
+        #[arg(long)]
+        hour: Option<u32>,
     },
     /// 作为引擎进程运行：持有词库，通过共享内存回答 TIP 的请求
     Serve {
@@ -193,6 +198,7 @@ fn main() -> Result<()> {
             verbose,
             grammar,
             grammar_weight,
+            hour,
         } => type_input(
             &input,
             &dict,
@@ -202,6 +208,7 @@ fn main() -> Result<()> {
             verbose,
             grammar.as_deref(),
             grammar_weight,
+            hour.unwrap_or_else(local_hour),
         ),
         Command::Serve {
             dict,
@@ -441,6 +448,7 @@ fn type_input(
     verbose: bool,
     grammar: Option<&Path>,
     grammar_weight: Option<f32>,
+    hour: u32,
 ) -> Result<()> {
     let rules = if fuzzy { fuzzy_rules() } else { Vec::new() };
     let corrections = if correct {
@@ -469,6 +477,13 @@ fn type_input(
     );
     if let Some(weight) = grammar_weight {
         engine.config_mut().grammar_weight = weight;
+    }
+    // 时间感知排序：试打时也按时钟来，这样命令行看到的顺序和 TIP 里一致。
+    // `--hour` 可以假装成别的时段，用来对照加分到底有没有起作用。
+    let slot = TimeSlot::from_hour(hour);
+    engine.set_time_slot(slot);
+    if verbose {
+        eprintln!("时段 {slot:?}（{hour} 点）");
     }
     if engine.config().grammar_weight > 0.0 {
         let path = grammar
@@ -585,6 +600,8 @@ fn serve(dict: &Path, idle_exit: u64, max_requests: u64) -> Result<()> {
     let stats_path = srf_stats::path_in(&settings.dict.user_dir);
     let stats_on = settings.stats.enabled;
     let mut stats = srf_stats::Store::load(&stats_path);
+    // 时间感知排序：开关关着就完全不读时钟，也别在每轮循环里判断
+    let time_aware = settings.rank.time_aware;
 
     // 模糊音与纠错是两种不同的东西，分开交给音节表：
     // 模糊音是「两种写法都对」（`zong` ↔ `zhong`），做成等价类；
@@ -647,6 +664,14 @@ fn serve(dict: &Path, idle_exit: u64, max_requests: u64) -> Result<()> {
         {
             emit!("收到重启请求，退出");
             break;
+        }
+        // 时间感知排序：过了一个时段才更新一次。引擎是长驻进程，
+        // 早上开着，到中午同一个进程还得知道现在是中午。
+        if time_aware {
+            let slot = srf_engine::TimeSlot::from_hour(local_hour());
+            if slot != engine.time_slot() {
+                engine.set_time_slot(slot);
+            }
         }
         match channel.wait_request(wait_ms) {
             Some(req) => {
@@ -771,6 +796,20 @@ fn load_settings() -> Settings {
             emit!("配置读不出来（{err}），按默认值启动");
             Settings::default()
         }
+    }
+}
+
+/// 本机当前小时（0–23）。读不出来时返回 24——`TimeSlot::from_hour` 会把它判成
+/// 「不知道几点」，于是不加时段分，而不是错加一个时段的分。
+fn local_hour() -> u32 {
+    #[cfg(windows)]
+    unsafe {
+        let st = windows::Win32::System::SystemInformation::GetLocalTime();
+        st.wHour as u32
+    }
+    #[cfg(not(windows))]
+    {
+        24
     }
 }
 

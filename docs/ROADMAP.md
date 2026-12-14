@@ -23,6 +23,7 @@
 | 拼音与候选分窗显示（拼音走独立小窗，拿不到光标时退回同窗）| `srf-ui/src/composition_window.rs`、`srf-tip` `state.rs` |
 | 候选横排 / 竖排（竖排一行一词，点整行都选中）| `srf-ui/src/candidate_window.rs` `layout()`，`examples/candidates.rs` 可单独预览 |
 | 中英混输开关（关掉后候选里不再附原样英文）| `srf-engine` `candidates()`，设置界面「中英混输」|
+| 时间感知排序（早上先出「早上」，深夜先出「晚安」）| `srf-engine` `TimeSlot`/`time_bonus()`，`srf-cli` 每轮按时钟刷新；`srf type --hour N` 可对照 |
 | 输入统计（每日字数、上屏次数、打字速度）| `crates/srf-stats`，`srf-cli` `serve` 收 `Op::Stats`，`srf stats` 查看 |
 | 粘贴板输入面板（全局热键，游戏用）| `srf-ui/src/panel.rs`、`panel_host.rs` |
 | 设置界面（页码、模糊、纠错、学习、标点、全角、语言模型、外观、自启、统计开关等）| `srf-ui/src/settings_window.rs` |
@@ -38,7 +39,6 @@
 | 功能 | 配置字段 | 缺什么 |
 | --- | --- | --- |
 | 候选窗高斯模糊 | `appearance.enable_blur` / `mode` / `blur_radius` | 候选窗是 GDI 实色绘制，没有 GPU 层；`BackdropMode::{Acrylic,Refraction}` 和 `effective_mode()` 全无调用点 |
-| 时间感知排序 | `rank.time_aware` | 排序里没有时间因子 |
 | 应用感知排序 | `rank.app_aware` | 设计上先搁置，字段先留着 |
 | 本地小模型重排 | `rank.local_rerank` | 没有模型、没有重排钩子 |
 | 可编程候选槽 | `ui.plugin_dir` | 没有插件加载器与候选槽 ABI |

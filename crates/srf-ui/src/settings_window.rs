@@ -62,6 +62,7 @@ const ID_PUNCT: i32 = 2005;
 const ID_WIDTH: i32 = 2006;
 const ID_GRAMMAR: i32 = 2007;
 const ID_MIXED_EN: i32 = 2008;
+const ID_TIME_AWARE: i32 = 2009;
 
 const ID_FOLLOW: i32 = 3001;
 const ID_BLUR: i32 = 3002;
@@ -81,7 +82,7 @@ const ID_STATS_LINE: i32 = 4003;
 const CLASS_NAME: PCWSTR = w!("DLZSRF.SettingsWindow");
 const WINDOW_W: i32 = 640;
 /// 客户区高度按最后一排按钮（y=446、高 30）加 12 像素留白，再补上标题栏与边框。
-const WINDOW_H: i32 = 532;
+const WINDOW_H: i32 = 560;
 
 struct WindowState {
     settings: Settings,
@@ -301,6 +302,7 @@ unsafe fn populate(hwnd: HWND, s: &Settings) {
         check(hwnd, ID_WIDTH, s.engine.full_width);
         check(hwnd, ID_GRAMMAR, s.engine.grammar_weight > 0.0);
         check(hwnd, ID_MIXED_EN, s.engine.enable_mixed_en);
+        check(hwnd, ID_TIME_AWARE, s.rank.time_aware);
 
         check(hwnd, ID_FOLLOW, s.appearance.follow_system_theme);
         check(hwnd, ID_BLUR, s.appearance.enable_blur);
@@ -338,7 +340,7 @@ fn stats_summary(settings: &Settings) -> String {
 unsafe fn build_controls(hwnd: HWND, state: &mut WindowState) {
     unsafe {
         // ---- 输入引擎 ----
-        group(hwnd, "输入引擎", 16, 8, 592, 152);
+        group(hwnd, "输入引擎", 16, 8, 592, 180);
         label(hwnd, "每页候选数", 32, 36, 90);
         edit(hwnd, ID_PAGE_SIZE, 126, 32, 52, true);
         checkbox(
@@ -377,38 +379,46 @@ unsafe fn build_controls(hwnd: HWND, state: &mut WindowState) {
             340,
         );
         checkbox(hwnd, "整句搭配（语言模型）", ID_GRAMMAR, 380, 120, 210);
+        checkbox(
+            hwnd,
+            "时间感知排序（早上先出「早上」）",
+            ID_TIME_AWARE,
+            32,
+            148,
+            300,
+        );
 
         // ---- 外观 ----
-        group(hwnd, "候选窗外观", 16, 168, 592, 158);
-        checkbox(hwnd, "跟随系统深浅色", ID_FOLLOW, 32, 196, 170);
-        checkbox(hwnd, "背景模糊", ID_BLUR, 212, 196, 140);
-        checkbox(hwnd, "显示页码", ID_PAGE_HINT, 362, 196, 140);
-        checkbox(hwnd, "横排候选", ID_HORIZONTAL, 32, 224, 140);
-        checkbox(hwnd, "拼音与候选分窗显示", ID_SPLIT, 212, 224, 200);
+        group(hwnd, "候选窗外观", 16, 196, 592, 158);
+        checkbox(hwnd, "跟随系统深浅色", ID_FOLLOW, 32, 224, 170);
+        checkbox(hwnd, "背景模糊", ID_BLUR, 212, 224, 140);
+        checkbox(hwnd, "显示页码", ID_PAGE_HINT, 362, 224, 140);
+        checkbox(hwnd, "横排候选", ID_HORIZONTAL, 32, 252, 140);
+        checkbox(hwnd, "拼音与候选分窗显示", ID_SPLIT, 212, 252, 200);
 
-        label(hwnd, "不透明度", 32, 256, 70);
-        edit(hwnd, ID_OPACITY, 104, 252, 60, false);
-        label(hwnd, "模糊半径", 190, 256, 70);
-        edit(hwnd, ID_BLUR_RADIUS, 262, 252, 60, false);
-        label(hwnd, "圆角", 346, 256, 40);
-        edit(hwnd, ID_CORNER, 390, 252, 60, false);
+        label(hwnd, "不透明度", 32, 284, 70);
+        edit(hwnd, ID_OPACITY, 104, 280, 60, false);
+        label(hwnd, "模糊半径", 190, 284, 70);
+        edit(hwnd, ID_BLUR_RADIUS, 262, 280, 60, false);
+        label(hwnd, "圆角", 346, 284, 40);
+        edit(hwnd, ID_CORNER, 390, 280, 60, false);
 
-        label(hwnd, "字体", 32, 288, 40);
-        edit(hwnd, ID_FONT, 76, 284, 180, false);
-        label(hwnd, "字号", 274, 288, 40);
-        edit(hwnd, ID_FONT_SIZE, 318, 284, 60, false);
+        label(hwnd, "字体", 32, 316, 40);
+        edit(hwnd, ID_FONT, 76, 312, 180, false);
+        label(hwnd, "字号", 274, 316, 40);
+        edit(hwnd, ID_FONT_SIZE, 318, 312, 60, false);
 
         // ---- 界面与启动 ----
-        group(hwnd, "界面与启动", 16, 334, 592, 74);
+        group(hwnd, "界面与启动", 16, 362, 592, 74);
         checkbox(
             hwnd,
             "开机自启（引擎、面板、托盘，首键不等加载）",
             ID_AUTOSTART,
             32,
-            360,
+            388,
             330,
         );
-        checkbox(hwnd, "输入统计（只在本地）", ID_STATS, 372, 360, 230);
+        checkbox(hwnd, "输入统计（只在本地）", ID_STATS, 372, 388, 230);
         create_child(
             hwnd,
             w!("STATIC"),
@@ -416,7 +426,7 @@ unsafe fn build_controls(hwnd: HWND, state: &mut WindowState) {
             0,
             ID_STATS_LINE,
             372,
-            386,
+            414,
             230,
             20,
         );
@@ -425,14 +435,14 @@ unsafe fn build_controls(hwnd: HWND, state: &mut WindowState) {
             hwnd,
             &format!("配置文件：{}", state.path.display()),
             32,
-            412,
+            440,
             560,
         );
 
-        button(hwnd, "保存并生效", ID_SAVE, 16, 446, 140);
-        button(hwnd, "恢复默认", ID_RESET, 168, 446, 120);
-        button(hwnd, "重启引擎", ID_RESTART, 300, 446, 120);
-        button(hwnd, "打开配置文件", ID_OPEN, 432, 446, 160);
+        button(hwnd, "保存并生效", ID_SAVE, 16, 474, 140);
+        button(hwnd, "恢复默认", ID_RESET, 168, 474, 120);
+        button(hwnd, "重启引擎", ID_RESTART, 300, 474, 120);
+        button(hwnd, "打开配置文件", ID_OPEN, 432, 474, 160);
 
         // 统一字体。系统默认 GUI 字体在 4K 上偏小，用雅黑 14px。
         let family = wide("Microsoft YaHei UI");
@@ -557,6 +567,7 @@ unsafe fn collect(hwnd: HWND, state: &mut WindowState) {
         s.engine.enable_correction = is_checked(hwnd, ID_CORRECTION);
         s.engine.enable_learning = is_checked(hwnd, ID_LEARNING);
         s.engine.enable_mixed_en = is_checked(hwnd, ID_MIXED_EN);
+        s.rank.time_aware = is_checked(hwnd, ID_TIME_AWARE);
         s.engine.chinese_punct = is_checked(hwnd, ID_PUNCT);
         s.engine.full_width = is_checked(hwnd, ID_WIDTH);
         // 勾上就是 1.0（与 Rime 默认一致），取消就是 0（彻底关掉语言模型）

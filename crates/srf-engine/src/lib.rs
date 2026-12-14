@@ -122,6 +122,15 @@ const ABBREV_PENALTY: f32 = -7.0;
 /// 0.4 足够翻过来，又不会把真正的动词「把」顶掉（它不是单字句末）。
 const SENTENCE_FINAL_BONUS: f32 = 0.4;
 
+/// 时段词的加分。
+///
+/// 早上打 `zaoshanghao`，「早上好」和「早上耗」同音，词频分不出对错；
+/// 但「早上」这两个字本身在上午出现，就是「人此刻想说的」这条证据。
+/// 0.6 足够抹平常见同音词的词频差，又不至于把「早上」硬压到「章上」这类
+/// 更常用的词前面——那只在用户真的打了 `zhangshang` 时才有冲突，
+/// 而它们的词频差远大于 0.6。
+const TIME_BONUS: f32 = 0.6;
+
 /// 句末语气词。只收单字，且是「放在句尾才自然」的那批。
 fn is_sentence_final(c: char) -> bool {
     matches!(
@@ -186,6 +195,54 @@ impl Tail {
 
 const NO_PREV: u32 = u32::MAX;
 
+/// 一天里的时段。排序只看这几个粗粒度分段：再细分（比如按小时）就要更高的
+/// 时间准确性，而用户对「早上 / 中午 / 下午 / 晚上 / 深夜」的感知本来就是模糊的。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TimeSlot {
+    Morning,
+    Noon,
+    Afternoon,
+    Evening,
+    /// 深夜（0–4 点）。这时候人要么在熬夜赶工，要么该睡了，
+    /// 「晚安」和「睡」是高频词。
+    LateNight,
+    /// 不知道现在几点（时钟读不出来）。此时不加任何时段分。
+    #[default]
+    Unknown,
+}
+
+impl TimeSlot {
+    /// 从小时（0–23）判断时段。
+    pub fn from_hour(hour: u32) -> Self {
+        match hour {
+            5..=10 => Self::Morning,
+            11..=13 => Self::Noon,
+            14..=17 => Self::Afternoon,
+            18..=22 => Self::Evening,
+            23 | 0..=4 => Self::LateNight,
+            _ => Self::Unknown,
+        }
+    }
+
+    /// 这个时段最可能出现的词。判断用「候选以它开头」：
+    /// 命中「早上」就等于同时命中「早上好」「早上吃过了」。
+    fn words(self) -> &'static [&'static str] {
+        match self {
+            Self::Morning => &["早上", "早安", "早饭", "早餐", "上午", "早点", "起床"],
+            Self::Noon => &["中午", "午饭", "午餐", "午休", "吃饭"],
+            Self::Afternoon => &["下午", "午后", "下班"],
+            Self::Evening => &["晚上", "晚饭", "晚餐", "晚安", "下班", "回家"],
+            Self::LateNight => &["晚安", "睡了", "睡觉", "熬夜", "明天"],
+            Self::Unknown => &[],
+        }
+    }
+
+    /// 候选文本是否属于这个时段。
+    fn matches(self, text: &str) -> bool {
+        self.words().iter().any(|w| text.starts_with(w))
+    }
+}
+
 /// 引擎。持有音节表、词库、二元模型、学习层。
 pub struct Engine {
     table: SyllableTable,
@@ -196,6 +253,8 @@ pub struct Engine {
     grammar: Option<Grammar>,
     learning: Learning,
     config: EngineConfig,
+    /// 当前时段，由调用方按时钟更新。「时间感知排序」开关关着时它不被读取。
+    time_slot: TimeSlot,
 }
 
 impl Engine {
@@ -213,7 +272,17 @@ impl Engine {
             grammar: None,
             learning,
             config,
+            time_slot: TimeSlot::Unknown,
         }
+    }
+
+    /// 告诉引擎现在是什么时段。调用方按时钟更新，同一个时段内重复调用是空操作。
+    pub fn set_time_slot(&mut self, slot: TimeSlot) {
+        self.time_slot = slot;
+    }
+
+    pub fn time_slot(&self) -> TimeSlot {
+        self.time_slot
     }
 
     /// 挂上词级语言模型。模型是内存映射的，加载本身几乎不花时间。
@@ -223,6 +292,18 @@ impl Engine {
 
     pub fn grammar(&self) -> Option<&Grammar> {
         self.grammar.as_ref()
+    }
+
+    /// 时段加分：候选以这个时段的常见词开头就给一点分。
+    ///
+    /// 不知道几点（`Unknown`）时返回 0。开关关着的时候调用方根本不会设时段，
+    /// 所以「开关」和「时段未知」是同一件事。
+    fn time_bonus(&self, text: &str) -> f32 {
+        if self.time_slot.matches(text) {
+            TIME_BONUS
+        } else {
+            0.0
+        }
     }
 
     /// 前文 `context` 之后接 `word` 的语言模型增量。没挂模型或权重为 0 时恒为 0。
@@ -667,6 +748,20 @@ impl Engine {
         // 但「吧」是语气词、「把」不是——整句末尾落在一个语气词上，几乎总是人想打的。
         // 加分只要够抹平单字词频差（高频虚词都被截到接近同一个权重）就行。
         for state in finals.iter_mut() {
+            // 时间感知：早上打 `zaoshanghao`，「早上好」和别的同音组合词频一样，
+            // 但「早上」这两个字在上午出现，本身就是一条证据。单字候选也要算，
+            // 所以这一步放在 `words.len() < 2` 的 continue 之前。
+            //
+            // 开关关着时 `time_slot` 恒为 `Unknown`（调用方不会给它设值），
+            // 这里连整句文本都不用拼。
+            if self.time_slot != TimeSlot::Unknown {
+                let text: String = state
+                    .words
+                    .iter()
+                    .map(|&id| self.lexicon.word(id).text.as_str())
+                    .collect();
+                state.score += self.time_bonus(&text);
+            }
             if state.words.len() < 2 {
                 continue;
             }
@@ -874,6 +969,95 @@ mod tests {
         lex.insert("大", &["da"], 400.0, &table);
         lex.insert("家", &["jia"], 300.0, &table);
         Engine::new(table, lex, Bigram::new(), Learning::new(), cfg)
+    }
+
+    #[test]
+    fn time_slot_covers_every_hour() {
+        assert_eq!(
+            TimeSlot::from_hour(24),
+            TimeSlot::Unknown,
+            "读不出时钟时不算时段"
+        );
+        assert_eq!(TimeSlot::from_hour(8), TimeSlot::Morning);
+        assert_eq!(TimeSlot::from_hour(12), TimeSlot::Noon);
+        assert_eq!(TimeSlot::from_hour(15), TimeSlot::Afternoon);
+        assert_eq!(TimeSlot::from_hour(20), TimeSlot::Evening);
+        assert_eq!(TimeSlot::from_hour(2), TimeSlot::LateNight);
+        assert_eq!(TimeSlot::from_hour(0), TimeSlot::LateNight);
+        assert_eq!(TimeSlot::from_hour(23), TimeSlot::LateNight);
+        // 每个小时都要有归属，不能有洞
+        for h in 0..24 {
+            assert_ne!(
+                TimeSlot::from_hour(h),
+                TimeSlot::Unknown,
+                "{h} 点没归到任何时段"
+            );
+        }
+    }
+
+    #[test]
+    fn time_slot_matches_by_prefix() {
+        assert!(TimeSlot::Morning.matches("早上好"), "前缀命中就行");
+        assert!(TimeSlot::Morning.matches("早上"));
+        assert!(!TimeSlot::Morning.matches("晚上好"), "别的时段的词不该命中");
+        assert!(TimeSlot::LateNight.matches("晚安"));
+        assert!(
+            !TimeSlot::Unknown.matches("早上好"),
+            "不知道几点时什么都不加"
+        );
+    }
+
+    #[test]
+    fn time_bonus_lifts_the_current_slot_word() {
+        // 造一对只有时段差异的词：「早上好」和「早伤好」词频完全一样
+        let mut cfg = EngineConfig::default();
+        cfg.enable_fuzzy = false;
+        let table = SyllableTable::new(&[]);
+        let mut lex = Lexicon::new();
+        lex.insert("早上", &["zao", "shang"], 100.0, &table);
+        lex.insert("早伤", &["zao", "shang"], 100.0, &table);
+        let mut e = Engine::new(table, lex, Bigram::new(), Learning::new(), cfg);
+
+        let flat = e.candidates("zaoshang", 4);
+        let flat_zaoshang = flat
+            .iter()
+            .find(|c| c.text == "早上")
+            .map(|c| c.score)
+            .unwrap_or_default();
+
+        // 上午：两条候选同分，纯粹靠插入顺序；加时段分后「早上」必须翻到前面
+        e.set_time_slot(TimeSlot::Morning);
+        let morning = e.candidates("zaoshang", 4);
+        assert_eq!(
+            morning[0].text, "早上",
+            "上午应该把「早上」顶上来: {morning:?}"
+        );
+        let morning_zaoshang = morning
+            .iter()
+            .find(|c| c.text == "早上")
+            .map(|c| c.score)
+            .unwrap_or_default();
+        assert!(
+            morning_zaoshang > flat_zaoshang,
+            "时段分要真的加到分数上：{flat_zaoshang} → {morning_zaoshang}"
+        );
+
+        // 晚上：同一个词不该再有加成，分数回到没有时段分时的水平
+        e.set_time_slot(TimeSlot::Evening);
+        let evening = e.candidates("zaoshang", 4);
+        for c in &evening {
+            let base = flat
+                .iter()
+                .find(|f| f.text == c.text)
+                .map(|f| f.score)
+                .unwrap_or_default();
+            assert!(
+                (c.score - base).abs() < 1e-4,
+                "晚上不该给上午的词加分：{} 从 {base} 变成 {}",
+                c.text,
+                c.score
+            );
+        }
     }
 
     #[test]
