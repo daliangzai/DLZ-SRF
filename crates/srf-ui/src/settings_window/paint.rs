@@ -63,6 +63,8 @@ pub enum Hit {
     Step(Id, i32),
     Slider(Id),
     Select(Id),
+    /// 下拉列表里的一项。
+    SelectItem(Id, usize),
     Hotkey(Id),
     Revert(Id),
     Chip(Id, usize),
@@ -71,6 +73,29 @@ pub enum Hit {
     Cancel,
     ResetAll,
     Scrollbar,
+}
+
+/// 展开中的下拉列表。
+///
+/// 用自绘浮层而不是 `TrackPopupMenu`：系统菜单画不了「每一项用它自己的字体显示」，
+/// 而候选字体这个下拉最有用的恰恰是能直接看出那款字体长什么样。
+#[derive(Clone)]
+pub struct SelectState {
+    pub id: Id,
+    /// 锚定的控件矩形（客户区坐标）。
+    pub anchor: RECT,
+    /// 列表自身的滚动偏移。
+    pub scroll: i32,
+}
+
+/// 算好的浮层几何。绘制与命中测试共用同一份，免得点在哪和画在哪对不上。
+pub struct SelectPanel {
+    pub id: Id,
+    /// 整块浮层，含上下留白。
+    pub rect: RECT,
+    /// 可见项：`(选项下标, 矩形)`。首尾可能被裁掉一半。
+    pub items: Vec<(usize, RECT)>,
+    pub max_scroll: i32,
 }
 
 /// 卡片里的一行。
@@ -120,6 +145,8 @@ pub struct Layout {
     pub blocks: Vec<Block>,
     /// 画着但点不动的命中区（关联开关关着时的控件）。
     pub dead: Vec<Hit>,
+    /// 展开中的下拉浮层，没有展开就是 `None`。
+    pub select: Option<SelectPanel>,
 }
 
 fn px(v: f32, scale: f32) -> i32 {
@@ -455,6 +482,18 @@ impl Layout {
             }
             let _ = pal;
         }
+
+        // 下拉浮层压在最后：它的命中区要排在内容之上。
+        let mut select = None;
+        if let Some(sel) = st.select.as_ref() {
+            let canvas = RECT {
+                left: 0,
+                top: 0,
+                right: w,
+                bottom: h,
+            };
+            select = build_select(st, sel, canvas, &mut parts);
+        }
         unsafe { ReleaseDC(None, hdc) };
 
         Self {
@@ -469,6 +508,7 @@ impl Layout {
             scroll_thumb,
             blocks,
             dead: dead_hits,
+            select,
         }
     }
 
@@ -499,6 +539,101 @@ impl Layout {
 }
 
 // ------------------------------------------------------------ 度量
+
+/// 下拉列表一行的高度（逻辑像素）。
+pub const SELECT_ITEM_H: f32 = 32.0;
+/// 一次最多露出多少行，再多就滚。
+pub const SELECT_MAX_VISIBLE: usize = 9;
+
+/// 下拉浮层的尺寸，以及每一可见项的命中区。
+///
+/// 位置：贴着控件下沿；下面放不下就翻到上方。宽度固定 320 逻辑像素。
+fn build_select(
+    st: &WindowState,
+    sel: &SelectState,
+    client: RECT,
+    parts: &mut Vec<(Hit, RECT)>,
+) -> Option<SelectPanel> {
+    let row = spec::row_of(&st.settings, &st.runtime, sel.id)?;
+    let Kind::Select(options) = &row.kind else {
+        return None;
+    };
+    if options.is_empty() {
+        return None;
+    }
+    let scale = st.scale;
+    let p = |v: f32| px(v, scale);
+    let (cw, ch) = (client.right, client.bottom);
+    if cw <= 0 || ch <= 0 {
+        return None;
+    }
+
+    let item_h = p(SELECT_ITEM_H);
+    let pad = p(6.0);
+    let gap = p(4.0);
+    // 定宽：下拉不跟着字体名长短伸缩，否则每换一个字体整个浮层左右跳。
+    // 320 逻辑像素放得下本机最长的字族名加右侧「永」样张与对勾。
+    let width = p(320.0).min((cw - p(16.0)).max(p(120.0)));
+    let left = sel
+        .anchor
+        .left
+        .clamp(p(8.0), (cw - p(8.0) - width).max(p(8.0)));
+
+    // 下面放不下整份列表就翻到控件上方；两侧都放不下时取空间大的那一侧，列表自己滚。
+    let want = options.len().min(SELECT_MAX_VISIBLE);
+    let below = ch - p(10.0) - (sel.anchor.bottom + gap);
+    let above = sel.anchor.top - gap - p(10.0);
+    let use_above = below < want as i32 * item_h + pad * 2 && above > below;
+    let room = if use_above { above } else { below };
+    let visible = (((room - pad * 2) / item_h).clamp(1, want as i32)) as usize;
+    let list_h = visible as i32 * item_h;
+    let total_h = list_h + pad * 2;
+    let mut top = if use_above {
+        sel.anchor.top - gap - total_h
+    } else {
+        sel.anchor.bottom + gap
+    };
+    top = top.clamp(p(6.0), (ch - p(6.0) - total_h).max(p(6.0)));
+
+    let rect = RECT {
+        left,
+        top,
+        right: left + width,
+        bottom: top + total_h,
+    };
+    let list_top = top + pad;
+    let list_bottom = list_top + list_h;
+    let max_scroll = (options.len() as i32 * item_h - list_h).max(0);
+    let scroll = sel.scroll.clamp(0, max_scroll);
+
+    let mut items = Vec::new();
+    let first = (scroll / item_h) as usize;
+    let offset = scroll % item_h;
+    for (slot, index) in (first..options.len()).enumerate() {
+        let y = list_top + slot as i32 * item_h - offset;
+        if y >= list_bottom {
+            break;
+        }
+        let item = RECT {
+            left: left + p(1.0),
+            top: y.max(list_top),
+            right: left + width - p(1.0),
+            bottom: (y + item_h).min(list_bottom),
+        };
+        if item.bottom <= item.top {
+            continue;
+        }
+        parts.push((Hit::SelectItem(sel.id, index), item));
+        items.push((index, item));
+    }
+
+    Some(SelectPanel {
+        id: sel.id,
+        rect,
+        items,
+        max_scroll,
+    })
+}
 
 fn measure(hdc: HDC, text: &str, font: HFONT) -> i32 {
     if text.is_empty() {
@@ -685,14 +820,10 @@ fn measure_row(
                 }
             );
         }
-        Kind::Select(options) => {
-            let w = options
-                .iter()
-                .map(|o| measure(hdc, o, fonts.value))
-                .max()
-                .unwrap_or(0)
-                .max(p(96.0))
-                + p(46.0);
+        Kind::Select(_) => {
+            // 定宽：换字体时控件不跟着左右伸缩，勾选/撤销也不会把邻居推走。
+            // 长字体名在控件里截断显示，完整名字展开列表能看到。
+            let w = p(236.0);
             let h = p(30.0);
             ctl = RECT {
                 left: right - w,
@@ -1018,8 +1149,12 @@ impl<'a> Painter<'a> {
         }
         let wide: Vec<u16> = s.encode_utf16().collect();
         unsafe {
+            // 必须显式选一次字体：TextOutW 用的是 DC 当前字体，
+            // 度量函数自己会选完再还原，指望它顺手把字体留在 DC 里是错的。
+            let old = SelectObject(self.hdc, HGDIOBJ(font.0));
             SetTextColor(self.hdc, color.colorref());
             let _ = TextOutW(self.hdc, x, y, &wide);
+            SelectObject(self.hdc, old);
         }
         measure(self.hdc, s, font)
     }
@@ -1126,6 +1261,7 @@ unsafe fn paint_into(hdc: HDC, st: &WindowState, l: &Layout) {
         draw_content(&pt, st, l);
         draw_footer(&pt, st, l);
         draw_scrollbar(&pt, l);
+        draw_select_panel(&pt, st, l);
         draw_toast(&pt, st, l);
         let _ = BitBlt(hdc, 0, 0, w, h, Some(mem), 0, 0, SRCCOPY);
         SelectObject(mem, old_bmp);
@@ -1775,14 +1911,20 @@ unsafe fn draw_control(pt: &Painter, st: &WindowState, row: &RowBox) {
                 right: ctl.right - pt.p(24.0),
                 ..*ctl
             };
+            // 字体那一行用选中的字族自己画：不用展开列表就能看出效果。
+            let own = (row.row.id == Some(Id::FontFamily)).then(|| family_font(pt, text));
+            let shown = if disabled { pal.txt3 } else { pal.txt1 };
             pt.text_in(
                 text,
                 &inner,
-                pt.f.value,
-                if disabled { pal.txt3 } else { pal.txt1 },
+                own.unwrap_or(pt.f.value),
+                shown,
                 pt.p(10.0),
                 Align::Left,
             );
+            if let Some(font) = own {
+                let _ = DeleteObject(HGDIOBJ(font.0));
+            }
             let cx = ctl.right - pt.p(13.0);
             let cy = (ctl.top + ctl.bottom) / 2;
             pt.line(
@@ -2350,7 +2492,7 @@ unsafe fn draw_preview(pt: &Painter, st: &WindowState, row: &RowBox) {
         let sub = fg_c.mix(bg_c, 0.5);
 
         let size = (a.font_size.clamp(10.0, 28.0) * st.scale).round() as i32;
-        let fam = crate::fonts::family(&a.font_family);
+        let fam = crate::fonts::family(a.candidate_family());
         let font = crate::fonts::create_weighted(size, &fam, crate::fonts::NORMAL);
         let comp_font = crate::fonts::create_weighted(
             (size as f32 * 0.70).round().max(9.0) as i32,
@@ -2463,10 +2605,12 @@ unsafe fn draw_preview(pt: &Painter, st: &WindowState, row: &RowBox) {
             _ => "模糊",
         };
         let meta = format!(
-            "{mode} · 不透明度 {:.0}%　·　圆角 {:.0} px　·　字号 {:.0} px",
+            "{} · 不透明度 {:.0}%　·　圆角 {:.0} px　·　{:.0} px {}",
+            mode,
             a.opacity * 100.0,
             a.corner_radius,
-            a.font_size
+            a.font_size,
+            a.candidate_family()
         );
         let tw = pt.text_width(&meta, pt.f.small);
         pt.text(
@@ -2480,6 +2624,170 @@ unsafe fn draw_preview(pt: &Painter, st: &WindowState, row: &RowBox) {
         let _ = DeleteObject(HGDIOBJ(font.0));
         let _ = DeleteObject(HGDIOBJ(comp_font.0));
         let _ = DeleteObject(HGDIOBJ(small.0));
+    }
+}
+
+/// 用一个字族名建出展示字体。列表里每一项都用它自己的字形画。
+///
+/// 调用方负责 `DeleteObject`：这里不能缓存，字体名是运行时才定的（用户随时装新字体）。
+unsafe fn family_font(pt: &Painter, family: &str) -> HFONT {
+    unsafe { family_font_sized(pt, family, 13.0) }
+}
+
+/// 同上，但能指定字号。样张字要比族名大一号，才看得出笔锋与中宫。
+unsafe fn family_font_sized(pt: &Painter, family: &str, size_px: f32) -> HFONT {
+    let fam = crate::fonts::family(family);
+    let size = (size_px * pt.scale).round().max(8.0) as i32;
+    crate::fonts::create_weighted(size, &fam, crate::fonts::NORMAL)
+}
+
+unsafe fn draw_select_panel(pt: &Painter, st: &WindowState, l: &Layout) {
+    let Some(panel) = &l.select else {
+        return;
+    };
+    let pal = pt.pal;
+    let Some(row) = spec::row_of(&st.settings, &st.runtime, panel.id) else {
+        return;
+    };
+    let Kind::Select(options) = &row.kind else {
+        return;
+    };
+    let current = match spec::get(&st.settings, panel.id) {
+        Value::Index(i) => i,
+        _ => 0,
+    };
+    let is_font = panel.id == Id::FontFamily;
+
+    unsafe {
+        // 一层偏移的深色圆角当阴影用：真阴影要带 alpha 的位图，这里不值当。
+        pt.round(
+            &RECT {
+                left: panel.rect.left + pt.p(2.0),
+                top: panel.rect.top + pt.p(4.0),
+                right: panel.rect.right + pt.p(2.0),
+                bottom: panel.rect.bottom + pt.p(5.0),
+            },
+            pt.p(10.0),
+            pal.ctl_border_bottom.mix(pal.card, 0.55),
+        );
+        pt.panel(&panel.rect, pt.p(9.0), pal.card, pal.ctl_border_bottom);
+
+        let saved = SaveDC(pt.hdc);
+        let _ = IntersectClipRect(
+            pt.hdc,
+            panel.rect.left + 1,
+            panel.rect.top + 1,
+            panel.rect.right - 1,
+            panel.rect.bottom - 1,
+        );
+        for (index, r) in &panel.items {
+            let label = options.get(*index).map(|s| s.as_str()).unwrap_or("");
+            let selected = *index == current;
+            let hovered = st.hover == Some(Hit::SelectItem(panel.id, *index));
+            if selected {
+                pt.round(
+                    &RECT {
+                        left: r.left + pt.p(4.0),
+                        top: r.top + pt.p(1.0),
+                        right: r.right - pt.p(4.0),
+                        bottom: r.bottom - pt.p(1.0),
+                    },
+                    pt.p(5.0),
+                    pal.accent_soft,
+                );
+            } else if hovered {
+                pt.round(
+                    &RECT {
+                        left: r.left + pt.p(4.0),
+                        top: r.top + pt.p(1.0),
+                        right: r.right - pt.p(4.0),
+                        bottom: r.bottom - pt.p(1.0),
+                    },
+                    pt.p(5.0),
+                    pal.hover,
+                );
+            }
+            let own = is_font.then(|| family_font(pt, label));
+            let font = own.unwrap_or(pt.f.value);
+            let ink = if selected { pal.accent } else { pal.txt1 };
+            // 中文样张：族名是拉丁字母，微软雅黑和宋体在拉丁字形上几乎没差，
+            // 一行「永」才看得出笔锋。右侧给对勾留位，样张放在它左边；
+            // 名字放得下才画样张，否则宁可只显示完整的名字。
+            let mut name_right = r.right;
+            if is_font {
+                let sample = "永";
+                let sample_font = family_font_sized(pt, label, 17.0);
+                let sample_w = pt.text_width(sample, sample_font);
+                let name_w = pt.text_width(label, font);
+                let left_pad = pt.p(14.0);
+                let right_pad = pt.p(30.0);
+                let gap = pt.p(14.0);
+                if (r.right - r.left) - left_pad - right_pad - gap >= name_w + sample_w {
+                    name_right = r.right - right_pad - sample_w - gap;
+                    let sx = r.right - right_pad - sample_w;
+                    pt.text(
+                        sample,
+                        sx,
+                        (r.top + r.bottom) / 2 - pt.line_height(sample_font) / 2,
+                        sample_font,
+                        if selected { pal.accent } else { pal.txt2 },
+                    );
+                }
+                let _ = DeleteObject(HGDIOBJ(sample_font.0));
+            }
+            let name_rect = RECT {
+                right: name_right,
+                ..*r
+            };
+            pt.text_in(label, &name_rect, font, ink, pt.p(14.0), Align::Left);
+            if let Some(font) = own {
+                let _ = DeleteObject(HGDIOBJ(font.0));
+            }
+            if selected {
+                // 右侧一个对勾，扫一眼就知道当前选的是哪个
+                let cx = r.right - pt.p(14.0);
+                let cy = (r.top + r.bottom) / 2;
+                pt.line(
+                    cx - pt.p(4.0),
+                    cy,
+                    cx - pt.p(1.0),
+                    cy + pt.p(3.0),
+                    pal.accent,
+                    pt.p(1.6),
+                );
+                pt.line(
+                    cx - pt.p(1.0),
+                    cy + pt.p(3.0),
+                    cx + pt.p(4.0),
+                    cy - pt.p(3.0),
+                    pal.accent,
+                    pt.p(1.6),
+                );
+            }
+        }
+        let _ = RestoreDC(pt.hdc, saved);
+
+        // 列表滚动条：只在真的需要滚的时候出现
+        if panel.max_scroll > 0 {
+            let track_h = panel.rect.bottom - panel.rect.top - pt.p(12.0);
+            let visible = panel.items.len() as i32;
+            let total = visible.max(1) + panel.max_scroll / pt.p(SELECT_ITEM_H);
+            let thumb_h = (track_h * visible / total.max(1)).max(pt.p(24.0));
+            let travel = (track_h - thumb_h).max(1);
+            let offset = (st.select.as_ref().map(|s| s.scroll).unwrap_or(0) as f32
+                / panel.max_scroll as f32
+                * travel as f32) as i32;
+            pt.round(
+                &RECT {
+                    left: panel.rect.right - pt.p(6.0),
+                    top: panel.rect.top + pt.p(6.0) + offset,
+                    right: panel.rect.right - pt.p(3.0),
+                    bottom: panel.rect.top + pt.p(6.0) + offset + thumb_h,
+                },
+                pt.p(1.5),
+                pal.switch_off,
+            );
+        }
     }
 }
 
@@ -2633,7 +2941,8 @@ mod tests {
 
     fn state(scale: f32) -> WindowState {
         let settings = srf_config::Settings::default();
-        let fonts = super::super::theme::Fonts::new(scale, &settings.appearance.font_family);
+        let fonts = super::super::theme::Fonts::new(scale, &settings.appearance.ui_family);
+        let ui_family = settings.appearance.ui_family.clone();
         WindowState {
             hwnd: windows::Win32::Foundation::HWND::default(),
             scale,
@@ -2652,6 +2961,8 @@ mod tests {
             toast: None,
             cursor_row: std::sync::atomic::AtomicI32::new(i32::MIN),
             dragging: None,
+            select: None,
+            ui_family,
         }
     }
 
@@ -2744,5 +3055,110 @@ mod tests {
             assert!(!l.rows.is_empty(), "第 {} 页没有任何行", pane + 1);
             assert!(l.max_scroll >= 0);
         }
+    }
+
+    #[test]
+    fn font_dropdown_lists_every_installed_family() {
+        let mut st = state(1.0);
+        st.pane = 1; // 「候选窗外观」页才有字体那个下拉
+        let l = Layout::build_for(&st, canvas(1120.0, 768.0, 1.0));
+        let anchor = l
+            .part(Hit::Select(Id::FontFamily))
+            .expect("字体下拉应可命中");
+        st.select = Some(SelectState {
+            id: Id::FontFamily,
+            anchor,
+            scroll: 0,
+        });
+        let l = Layout::build_for(&st, canvas(1120.0, 768.0, 1.0));
+        let panel = l.select.as_ref().expect("展开后应有浮层几何");
+        assert!(
+            panel.items.len() > 3,
+            "系统里中文字体不止三个，实际 {} 个可见",
+            panel.items.len()
+        );
+        // 每一项都要能被点中，且点它回报的是它自己的下标
+        for (index, rect) in &panel.items {
+            let center = POINT {
+                x: (rect.left + rect.right) / 2,
+                y: (rect.top + rect.bottom) / 2,
+            };
+            assert_eq!(
+                l.hit(center),
+                Some(Hit::SelectItem(Id::FontFamily, *index)),
+                "第 {index} 项的命中区没对上"
+            );
+        }
+        // 浮层不能跑到窗口外面去
+        assert!(panel.rect.left >= 0 && panel.rect.right <= 1120);
+        assert!(panel.rect.bottom <= 768, "浮层底边超出客户区");
+        // 定宽：不随字体名长短伸缩
+        assert_eq!(
+            panel.rect.right - panel.rect.left,
+            320,
+            "下拉浮层应固定 320 逻辑像素宽"
+        );
+    }
+
+    #[test]
+    fn ui_family_row_exists_and_is_its_own_field() {
+        let mut st = state(1.0);
+        st.pane = 1;
+        let l = Layout::build_for(&st, canvas(1120.0, 768.0, 1.0));
+        assert!(
+            l.part(Hit::Select(Id::UiFamily)).is_some(),
+            "「全局字体」应该是一个可点的下拉"
+        );
+        // 两个下拉各写各的字段，互不覆盖
+        let mut s = srf_config::Settings::default();
+        let ui = spec::ui_font_options(&s);
+        let pick = ui.iter().position(|o| o == "宋体").unwrap_or(1);
+        spec::set(&mut s, Id::UiFamily, spec::Value::Index(pick));
+        assert_eq!(s.appearance.ui_family, ui[pick]);
+        assert!(
+            s.appearance.font_family.is_empty(),
+            "改全局字体不该顺手改掉候选字体的「跟随全局」状态"
+        );
+
+        let cand = spec::candidate_font_options(&s);
+        let pick2 = cand.iter().position(|o| o == "楷体").unwrap_or(2);
+        spec::set(&mut s, Id::FontFamily, spec::Value::Index(pick2));
+        assert_eq!(s.appearance.font_family, cand[pick2]);
+        assert_eq!(
+            s.appearance.ui_family, ui[pick],
+            "改候选字体不该顺手改掉全局字体"
+        );
+
+        // 选回首项 = 又回去跟随全局字体
+        spec::set(&mut s, Id::FontFamily, spec::Value::Index(0));
+        assert!(s.appearance.font_family.is_empty());
+        assert_eq!(
+            s.appearance.candidate_family(),
+            ui[pick],
+            "候选字体跟随全局时，实际用的就是全局字体"
+        );
+    }
+
+    #[test]
+    fn font_list_comes_from_the_system_not_a_hardcoded_set() {
+        let s = srf_config::Settings::default();
+        let opts = spec::ui_font_options(&s);
+        assert!(opts.len() > 5, "应列出系统全部字体，实际 {}", opts.len());
+        let want = srf_config::default_ui_family();
+        assert!(opts.iter().any(|o| *o == want), "默认全局字体必须在列表里");
+        assert!(
+            !opts.iter().any(|o| o.starts_with('@')),
+            "竖排变体不该出现在列表里"
+        );
+
+        // 候选字体下拉比全局字体多一项「跟随全局字体」
+        let cand = spec::candidate_font_options(&s);
+        assert_eq!(cand[0], spec::FOLLOW_GLOBAL);
+        assert_eq!(cand.len(), opts.len() + 1);
+
+        // 配置里那个名字即使系统已卸载，也要留在列表里，否则保存会把它覆盖
+        let mut s = s;
+        s.appearance.font_family = "已卸掉的字体".into();
+        assert_eq!(spec::candidate_font_options(&s)[1], "已卸掉的字体");
     }
 }

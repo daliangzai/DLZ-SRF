@@ -300,7 +300,7 @@ impl CandidateWindow {
                 }
             });
             st.accent = theme.accent;
-            let family = fonts::family(&appearance.font_family);
+            let family = fonts::family(appearance.candidate_family());
             if st.font_family != family {
                 st.font_family = family;
                 st.font_dirty = true;

@@ -267,7 +267,7 @@ fn apply_theme(hwnd: HWND, st: &mut PanelState, appearance: &Appearance) {
     // 圆角和候选窗同一把尺子：不按 DPI 放大，150% 下就成了直角
     st.corner = (appearance.corner_radius * dpi_scale).round() as i32;
 
-    let family = fonts::family(&appearance.font_family);
+    let family = fonts::family(&appearance.ui_family);
     if st.font_family != family {
         st.font_family = family;
         st.font_key = (0, 0);

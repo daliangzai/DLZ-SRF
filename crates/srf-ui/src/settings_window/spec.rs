@@ -32,6 +32,7 @@ pub enum Id {
     BlurRadius,
     Corner,
     FontFamily,
+    UiFamily,
     FontSize,
     Horizontal,
     PageHint,
@@ -53,7 +54,7 @@ pub enum Id {
 }
 
 impl Id {
-    pub const ALL: [Id; 37] = [
+    pub const ALL: [Id; 38] = [
         Id::PageSize,
         Id::MixedEn,
         Id::FullWidth,
@@ -73,6 +74,7 @@ impl Id {
         Id::BlurRadius,
         Id::Corner,
         Id::FontFamily,
+        Id::UiFamily,
         Id::FontSize,
         Id::Horizontal,
         Id::PageHint,
@@ -262,23 +264,59 @@ pub fn row_of(s: &Settings, rt: &Runtime, id: Id) -> Option<Row> {
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-pub const FONT_CHOICES: [&str; 5] = [
-    "Microsoft YaHei UI",
-    "微软雅黑",
-    "等线",
-    "思源黑体 / Noto Sans SC",
-    "更纱黑体 UI",
-];
+/// 「候选字体」下拉里表示「跟随全局字体」的那一项。
+///
+/// 用中文句子当选项值，而不是塞个空串进列表：空串在界面上是一行看不见的
+/// 空白，用户不知道那代表什么。
+pub const FOLLOW_GLOBAL: &str = "跟随全局字体";
 
-pub const LOG_LEVELS: [&str; 5] = ["error", "warn", "info", "debug", "trace"];
+/// 字体列表：系统里装的全部字族，中文字体排在前面。
+///
+/// 列表直接来自系统（`fonts::installed_families`），用户装了什么就能选什么；
+/// 能显示汉字的那批排前面（`fonts::chinese_families`），打开列表第一屏就是
+/// 常用中文字体，Arial 之类的西文字体排在后面垫底。
+fn installed_options() -> Vec<String> {
+    let installed = crate::fonts::installed_families();
+    let cjk = crate::fonts::chinese_families();
+    let is_cjk = |name: &str| cjk.iter().any(|c| c == name);
 
-pub fn font_options(s: &Settings) -> Vec<String> {
-    let mut out: Vec<String> = FONT_CHOICES.iter().map(|s| s.to_string()).collect();
-    if !out.iter().any(|x| x == &s.appearance.font_family) {
-        out.insert(0, s.appearance.font_family.clone());
+    let mut out: Vec<String> = Vec::with_capacity(installed.len() + 1);
+    out.extend(installed.iter().filter(|n| is_cjk(n)).cloned());
+    out.extend(installed.iter().filter(|n| !is_cjk(n)).cloned());
+    out
+}
+
+/// 「全局字体」下拉的选项。
+///
+/// 配置里那个名字即便已经从系统里卸掉了，也照样插到最前面——否则打开设置会
+/// 看到选中项莫名其妙跳到第一个字体上，再点保存就把用户的选择覆盖掉了。
+pub fn ui_font_options(s: &Settings) -> Vec<String> {
+    let mut out = installed_options();
+    let current = s.appearance.ui_family.trim();
+    if !out.iter().any(|x| x == current) {
+        out.insert(0, current.to_string());
     }
     out
 }
+
+/// 「候选字体」下拉的选项：首项是「跟随全局字体」，之后是系统里的全部字体。
+pub fn candidate_font_options(s: &Settings) -> Vec<String> {
+    let mut out = Vec::with_capacity(crate::fonts::installed_families().len() + 2);
+    out.push(FOLLOW_GLOBAL.to_string());
+    let current = s.appearance.font_family.trim();
+    if !current.is_empty()
+        && !crate::fonts::installed_families()
+            .iter()
+            .any(|f| f == current)
+    {
+        // 系统里已经卸掉的字体：留在列表里，否则保存会覆盖掉用户原来的选择
+        out.push(current.to_string());
+    }
+    out.extend(installed_options());
+    out
+}
+
+pub const LOG_LEVELS: [&str; 5] = ["error", "warn", "info", "debug", "trace"];
 
 fn accent_index(c: srf_config::Color) -> usize {
     ACCENT_SWATCHES
@@ -324,10 +362,20 @@ pub fn get(s: &Settings, id: Id) -> Value {
         Id::BlurRadius => Int(s.appearance.blur_radius.round() as i64),
         Id::Corner => Int(s.appearance.corner_radius.round() as i64),
         Id::FontFamily => {
-            let opts = font_options(s);
+            let current = s.appearance.font_family.trim();
+            if current.is_empty() {
+                // 空 = 跟随全局字体，就是首项
+                Index(0)
+            } else {
+                let opts = candidate_font_options(s);
+                Index(opts.iter().position(|x| x == current).unwrap_or(0))
+            }
+        }
+        Id::UiFamily => {
+            let opts = ui_font_options(s);
             Index(
                 opts.iter()
-                    .position(|x| x == &s.appearance.font_family)
+                    .position(|x| x == s.appearance.ui_family.trim())
                     .unwrap_or(0),
             )
         }
@@ -396,8 +444,17 @@ pub fn set(s: &mut Settings, id: Id, value: Value) {
         (Id::BlurRadius, Int(v)) => s.appearance.blur_radius = v.clamp(0, 48) as f32,
         (Id::Corner, Int(v)) => s.appearance.corner_radius = v.clamp(0, 24) as f32,
         (Id::FontFamily, Index(v)) => {
-            if let Some(name) = font_options(s).get(v) {
-                s.appearance.font_family = name.clone();
+            let picked = candidate_font_options(s).get(v).cloned();
+            match picked.as_deref() {
+                // 选「跟随全局字体」就是清空，让候选窗去读 ui_family
+                Some(FOLLOW_GLOBAL) => s.appearance.font_family = String::new(),
+                Some(name) => s.appearance.font_family = name.to_string(),
+                _ => {}
+            }
+        }
+        (Id::UiFamily, Index(v)) => {
+            if let Some(name) = ui_font_options(s).get(v) {
+                s.appearance.ui_family = name.clone();
             }
         }
         (Id::FontSize, Int(v)) => s.appearance.font_size = v.clamp(10, 36) as f32,
@@ -742,10 +799,18 @@ pub fn panes(s: &Settings, rt: &Runtime) -> Vec<Pane> {
                     note: String::new(),
                     rows: vec![
                         row(
+                            Id::UiFamily,
+                            "全局字体",
+                            "设置窗、候选框、拼音条、粘贴面板都用它，默认 MiSans",
+                            Kind::Select(ui_font_options(s)),
+                            s,
+                            true,
+                        ),
+                        row(
                             Id::FontFamily,
                             "候选字体",
-                            "只列出系统已安装的中文字体",
-                            Kind::Select(font_options(s)),
+                            "默认跟随全局字体，也可以单独指定",
+                            Kind::Select(candidate_font_options(s)),
                             s,
                             true,
                         ),

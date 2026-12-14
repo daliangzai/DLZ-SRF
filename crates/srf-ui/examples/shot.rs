@@ -125,7 +125,9 @@ fn main() {
         println!("窗口：{} 标题：{}", f.hwnd as usize, f.title);
         unsafe {
             use srf_ui::settings_window::spec::Id;
-            use srf_ui::settings_window::{WM_TEST_PANE, WM_TEST_SEARCH, WM_TEST_SET};
+            use srf_ui::settings_window::{
+                WM_TEST_PANE, WM_TEST_SEARCH, WM_TEST_SELECT, WM_TEST_SET,
+            };
             SendMessageW(f.hwnd, WM_TEST_SET, Id::FollowTheme.index(), 0);
             SendMessageW(f.hwnd, WM_TEST_SET, Id::ManualTheme.index(), dark as isize);
             SendMessageW(f.hwnd, WM_TEST_PANE, pane, 0);
@@ -139,6 +141,82 @@ fn main() {
                 let delta = -scroll * 120;
                 let wparam = ((delta as isize as usize) << 16) & 0xFFFF_0000;
                 SendMessageW(f.hwnd, 0x020A, wparam, 0);
+            }
+            if let Ok(name) = std::env::var("SRF_SHOT_FONT") {
+                // 按名字定位字体在列表里的下标；列表来自系统，位置不固定
+                let settings =
+                    srf_config::Settings::load_or_create(&srf_config::Settings::default_path())
+                        .unwrap_or_default();
+                let target = if std::env::var("SRF_SHOT_FONT_TARGET").as_deref() == Ok("ui") {
+                    Id::UiFamily
+                } else {
+                    Id::FontFamily
+                };
+                let opts = if target == Id::UiFamily {
+                    srf_ui::settings_window::spec::ui_font_options(&settings)
+                } else {
+                    srf_ui::settings_window::spec::candidate_font_options(&settings)
+                };
+                // 「跟随全局字体」用名字指定，方便截图核对首项的样子
+                let index = opts
+                    .iter()
+                    .position(|o| *o == name)
+                    .or_else(|| (name == "跟随全局字体").then_some(0));
+                if let Some(index) = index {
+                    SendMessageW(f.hwnd, WM_TEST_SET, target.index(), index as isize);
+                } else {
+                    println!("字体库里没有「{name}」");
+                }
+            }
+            if std::env::var("SRF_SHOT_SELECT").is_ok() {
+                // 展开「候选字体」下拉，好核对每一项是不是用它自己的字形画的。
+                // 放在设值之后：展开时会把当前选中项滚进可视范围。
+                SendMessageW(f.hwnd, WM_TEST_SELECT, Id::FontFamily.index(), 0);
+                if let Ok(n) = std::env::var("SRF_SHOT_SELECT_SCROLL") {
+                    // 列表展开时滚轮滚的是列表本身
+                    let n: i32 = n.parse().unwrap_or(0);
+                    for _ in 0..n {
+                        let delta = -120;
+                        let wparam = ((delta as isize as usize) << 16) & 0xFFFF_0000;
+                        SendMessageW(f.hwnd, 0x020A, wparam, 0);
+                    }
+                }
+            }
+            if let Ok(spec) = std::env::var("SRF_SHOT_CLICK") {
+                // 用真实鼠标消息点一下下拉列表里的第 N 项：验证「点选 → 值变化 → 收起」
+                // 整条链路，而不只是命中区的数学对不对。
+                let n: usize = spec.parse().unwrap_or(0);
+                if srf_ui::settings_window::is_select_open(windows::Win32::Foundation::HWND(f.hwnd))
+                {
+                    if let Some(rect) = srf_ui::settings_window::debug_select_item(
+                        windows::Win32::Foundation::HWND(f.hwnd),
+                        n,
+                    ) {
+                        let x = (rect.left + rect.right) / 2;
+                        let y = (rect.top + rect.bottom) / 2;
+                        let lp = (((y as isize) & 0xFFFF) << 16) | (x as isize & 0xFFFF);
+                        SendMessageW(f.hwnd, 0x0201, 1, lp); // WM_LBUTTONDOWN
+                        SendMessageW(f.hwnd, 0x0202, 0, lp); // WM_LBUTTONUP
+                        println!("点了第 {n} 项");
+                    }
+                }
+            }
+            if let Ok(spec) = std::env::var("SRF_SHOT_KEY") {
+                // 往列表里发几次方向键：验证「上下键换选中项并滚进可视范围」
+                let mut keys: Vec<u32> = spec
+                    .split(',')
+                    .filter_map(|k| match k.trim() {
+                        "up" => Some(0x26),
+                        "down" => Some(0x28),
+                        "enter" => Some(0x0D),
+                        "esc" => Some(0x1B),
+                        _ => None,
+                    })
+                    .collect();
+                keys.retain(|_| true);
+                for key in keys {
+                    SendMessageW(f.hwnd, 0x0100, key as usize, 0); // WM_KEYDOWN
+                }
             }
         }
         std::thread::sleep(std::time::Duration::from_millis(500));

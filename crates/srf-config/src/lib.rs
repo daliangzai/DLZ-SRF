@@ -117,11 +117,28 @@ pub struct Appearance {
     /// 液态玻璃折射效果开关。未实现时无效。
     pub enable_refraction: bool,
     pub corner_radius: f32,
+    /// 候选框里候选文字的字体。空串表示**跟随全局字体**，这是默认状态——
+    /// 改了全局字体，候选框跟着一起变，用户不必两处各设一遍。
     pub font_family: String,
+    /// 全局界面字体：设置窗、拼音条、粘贴面板、托盘、候选窗的编号与页码都用它。
+    ///
+    /// 老配置里没有这一项，反序列化时补默认值而不是留空——留空会让
+    /// `CreateFontW` 拿到空字族名，GDI 挑一个不可预期的替代字体。
+    #[serde(default = "default_ui_family")]
+    pub ui_family: String,
     pub font_size: f32,
     pub dark: Theme,
     pub light: Theme,
 }
+
+/// 全局界面字体的默认值。装机自带的 MiSans 笔形干净，中英混排也不突兀。
+pub fn default_ui_family() -> String {
+    "MiSans".into()
+}
+
+/// 引入「全局字体」之前，候选字体的默认值。迁移老配置时用它判断这一项
+/// 究竟是用户选的还是当年自动填的。
+pub const LEGACY_FONT_FAMILY: &str = "Microsoft YaHei UI";
 
 impl Default for Appearance {
     fn default() -> Self {
@@ -134,7 +151,8 @@ impl Default for Appearance {
             enable_blur: true,
             enable_refraction: false,
             corner_radius: 10.0,
-            font_family: "Microsoft YaHei UI".into(),
+            font_family: String::new(),
+            ui_family: default_ui_family(),
             font_size: 18.0,
             dark: Theme::dark(),
             light: Theme::light(),
@@ -143,6 +161,22 @@ impl Default for Appearance {
 }
 
 impl Appearance {
+    /// 候选文字实际用的字族名。
+    ///
+    /// 「候选字体」空着就是跟随全局字体；全局字体也空着（老配置理论上可能出现）
+    /// 再退到产品默认值，保证永远不把空串交给 GDI。
+    pub fn candidate_family(&self) -> &str {
+        let candidate = self.font_family.trim();
+        if !candidate.is_empty() {
+            return candidate;
+        }
+        let ui = self.ui_family.trim();
+        if !ui.is_empty() {
+            return ui;
+        }
+        "MiSans"
+    }
+
     /// 当前应使用的主题。
     pub fn theme(&self, system_dark: bool) -> &Theme {
         let dark = if self.follow_system_theme {
@@ -539,10 +573,25 @@ impl Settings {
             path: path.to_path_buf(),
             source,
         })?;
-        toml::from_str(&text).map_err(|source| ConfigError::Parse {
-            path: path.to_path_buf(),
-            source,
-        })
+        let mut settings: Settings =
+            toml::from_str(&text).map_err(|source| ConfigError::Parse {
+                path: path.to_path_buf(),
+                source,
+            })?;
+        settings.migrate(&text);
+        Ok(settings)
+    }
+
+    /// 把老版本的字段值迁到新语义上。
+    ///
+    /// 只依赖配置文件原文里有没有那一项来判断版本：`ui_family` 是这一版才有的
+    /// 字段，缺了它就说明这份配置写在「全局字体」出现之前。那时候 `font_family`
+    /// 只有系统默认的 `Microsoft YaHei UI` 一个可能值，用户从没做过选择，所以
+    /// 清空它，让候选框跟新的全局字体走，而不是把 YaHei 顶在 MiSans 上面。
+    fn migrate(&mut self, raw: &str) {
+        if !raw.contains("ui_family") && self.appearance.font_family == LEGACY_FONT_FAMILY {
+            self.appearance.font_family = String::new();
+        }
     }
 
     /// 原子写入：先写临时文件再 rename，避免崩溃时留下半个配置。
@@ -572,6 +621,11 @@ impl Settings {
         self.appearance.blur_radius = self.appearance.blur_radius.clamp(0.0, 80.0);
         self.appearance.font_size = self.appearance.font_size.clamp(10.0, 48.0);
         self.appearance.corner_radius = self.appearance.corner_radius.clamp(0.0, 28.0);
+        // 空字族名会让 GDI 挑一个不可预期的替代字体，给回默认值。
+        // `font_family` 例外：空串是「跟随全局字体」的正常取值。
+        if self.appearance.ui_family.trim().is_empty() {
+            self.appearance.ui_family = default_ui_family();
+        }
         // 老配置里 `timeout_ms` 是 derive 出来的 0，滑块上没有这个刻度。
         self.cloud.timeout_ms = self.cloud.timeout_ms.clamp(50, 600);
         if self.cloud.provider == CloudProvider::None {
@@ -653,6 +707,71 @@ mod tests {
             s.cloud.timeout_ms, 50,
             "老配置的 0 要抬到滑块最小刻度，否则界面显示与存盘值不一致"
         );
+    }
+
+    #[test]
+    fn ui_family_defaults_to_misans() {
+        let s = Settings::default();
+        assert_eq!(s.appearance.ui_family, "MiSans");
+        assert!(
+            s.appearance.font_family.is_empty(),
+            "候选字体默认留空 = 跟随全局字体，开箱都是 MiSans"
+        );
+        assert_eq!(s.appearance.candidate_family(), "MiSans");
+    }
+
+    #[test]
+    fn old_config_without_ui_family_gets_the_default() {
+        // 老配置文件里没有 ui_family 这一项，读出来不能是空串：
+        // 空字族名会让 GDI 挑一个不可预期的替代字体。
+        let s: Settings = toml::from_str("[appearance]\nfont_size = 20.0\n").unwrap();
+        assert_eq!(s.appearance.ui_family, "MiSans");
+
+        let mut blank = Settings::default();
+        blank.appearance.ui_family = "   ".into();
+        blank.appearance.font_family = String::new();
+        blank.sanitize();
+        assert_eq!(blank.appearance.ui_family, "MiSans");
+        assert!(
+            blank.appearance.font_family.is_empty(),
+            "候选字体空着是「跟随全局」的意思，sanitize 不该把它填成字面量"
+        );
+        assert_eq!(blank.appearance.candidate_family(), "MiSans");
+    }
+
+    #[test]
+    fn candidate_family_can_be_overridden() {
+        let mut s = Settings::default();
+        s.appearance.ui_family = "宋体".into();
+        assert_eq!(s.appearance.candidate_family(), "宋体");
+        s.appearance.font_family = "楷体".into();
+        assert_eq!(s.appearance.candidate_family(), "楷体");
+        s.appearance.font_family = "  ".into();
+        assert_eq!(
+            s.appearance.candidate_family(),
+            "宋体",
+            "候选字体只填空白等于没填，退回全局字体"
+        );
+    }
+
+    #[test]
+    fn old_config_moves_candidate_font_to_follow_the_global_one() {
+        // 引入「全局字体」之前的配置：只有 font_family，值是当年的默认值
+        let raw = "[appearance]\nfont_family = \"Microsoft YaHei UI\"\nfont_size = 18.0\n";
+        let mut s: Settings = toml::from_str(raw).unwrap();
+        s.migrate(raw);
+        assert!(
+            s.appearance.font_family.is_empty(),
+            "老配置里的 YaHei UI 是自动填的，应改成跟随全局字体"
+        );
+        assert_eq!(s.appearance.candidate_family(), "MiSans");
+
+        // 已经保存过新配置的，不再动用户的选择
+        let raw2 = "[appearance]\nfont_family = \"楷体\"\nui_family = \"宋体\"\n";
+        let mut s: Settings = toml::from_str(raw2).unwrap();
+        s.migrate(raw2);
+        assert_eq!(s.appearance.font_family, "楷体");
+        assert_eq!(s.appearance.ui_family, "宋体");
     }
 
     #[test]

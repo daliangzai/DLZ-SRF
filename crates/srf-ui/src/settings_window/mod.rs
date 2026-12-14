@@ -25,8 +25,8 @@ use srf_config::{Hotkey, Modifiers, Settings, Vk};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{DWMWINDOWATTRIBUTE, DwmSetWindowAttribute};
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, ClientToScreen, EndPaint, GetMonitorInfoW, InvalidateRect,
-    MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow, PAINTSTRUCT, ScreenToClient,
+    BeginPaint, EndPaint, GetMonitorInfoW, InvalidateRect, MONITOR_DEFAULTTONEAREST, MONITORINFO,
+    MonitorFromWindow, PAINTSTRUCT, ScreenToClient,
 };
 use windows::Win32::System::DataExchange::{CloseClipboard, GetClipboardData, OpenClipboard};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -41,17 +41,16 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW, CreatePopupMenu, CreateWindowExW,
-    DefWindowProcW, DestroyMenu, DestroyWindow, DispatchMessageW, FindWindowW, GWLP_USERDATA,
-    GetMessageW, GetWindowLongPtrW, GetWindowRect, HTCLIENT, IDC_ARROW, IsZoomed, KillTimer,
-    LoadCursorW, MB_YESNO, MENU_ITEM_FLAGS, MF_CHECKED, MF_SEPARATOR, MF_STRING, MSG, MessageBoxW,
-    PostMessageW, PostQuitMessage, RegisterClassW, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW,
-    SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOZORDER, SetForegroundWindow, SetTimer, SetWindowLongPtrW,
-    SetWindowPos, ShowWindow, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage,
-    WINDOW_STYLE, WM_CHAR, WM_CLOSE, WM_CREATE, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND,
-    WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-    WM_NCHITTEST, WM_NULL, WM_PAINT, WM_PRINTCLIENT, WM_TIMER, WNDCLASSW, WS_EX_APPWINDOW,
-    WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
+    CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow,
+    DispatchMessageW, FindWindowW, GWLP_USERDATA, GetMessageW, GetWindowLongPtrW, GetWindowRect,
+    HTCLIENT, IDC_ARROW, IsZoomed, KillTimer, LoadCursorW, MB_YESNO, MSG, MessageBoxW,
+    PostQuitMessage, RegisterClassW, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL,
+    SWP_NOACTIVATE, SWP_NOZORDER, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos,
+    ShowWindow, TranslateMessage, WINDOW_STYLE, WM_CHAR, WM_CLOSE, WM_CREATE, WM_DESTROY,
+    WM_DPICHANGED, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST, WM_PAINT, WM_PRINTCLIENT, WM_SIZE, WM_TIMER,
+    WNDCLASSW, WS_EX_APPWINDOW, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU,
+    WS_THICKFRAME,
 };
 use windows::core::{PCWSTR, Result, w};
 
@@ -84,6 +83,24 @@ pub const WM_TEST_PANE: u32 = 0x8000 + 0x54;
 /// 自检：设置搜索词（`lparam` 是指向 `&str` 的指针，仅在进程内调试截图时使用）。
 #[cfg(debug_assertions)]
 pub const WM_TEST_SEARCH: u32 = 0x8000 + 0x55;
+/// 自检：展开某个下拉列表（`wparam` = `Id` 的序号）。
+#[cfg(debug_assertions)]
+pub const WM_TEST_SELECT: u32 = 0x8000 + 0x56;
+
+/// 自检：下拉列表是不是开着。
+#[cfg(debug_assertions)]
+pub fn is_select_open(hwnd: HWND) -> bool {
+    unsafe { state_of(hwnd) }.is_some_and(|st| st.select.is_some())
+}
+
+/// 自检：展开中的列表里第 `n` 项的客户区矩形。
+#[cfg(debug_assertions)]
+pub fn debug_select_item(hwnd: HWND, n: usize) -> Option<RECT> {
+    let st = unsafe { state_of(hwnd) }?;
+    let layout = paint::Layout::build(st);
+    let panel = layout.select.as_ref()?;
+    panel.items.get(n).map(|(_, rect)| *rect)
+}
 /// WM_MOUSELEAVE 只有 Win32_UI_Controls 里有常量，这里省一个 feature。
 const MSG_MOUSELEAVE: u32 = 0x02A3;
 
@@ -112,6 +129,10 @@ pub struct WindowState {
     pub cursor_row: AtomicI32,
     /// 正在拖动的滑块。
     pub dragging: Option<Id>,
+    /// 展开中的下拉列表。
+    pub select: Option<paint::SelectState>,
+    /// 上一帧用的界面字族名。改「全局字体」时据此判断要不要重建 `fonts`。
+    pub ui_family: String,
 }
 
 impl WindowState {
@@ -147,6 +168,24 @@ impl WindowState {
             // 没有显式选择时按深色处理：和旧版「不跟随就固定深色」一致
             a.fixed_dark.unwrap_or(true)
         };
+    }
+
+    /// 全局字体改了就把整组界面字体重建一遍。
+    ///
+    /// 只在字族名真的变了才动手：创建十来个 HFONT 不算贵，但也别每次点击都做。
+    fn sync_ui_font(&mut self) {
+        let want = {
+            let name = self.settings.appearance.ui_family.trim();
+            if name.is_empty() {
+                crate::fonts::DEFAULT_FAMILY.to_string()
+            } else {
+                name.to_string()
+            }
+        };
+        if self.ui_family != want {
+            self.ui_family = want.clone();
+            self.fonts = Some(theme::Fonts::new(self.scale, &want));
+        }
     }
 
     fn toast(&mut self, text: impl Into<String>) {
@@ -219,6 +258,14 @@ pub fn show() -> Result<()> {
         };
 
         let scale = GetDpiForSystem().max(96) as f32 / 96.0;
+        let ui_family = {
+            let name = settings.appearance.ui_family.trim();
+            if name.is_empty() {
+                crate::fonts::DEFAULT_FAMILY.to_string()
+            } else {
+                name.to_string()
+            }
+        };
         let mut state = WindowState {
             hwnd: HWND::default(),
             scale,
@@ -237,6 +284,8 @@ pub fn show() -> Result<()> {
             toast: None,
             cursor_row: AtomicI32::new(i32::MIN),
             dragging: None,
+            select: None,
+            ui_family,
         };
         state.recompute_dark();
         let state = Box::into_raw(Box::new(state));
@@ -305,7 +354,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                         st.scale = GetDpiForWindow(hwnd).max(96) as f32 / 96.0;
                         st.fonts = Some(theme::Fonts::new(
                             st.scale,
-                            &st.settings.appearance.font_family,
+                            &st.settings.appearance.ui_family,
                         ));
                         st.recompute_dark();
                         style_caption(hwnd, st.dark);
@@ -354,9 +403,10 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                 };
                 let dpi = (wparam.0 & 0xFFFF) as u32;
                 st.scale = dpi.max(96) as f32 / 96.0;
+                st.select = None;
                 st.fonts = Some(theme::Fonts::new(
                     st.scale,
-                    &st.settings.appearance.font_family,
+                    &st.settings.appearance.ui_family,
                 ));
                 let suggested = &*(lparam.0 as *const RECT);
                 let _ = SetWindowPos(
@@ -369,6 +419,15 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                     SWP_NOZORDER | SWP_NOACTIVATE,
                 );
                 let _ = InvalidateRect(Some(hwnd), None, true);
+                LRESULT(0)
+            }
+            // 窗口尺寸一变，浮层记录的锚点就是旧的坐标了，直接收起。
+            WM_SIZE => {
+                if let Some(st) = state_of(hwnd) {
+                    if st.select.take().is_some() {
+                        let _ = InvalidateRect(Some(hwnd), None, false);
+                    }
+                }
                 LRESULT(0)
             }
             WM_NCHITTEST => {
@@ -458,10 +517,26 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                 };
                 let delta = ((wparam.0 >> 16) & 0xFFFF) as i16 as i32;
                 let layout = paint::Layout::build(st);
+                // 列表展开时滚的是列表，不是页面。按整行对齐：
+                // 一格滚轮走三行，行高对齐后上下边缘不会切出半行字。
+                if let (Some(sel), Some(panel)) = (st.select.as_mut(), layout.select.as_ref()) {
+                    let item_h = px(paint::SELECT_ITEM_H, st.scale).max(1);
+                    let lines = delta / 120 * 3;
+                    let raw = sel.scroll - lines * item_h;
+                    let snapped = raw.div_euclid(item_h) * item_h;
+                    let next = snapped.clamp(0, panel.max_scroll);
+                    if next != sel.scroll {
+                        sel.scroll = next;
+                        let _ = InvalidateRect(Some(hwnd), None, false);
+                    }
+                    return LRESULT(0);
+                }
                 let step = px(72.0, st.scale);
                 let next = (st.scroll - delta * step / 120).clamp(0, layout.max_scroll);
                 if next != st.scroll {
                     st.scroll = next;
+                    // 页面一动，浮层锚定的控件就跑到别处去了，顺手收起
+                    st.select = None;
                     let _ = InvalidateRect(Some(hwnd), None, false);
                 }
                 LRESULT(0)
@@ -506,6 +581,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                         spec::set(&mut st.settings, id, value);
                         st.settings.sanitize();
                         st.recompute_dark();
+                        st.sync_ui_font();
                         let _ = InvalidateRect(Some(hwnd), None, false);
                     }
                 }
@@ -546,7 +622,20 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                         st.pane = wparam.0;
                         st.scroll = 0;
                         st.query.clear();
+                        st.select = None;
                         let _ = InvalidateRect(Some(hwnd), None, false);
+                    }
+                }
+                LRESULT(0)
+            }
+            #[cfg(debug_assertions)]
+            WM_TEST_SELECT => {
+                if let Some(st) = state_of(hwnd) {
+                    if let Some(&id) = Id::ALL.get(wparam.0) {
+                        let anchor = paint::Layout::build(st).part(paint::Hit::Select(id));
+                        if let Some(anchor) = anchor {
+                            toggle_select(hwnd, st, id, anchor);
+                        }
                     }
                 }
                 LRESULT(0)
@@ -591,6 +680,30 @@ unsafe fn on_click(hwnd: HWND, pt: POINT) {
         };
         let layout = paint::Layout::build(st);
         let hit = layout.hit(pt);
+        // 下拉展开时先判它：点列表外就是收起，不把这一下也算成点到了别的东西。
+        if let Some(sel) = st.select.clone() {
+            match hit {
+                Some(paint::Hit::SelectItem(id, index)) if id == sel.id => {
+                    spec::set(&mut st.settings, id, Value::Index(index));
+                    st.settings.sanitize();
+                    st.recompute_dark();
+                    style_caption(hwnd, st.dark);
+                    st.select = None;
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                    return;
+                }
+                Some(paint::Hit::Select(id)) if id == sel.id => {
+                    st.select = None;
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                    return;
+                }
+                _ => {
+                    st.select = None;
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                    return;
+                }
+            }
+        }
         // 点空白处收起搜索焦点
         if hit != Some(paint::Hit::Search) {
             st.search_focus = false;
@@ -645,9 +758,10 @@ unsafe fn on_click(hwnd: HWND, pt: POINT) {
             }
             paint::Hit::Select(id) => {
                 if let Some(rect) = layout.part(hit) {
-                    on_select(hwnd, st, id, rect);
+                    toggle_select(hwnd, st, id, rect);
                 }
             }
+            paint::Hit::SelectItem(..) => {}
             paint::Hit::Hotkey(id) => {
                 let global = spec::row_of(&st.settings, &st.runtime, id)
                     .map(|r| matches!(r.kind, Kind::Hotkey { global: true }))
@@ -689,6 +803,8 @@ unsafe fn on_click(hwnd: HWND, pt: POINT) {
         }
         // 任何点击都可能改变配色（主题、主题色）与布局（级联禁用）
         st.recompute_dark();
+        // 「全局字体」换了要立刻重建设置窗自己的字体，所见即所得
+        st.sync_ui_font();
         let _ = InvalidateRect(Some(hwnd), None, false);
     }
 }
@@ -740,62 +856,26 @@ fn set_slider(st: &mut WindowState, layout: &paint::Layout, id: Id, x: i32) {
     spec::set(&mut st.settings, id, Value::Int(stepped.clamp(min, max)));
 }
 
-/// 下拉选择：用系统弹出菜单，位置贴住控件左下角。
-unsafe fn on_select(hwnd: HWND, st: &mut WindowState, id: Id, rect: RECT) {
-    unsafe {
-        let Some(row) = spec::row_of(&st.settings, &st.runtime, id) else {
-            return;
-        };
-        let Kind::Select(options) = row.kind else {
-            return;
-        };
+/// 展开 / 收起下拉列表。
+///
+/// 不再用 `TrackPopupMenu`：系统菜单只能画统一字形，而「候选字体」这个下拉最有用
+/// 的地方就是每一项用它自己的字体显示，好让人一眼看出选的是哪款字。
+unsafe fn toggle_select(hwnd: HWND, st: &mut WindowState, id: Id, anchor: RECT) {
+    if st.select.as_ref().is_some_and(|s| s.id == id) {
+        st.select = None;
+    } else {
+        // 展开时把当前值滚到可见的第一行附近，别让人一开列表还得自己找
         let current = match spec::get(&st.settings, id) {
             Value::Index(i) => i,
             _ => 0,
         };
-        let Ok(menu) = CreatePopupMenu() else {
-            return;
-        };
-        let mut keep: Vec<Vec<u16>> = Vec::new();
-        for (i, label) in options.iter().enumerate() {
-            let mut wide: Vec<u16> = label.encode_utf16().collect();
-            wide.push(0);
-            let flags = MF_STRING
-                | if i == current {
-                    MF_CHECKED
-                } else {
-                    MENU_ITEM_FLAGS(0)
-                };
-            let _ = AppendMenuW(menu, flags, i + 1, PCWSTR(wide.as_ptr()));
-            keep.push(wide);
-        }
-        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-
-        let mut origin = POINT {
-            x: rect.left,
-            y: rect.bottom,
-        };
-        let _ = ClientToScreen(hwnd, &mut origin);
-        let cmd = TrackPopupMenu(
-            menu,
-            TPM_RETURNCMD | TPM_RIGHTBUTTON,
-            origin.x,
-            origin.y,
-            None,
-            hwnd,
-            None,
-        );
-        let _ = DestroyMenu(menu);
-        // 不补这条空消息，下一次点下拉要连点两下
-        let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
-        drop(keep);
-
-        if cmd.0 > 0 {
-            spec::set(&mut st.settings, id, Value::Index(cmd.0 as usize - 1));
-            st.settings.sanitize();
-            st.recompute_dark();
-            let _ = InvalidateRect(Some(hwnd), None, false);
-        }
+        let item_h = px(paint::SELECT_ITEM_H, st.scale);
+        let visible = paint::SELECT_MAX_VISIBLE;
+        let scroll = (current + 1).saturating_sub(visible).clamp(0, current) as i32 * item_h;
+        st.select = Some(paint::SelectState { id, anchor, scroll });
+    }
+    unsafe {
+        let _ = InvalidateRect(Some(hwnd), None, false);
     }
 }
 
@@ -847,13 +927,57 @@ unsafe fn on_keydown(hwnd: HWND, vk: usize) {
 
         match vk {
             0x1B => {
-                if st.search_focus || !st.query.is_empty() {
+                if st.select.take().is_some() {
+                    // Esc 先收列表，再收搜索框，最后才关窗
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                } else if st.search_focus || !st.query.is_empty() {
                     st.search_focus = false;
                     st.query.clear();
                     let _ = InvalidateRect(Some(hwnd), None, false);
                 } else {
                     request_close(hwnd);
                 }
+            }
+            // 列表展开时上下键直接换选中项，并把它滚进可视范围
+            0x26 | 0x28 if st.select.is_some() => {
+                let Some(sel) = st.select.as_mut() else {
+                    return;
+                };
+                let id = sel.id;
+                let total = spec::row_of(&st.settings, &st.runtime, id)
+                    .map(|r| match r.kind {
+                        Kind::Select(o) => o.len(),
+                        _ => 0,
+                    })
+                    .unwrap_or(0);
+                if total == 0 {
+                    return;
+                }
+                let current = match spec::get(&st.settings, id) {
+                    Value::Index(i) => i,
+                    _ => 0,
+                };
+                let next = if vk == 0x26 {
+                    current.saturating_sub(1)
+                } else {
+                    (current + 1).min(total - 1)
+                };
+                spec::set(&mut st.settings, id, Value::Index(next));
+                st.settings.sanitize();
+                // 让选中项留在可视窗口里
+                let item_h = px(paint::SELECT_ITEM_H, st.scale);
+                let visible = paint::SELECT_MAX_VISIBLE as i32;
+                let top = next as i32 * item_h;
+                if top < sel.scroll {
+                    sel.scroll = top;
+                } else if top + item_h > sel.scroll + visible * item_h {
+                    sel.scroll = top + item_h - visible * item_h;
+                }
+                let _ = InvalidateRect(Some(hwnd), None, false);
+            }
+            0x0D | 0x09 if st.select.is_some() => {
+                st.select = None;
+                let _ = InvalidateRect(Some(hwnd), None, false);
             }
             // Ctrl+F：跳到搜索
             0x46 if key_down(0x11) => {
@@ -873,11 +997,13 @@ unsafe fn on_keydown(hwnd: HWND, vk: usize) {
                     (layout.content.bottom - layout.content.top - px(60.0, st.scale)).max(80);
                 let dir = if vk == 0x21 { -1 } else { 1 };
                 st.scroll = (st.scroll + dir * page).clamp(0, layout.max_scroll);
+                st.select = None;
                 let _ = InvalidateRect(Some(hwnd), None, false);
             }
             0x24 | 0x23 => {
                 let layout = paint::Layout::build(st);
                 st.scroll = if vk == 0x24 { 0 } else { layout.max_scroll };
+                st.select = None;
                 let _ = InvalidateRect(Some(hwnd), None, false);
             }
             // Ctrl+V：往搜索框里粘中文
