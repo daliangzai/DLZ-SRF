@@ -89,7 +89,11 @@ fn main() {
             check(get(Id::Punct) == 0, "改完立即读回中文标点");
             check(get(Id::Opacity) == 55, "改完立即读回不透明度");
             check(get(Id::TrayIcon) == 0, "改完立即读回托盘开关");
-
+            // 候选窗外观新增的两项：外边框、候选分隔线
+            set(Id::Border, 0);
+            set(Id::Separator, 0);
+            check(get(Id::Border) == 0, "改完立即读回外边框开关");
+            check(get(Id::Separator) == 0, "改完立即读回候选分隔线开关");
             SendMessageW(hwnd, WM_TEST_SAVE, 0, 0);
         }
 
@@ -106,12 +110,19 @@ fn main() {
             "托盘图标关闭写进配置文件",
         );
         check(text.contains("opacity = 0.55"), "不透明度写进配置文件");
+        check(text.contains("border = false"), "外边框关闭写进配置文件");
+        check(
+            text.contains("separator = false"),
+            "候选分隔线关闭写进配置文件",
+        );
 
         match toml::from_str::<srf_config::Settings>(&text) {
             Ok(s) => {
                 check(s.engine.page_size == 7, "反序列化后 page_size == 7");
                 check(!s.engine.chinese_punct, "反序列化后 chinese_punct == false");
                 check(!s.app.tray_icon, "反序列化后 tray_icon == false");
+                check(!s.appearance.border, "反序列化后 border == false");
+                check(!s.appearance.separator, "反序列化后 separator == false");
                 check(
                     (s.appearance.opacity - 0.55).abs() < 1e-6,
                     "反序列化后 opacity == 0.55",

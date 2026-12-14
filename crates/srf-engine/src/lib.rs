@@ -13,6 +13,7 @@
 pub mod import;
 pub mod learning;
 pub mod lexicon;
+pub mod scel;
 pub mod session;
 pub mod syllable;
 

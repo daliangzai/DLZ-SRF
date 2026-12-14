@@ -91,6 +91,12 @@ pub const WM_TEST_SELECT: u32 = 0x8000 + 0x56;
 #[cfg(debug_assertions)]
 pub const WM_TEST_HOVER: u32 = 0x8000 + 0x57;
 
+/// 自检：在某一组规则里展开「＋ 添加规则」的输入框（`wparam` = `Id` 序号，
+/// `lparam` 指向一个 `&str` 作为已输入的内容）。行高会随输入框宽度变化，
+/// 截图核对这段排版只能从这里进。
+#[cfg(debug_assertions)]
+pub const WM_TEST_CHIP: u32 = 0x8000 + 0x58;
+
 /// 自检：下拉列表是不是开着。
 #[cfg(debug_assertions)]
 pub fn is_select_open(hwnd: HWND) -> bool {
@@ -135,8 +141,38 @@ pub struct WindowState {
     pub dragging: Option<Id>,
     /// 展开中的下拉列表。
     pub select: Option<paint::SelectState>,
+    /// 正在录规则条的输入框（模糊音「＋ 添加规则」）。`None` 表示没在输入。
+    pub chip_edit: Option<ChipEdit>,
     /// 上一帧用的界面字族名。改「全局字体」时据此判断要不要重建 `fonts`。
     pub ui_family: String,
+}
+
+/// 规则输入框的内容：改哪个字段、已经敲了什么。
+#[derive(Clone, Debug)]
+pub struct ChipEdit {
+    pub id: Id,
+    pub text: String,
+}
+
+impl ChipEdit {
+    /// 校验 `a=b` 形式的规则：两侧都是 1~5 个拉丁字母，且不相等。
+    /// 返回规范化后的小写规则，或一句说明为什么不收。
+    fn parse(text: &str) -> std::result::Result<String, &'static str> {
+        let trimmed = text.trim();
+        let Some((a, b)) = trimmed.split_once('=') else {
+            return Err("规则要写成 源=目标，例如 zh=z");
+        };
+        let (a, b) = (a.trim().to_ascii_lowercase(), b.trim().to_ascii_lowercase());
+        let ok =
+            |s: &str| !s.is_empty() && s.len() <= 5 && s.bytes().all(|c| c.is_ascii_lowercase());
+        if !ok(&a) || !ok(&b) {
+            return Err("两侧只能是小写字母，长度 1–5");
+        }
+        if a == b {
+            return Err("两侧不能相同");
+        }
+        Ok(format!("{a}={b}"))
+    }
 }
 
 impl WindowState {
@@ -289,6 +325,7 @@ pub fn show() -> Result<()> {
             cursor_row: AtomicI32::new(i32::MIN),
             dragging: None,
             select: None,
+            chip_edit: None,
             ui_family,
         };
         state.recompute_dark();
@@ -551,8 +588,20 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
             }
             WM_CHAR => {
                 if let Some(st) = state_of(hwnd) {
-                    if st.search_focus {
-                        let code = wparam.0 as u32;
+                    let code = wparam.0 as u32;
+                    if let Some(edit) = st.chip_edit.as_mut() {
+                        // 规则只收小写字母与等号，敲大写按小写算，省得来回切输入法。
+                        if code >= 0x20
+                            && code != 0x7F
+                            && let Some(ch) = char::from_u32(code)
+                        {
+                            let ch = ch.to_ascii_lowercase();
+                            if (ch.is_ascii_lowercase() || ch == '=') && edit.text.len() < 12 {
+                                edit.text.push(ch);
+                                let _ = InvalidateRect(Some(hwnd), None, false);
+                            }
+                        }
+                    } else if st.search_focus {
                         if code >= 0x20 && code != 0x7F {
                             if let Some(ch) = char::from_u32(code) {
                                 if st.query.chars().count() < 40 {
@@ -660,6 +709,23 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                 LRESULT(0)
             }
             #[cfg(debug_assertions)]
+            WM_TEST_CHIP => {
+                if let Some(st) = state_of(hwnd) {
+                    if let Some(&id) = Id::ALL.get(wparam.0) {
+                        let text = if lparam.0 == 0 {
+                            String::new()
+                        } else {
+                            // 调用方传的是 `String` 的引用，消息是同步的，用完就丢
+                            let s = &*(lparam.0 as *const String);
+                            s.clone()
+                        };
+                        st.chip_edit = Some(ChipEdit { id, text });
+                        let _ = InvalidateRect(Some(hwnd), None, false);
+                    }
+                }
+                LRESULT(0)
+            }
+            #[cfg(debug_assertions)]
             WM_TEST_SEARCH => {
                 if let Some(st) = state_of(hwnd) {
                     // 指针在调用方栈上活着：消息是同步的，用完就丢
@@ -727,6 +793,13 @@ unsafe fn on_click(hwnd: HWND, pt: POINT) {
         if hit != Some(paint::Hit::Search) {
             st.search_focus = false;
         }
+        // 规则输入框开着时点了别处：能解析就顺手收下，解析不了就当放弃。
+        if let Some(editing) = st.chip_edit.as_ref().map(|e| e.id) {
+            if hit != Some(paint::Hit::ChipAdd(editing)) {
+                // 点别处也算「收下」：规则写错要说一句，不能悄悄吞掉
+                commit_chip(st, false);
+            }
+        }
         let Some(hit) = hit else {
             let _ = InvalidateRect(Some(hwnd), None, true);
             return;
@@ -737,6 +810,7 @@ unsafe fn on_click(hwnd: HWND, pt: POINT) {
                     st.pane = index;
                     st.scroll = 0;
                     st.query.clear();
+                    st.chip_edit = None;
                 }
             }
             paint::Hit::Minimize => {
@@ -798,6 +872,16 @@ unsafe fn on_click(hwnd: HWND, pt: POINT) {
                     }
                 }
             }
+            paint::Hit::ChipAdd(id) => {
+                let same = st.chip_edit.as_ref().is_some_and(|e| e.id == id);
+                if !same {
+                    st.chip_edit = Some(ChipEdit {
+                        id,
+                        text: String::new(),
+                    });
+                    st.search_focus = false;
+                }
+            }
             paint::Hit::Action(action) => run_action(st, action),
             paint::Hit::Save => save(hwnd, st),
             paint::Hit::Cancel => {
@@ -832,6 +916,33 @@ fn toggle(st: &mut WindowState, id: Id) {
     if let Value::Bool(on) = spec::get(&st.settings, id) {
         spec::set(&mut st.settings, id, Value::Bool(!on));
         st.settings.sanitize();
+    }
+}
+
+/// 收下规则输入框里的内容。`quiet` 为真时（点了别处、点保存）解析失败就直接放弃；
+/// 为假（按了回车）则保留输入框并把原因告诉用户。
+fn commit_chip(st: &mut WindowState, quiet: bool) {
+    let Some(edit) = st.chip_edit.clone() else {
+        return;
+    };
+    if edit.text.trim().is_empty() {
+        st.chip_edit = None;
+        return;
+    }
+    match ChipEdit::parse(&edit.text) {
+        Ok(rule) => {
+            if let Value::List(mut items) = spec::get(&st.settings, edit.id) {
+                if items.iter().any(|x| x.eq_ignore_ascii_case(&rule)) {
+                    st.toast("这条规则已经有了");
+                } else {
+                    items.push(rule);
+                    spec::set(&mut st.settings, edit.id, Value::List(items));
+                }
+            }
+            st.chip_edit = None;
+        }
+        Err(_) if quiet => st.chip_edit = None,
+        Err(msg) => st.toast(msg),
     }
 }
 
@@ -904,6 +1015,23 @@ unsafe fn on_keydown(hwnd: HWND, vk: usize) {
             return;
         };
         let vk = vk as u16 & 0xFF;
+
+        // 规则输入框开着时先归它：回车收下，Esc 放弃，退格删字。
+        // 其余按键吞掉，别让搜索、热键录制在背后跟着动。
+        if st.chip_edit.is_some() {
+            match vk {
+                0x1B => st.chip_edit = None,
+                0x0D => commit_chip(st, false),
+                0x08 => {
+                    if let Some(edit) = st.chip_edit.as_mut() {
+                        edit.text.pop();
+                    }
+                }
+                _ => {}
+            }
+            let _ = InvalidateRect(Some(hwnd), None, false);
+            return;
+        }
 
         // 录制热键时吞掉所有按键
         if let Some((id, global)) = st.recording {
@@ -1092,7 +1220,71 @@ fn run_action(st: &mut WindowState, action: Action) {
             let defaults = Settings::default().engine.correction;
             spec::set(&mut st.settings, Id::Correction, Value::List(defaults));
         }
+        Action::ImportDict => import_dict(st.hwnd, st),
     }
+}
+
+/// 选文件 → 解析 → 并进用户词库 → 让引擎退出重读。
+///
+/// 解析和合并都在引擎库里（CLI 的 `srf dict import-scel` 走同一份代码），
+/// 这里只负责选文件、报告结果。
+fn import_dict(hwnd: HWND, st: &mut WindowState) {
+    let Some(path) = pick_dict_file(hwnd) else {
+        return;
+    };
+    let dict = match srf_engine::scel::read_file(std::path::Path::new(&path)) {
+        Ok(d) => d,
+        Err(err) => {
+            st.toast(err);
+            return;
+        }
+    };
+    let table = srf_engine::syllable::SyllableTable::with_correction(
+        &st.settings.engine.fuzzy_pairs(),
+        &st.settings.engine.correction_pairs(),
+    );
+    let target = st.runtime.user_dir.join("words.txt");
+    match srf_engine::scel::merge_user_words(&target, &dict.entries, &table) {
+        Ok(sum) => {
+            srf_ipc::shm::request_shutdown();
+            st.toast(format!(
+                "{}：新增 {} 条，更新 {} 条；引擎重启后生效",
+                dict.title, sum.added, sum.replaced
+            ));
+            st.runtime = spec::Runtime {
+                system_dark: st.runtime.system_dark,
+                ..spec::Runtime::load(&st.settings)
+            };
+        }
+        Err(err) => st.toast(err),
+    }
+}
+
+/// 系统文件选择框。用户取消时返回 `None`。
+fn pick_dict_file(hwnd: HWND) -> Option<String> {
+    use windows::Win32::UI::Controls::Dialogs::{
+        GetOpenFileNameW, OFN_FILEMUSTEXIST, OFN_HIDEREADONLY, OFN_PATHMUSTEXIST, OPENFILENAMEW,
+    };
+    let filter: Vec<u16> =
+        "词库文件 (*.scel;*.txt;*.dict)\0*.scel;*.txt;*.dict\0所有文件 (*.*)\0*.*\0\0"
+            .encode_utf16()
+            .collect();
+    let mut buf = [0u16; 4096];
+    let mut ofn = OPENFILENAMEW {
+        lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
+        hwndOwner: hwnd,
+        lpstrFilter: PCWSTR(filter.as_ptr()),
+        lpstrFile: windows::core::PWSTR(buf.as_mut_ptr()),
+        nMaxFile: buf.len() as u32,
+        Flags: OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_HIDEREADONLY,
+        ..Default::default()
+    };
+    let ok = unsafe { GetOpenFileNameW(&mut ofn) }.as_bool();
+    if !ok {
+        return None;
+    }
+    let len = buf.iter().position(|&c| c == 0).unwrap_or(0);
+    Some(String::from_utf16_lossy(&buf[..len]))
 }
 
 fn open_path(path: &std::path::Path) {
@@ -1134,6 +1326,8 @@ unsafe fn request_close(hwnd: HWND) {
 }
 
 fn save(hwnd: HWND, st: &mut WindowState) {
+    // 规则输入框里可能还留着没按回车的规则，保存前先收下。
+    commit_chip(st, true);
     st.settings.sanitize();
     if st.settings.appearance.enable_blur
         && st.settings.appearance.mode == srf_config::BackdropMode::Solid
@@ -1359,5 +1553,24 @@ mod tests {
     fn px_scales_from_96_dpi() {
         assert_eq!(px(1120.0, 1.0), 1120);
         assert_eq!(px(1120.0, 1.75), 1960);
+    }
+
+    #[test]
+    fn chip_rule_accepts_a_b_pair() {
+        assert_eq!(ChipEdit::parse("zh=z"), Ok("zh=z".into()));
+        // 大写、空格都归一化掉，省得用户为了加一条规则先去切输入法
+        assert_eq!(ChipEdit::parse(" ZH = Z "), Ok("zh=z".into()));
+        // 多字母对多字母也合法：`uang=ang` 这类规则同样能进等价类
+        assert_eq!(ChipEdit::parse("uang=ang"), Ok("uang=ang".into()));
+    }
+
+    #[test]
+    fn chip_rule_rejects_bad_input() {
+        assert!(ChipEdit::parse("zh").is_err(), "缺等号");
+        assert!(ChipEdit::parse("=z").is_err(), "左边空");
+        assert!(ChipEdit::parse("zh=").is_err(), "右边空");
+        assert!(ChipEdit::parse("zh=z1").is_err(), "含数字");
+        assert!(ChipEdit::parse("z=z").is_err(), "两侧相同");
+        assert!(ChipEdit::parse("abcdefg=z").is_err(), "超过 5 个字母");
     }
 }

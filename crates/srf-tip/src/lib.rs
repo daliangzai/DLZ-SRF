@@ -211,6 +211,7 @@ impl TextService {
         st.session.cancel();
         st.composition = None;
         st.caret = None;
+        st.pending_pair = None;
         drop(st);
         CURRENT.with(|slot| *slot.borrow_mut() = None);
         srf_ui::set_pick_handler(None);

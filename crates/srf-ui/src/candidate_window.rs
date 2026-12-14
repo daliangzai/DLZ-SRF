@@ -18,19 +18,21 @@ use std::sync::{Mutex, OnceLock};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BeginPaint, CreateCompatibleDC, CreateDIBSection,
-    CreateRoundRectRgn, CreateSolidBrush, DIB_RGB_COLORS, DeleteDC, DeleteObject, DrawTextW,
-    EndPaint, FillRect, GetDC, GetMonitorInfoW, GetTextExtentPoint32W, HDC, HFONT, HGDIOBJ,
-    InvalidateRect, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint, PAINTSTRUCT,
-    ReleaseDC, SelectObject, SetBkMode, SetTextColor, SetWindowRgn, TRANSPARENT,
+    CreatePen, CreateRoundRectRgn, CreateSolidBrush, DIB_RGB_COLORS, DeleteDC, DeleteObject,
+    DrawTextW, EndPaint, FillRect, GetDC, GetMonitorInfoW, GetStockObject, GetTextExtentPoint32W,
+    HDC, HFONT, HGDIOBJ, InvalidateRect, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
+    NULL_BRUSH, PAINTSTRUCT, PS_SOLID, ReleaseDC, RoundRect, SelectObject, SetBkMode, SetTextColor,
+    SetWindowRgn, TRANSPARENT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CS_HREDRAW, CS_VREDRAW, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
-    DestroyMenu, DestroyWindow, GWLP_USERDATA, GetCursorPos, GetWindowLongPtrW, HMENU, HTCLIENT,
-    MA_NOACTIVATE, MB_ICONINFORMATION, MF_SEPARATOR, MF_STRING, MessageBoxW, PostMessageW,
-    RegisterClassW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOZORDER, SetWindowLongPtrW,
-    SetWindowPos, ShowWindow, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, WM_ERASEBKGND,
-    WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCHITTEST, WM_NULL, WM_PAINT, WM_PRINTCLIENT,
-    WM_RBUTTONUP, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    DestroyMenu, DestroyWindow, GWLP_USERDATA, GetCursorPos, GetWindowLongPtrW, GetWindowRect,
+    HMENU, HTCLIENT, MA_NOACTIVATE, MB_ICONINFORMATION, MF_SEPARATOR, MF_STRING, MessageBoxW,
+    PostMessageW, RegisterClassW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOZORDER,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu,
+    WM_DPICHANGED, WM_ERASEBKGND, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCHITTEST,
+    WM_NULL, WM_PAINT, WM_PRINTCLIENT, WM_RBUTTONUP, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_POPUP,
 };
 use windows::core::{PCWSTR, Result, w};
 
@@ -80,11 +82,20 @@ struct WindowState {
     /// 缓存字体：只在字号/字体名变化时重建
     font: HFONT,
     font_size_built: i32,
+    /// 页码用的字比候选小一档：页码是辅助信息，跟候选一样大就会抢视线。
+    hint_font: HFONT,
+    hint_size_built: i32,
+    /// 排版时量出来的页码宽高，绘制时直接用，不再各算一遍
+    hint_w: i32,
+    hint_h: i32,
     /// 字号或字体名变了，下一帧要重建字体
     font_dirty: bool,
     bg: Color,
     fg: Color,
     accent: Color,
+    /// 外边框与候选之间的分隔线（配置项）
+    border: bool,
+    separator: bool,
 
     /// 窗口此刻是否可见，避免每次都 ShowWindow
     visible: bool,
@@ -134,10 +145,16 @@ impl CandidateWindow {
                 font_family: fonts::family(fonts::DEFAULT_FAMILY),
                 font: HFONT::default(),
                 font_size_built: 0,
+                hint_font: HFONT::default(),
+                hint_size_built: 0,
+                hint_w: 0,
+                hint_h: 0,
                 font_dirty: true,
                 bg: Color::rgba(28, 28, 30, 1.0),
                 fg: Color::rgb(236, 236, 241),
                 accent: Color::rgb(10, 132, 255),
+                border: true,
+                separator: true,
 
                 visible: false,
                 rgn_size: (0, 0),
@@ -300,10 +317,14 @@ impl CandidateWindow {
                 }
             });
             st.accent = theme.accent;
+            st.border = appearance.border;
+            st.separator = appearance.separator;
             let family = fonts::family(appearance.candidate_family());
             if st.font_family != family {
                 st.font_family = family;
                 st.font_dirty = true;
+                // 页码字也用同一族，换了字族要一起重建
+                st.hint_size_built = 0;
             }
             let dpi_scale = crate::dpi::scale(self.hwnd);
             // 圆角也要跟着 DPI 走，否则 175% 下 10px 圆角看起来像直角
@@ -362,9 +383,11 @@ impl CandidateWindow {
             } else if st.backdrop.is_active() {
                 st.backdrop.release();
             }
-            if rect != st.pos {
+            if rect != st.pos || !st.visible {
                 // 置顶靠 WS_EX_TOPMOST 属性，不靠每次插入 z 序：
-                // SWP_NOZORDER 省掉一次跨进程的窗口管理器操作
+                // SWP_NOZORDER 省掉一次跨进程的窗口管理器操作。
+                // 没显示时无条件调一次：建窗用的是 240×40 的占位尺寸，
+                // 必须保证「变成可见的那一帧」已经是排版后的尺寸。
                 let _ = SetWindowPos(
                     self.hwnd,
                     None,
@@ -379,6 +402,26 @@ impl CandidateWindow {
             if !st.visible {
                 let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
                 st.visible = true;
+                // 第一次显示时窗口才真正落到目标显示器上：系统可能按
+                // WM_DPICHANGED 的建议矩形改尺寸，或者沿用建窗时的 240×40。
+                // 候选框「第一次展开不全、第二次正常」就是这一步留下的。
+                // 以实际矩形为准纠正一次，后续每键都会走上面的正常分支。
+                let mut actual = RECT::default();
+                if GetWindowRect(self.hwnd, &mut actual).is_ok()
+                    && ((actual.right - actual.left) != st.width
+                        || (actual.bottom - actual.top) != st.height)
+                {
+                    let _ = SetWindowPos(
+                        self.hwnd,
+                        None,
+                        x,
+                        y,
+                        st.width,
+                        st.height,
+                        SWP_NOACTIVATE | SWP_NOZORDER,
+                    );
+                    st.pos = rect;
+                }
             }
             let _ = InvalidateRect(Some(self.hwnd), None, false);
         }
@@ -406,6 +449,9 @@ impl Drop for CandidateWindow {
                 let st = Box::from_raw(self.state);
                 if !st.font.is_invalid() {
                     let _ = DeleteObject(HGDIOBJ(st.font.0));
+                }
+                if !st.hint_font.is_invalid() {
+                    let _ = DeleteObject(HGDIOBJ(st.hint_font.0));
                 }
                 drop(st);
                 self.state = std::ptr::null_mut();
@@ -451,6 +497,15 @@ unsafe fn layout(hwnd: HWND) {
             st.font_size_built = st.font_size;
             st.font_dirty = false;
         }
+        // 页码小一档。字号取候选的 0.74，最少 9 像素——再小在高分屏上就糊了。
+        let hint_size = (st.font_size as f32 * 0.74).round().max(9.0) as i32;
+        if st.hint_font.is_invalid() || st.hint_size_built != hint_size {
+            if !st.hint_font.is_invalid() {
+                let _ = DeleteObject(HGDIOBJ(st.hint_font.0));
+            }
+            st.hint_font = fonts::create(hint_size, &st.font_family);
+            st.hint_size_built = hint_size;
+        }
 
         let hdc = GetDC(Some(hwnd));
         let old = SelectObject(hdc, HGDIOBJ(st.font.0));
@@ -460,13 +515,18 @@ unsafe fn layout(hwnd: HWND) {
         let gap = pad;
         st.rects.clear();
         let mut widest = 0;
-        let mut hint_w = 0;
+        st.hint_w = 0;
+        st.hint_h = 0;
         if !st.hint.is_empty() {
             let wide: Vec<u16> = st.hint.encode_utf16().collect();
             let mut size = SIZE::default();
+            let old_hint = SelectObject(hdc, HGDIOBJ(st.hint_font.0));
             let _ = GetTextExtentPoint32W(hdc, &wide, &mut size);
-            hint_w = size.cx + gap;
+            SelectObject(hdc, old_hint);
+            st.hint_w = size.cx;
+            st.hint_h = size.cy;
         }
+        let hint_w = if st.hint_w > 0 { st.hint_w + gap } else { 0 };
 
         let mut content_w = 0;
         if st.horizontal {
@@ -529,6 +589,29 @@ unsafe fn layout(hwnd: HWND) {
             st.width = (content_w + hint_w + pad * 2).max(st.font_size * 6);
             st.height = last_bottom + pad * 2;
         }
+        // 圆角形状在排版这里就定下来，不能等第一次绘制。
+        //
+        // `SetWindowRgn` 会把窗口重算成新形状并作废整窗；如果放在 `paint_to` 里，
+        // 第一次呼出时「正在画的那一帧」用的是旧裁剪区，画出来的东西会被新区域
+        // 截掉一块——表现就是首次呼出排版错位、再按一个键又正常。
+        apply_region(hwnd, st);
+    }
+}
+
+/// 按当前尺寸重建圆角形状。尺寸没变就不重建（`SetWindowRgn` 会让整窗重算形状）。
+unsafe fn apply_region(hwnd: HWND, st: &mut WindowState) {
+    unsafe {
+        if st.rgn_size == (st.width, st.height) {
+            return;
+        }
+        let r = st.corner.max(1);
+        let rgn = CreateRoundRectRgn(0, 0, st.width + 1, st.height + 1, r * 2, r * 2);
+        if !rgn.is_invalid() {
+            // `bRedraw = false`：这时还没显示，让下一帧按新形状整窗重画即可，
+            // 立刻重画只会多出一帧空窗。
+            SetWindowRgn(hwnd, Some(rgn), false);
+            st.rgn_size = (st.width, st.height);
+        }
     }
 }
 
@@ -566,6 +649,17 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 LRESULT(0)
             }
             WM_MOUSEMOVE | WM_NCHITTEST => LRESULT(HTCLIENT as isize),
+            // 拖到另一块缩放不同的屏上：字号、圆角、模糊半径都要按新 DPI 重量。
+            // 先记下系统建议的矩形（它已经按新 DPI 换算过），下一次 update
+            // 会按新字号重新排版并把窗口尺寸改到实测值。
+            WM_DPICHANGED => {
+                let st = &mut *state_of(hwnd);
+                let suggested = &*(lparam.0 as *const RECT);
+                st.pos = *suggested;
+                st.font_dirty = true;
+                let _ = InvalidateRect(Some(hwnd), None, false);
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
             // 离屏渲染：截图工具、任务栏预览、以及本仓库的排版自检都会走这条。
             // 少了它这些工具只能拿到一片空白，看图验排版就没法做。
             WM_PRINTCLIENT => {
@@ -689,20 +783,9 @@ unsafe fn paint_to(hwnd: HWND, hdc: HDC) {
     unsafe {
         let st = &mut *state_of(hwnd);
 
-        // 圆角只在尺寸变化时重建：SetWindowRgn 会让整个窗口重算形状，
-        // 每帧都做等于每帧强制一次额外的窗口更新
-        if st.rgn_size != (st.width, st.height) {
-            let rgn = CreateRoundRectRgn(
-                0,
-                0,
-                st.width + 1,
-                st.height + 1,
-                st.corner * 2,
-                st.corner * 2,
-            );
-            SetWindowRgn(hwnd, Some(rgn), true);
-            st.rgn_size = (st.width, st.height);
-        }
+        // 圆角形状由 `layout()` 里的 `apply_region` 负责。这里补一次只是为了
+        // 离屏导出（`dump_render`）在没有排版的情况下也能拿到成品的形状。
+        apply_region(hwnd, st);
 
         let rect = RECT {
             left: 0,
@@ -715,6 +798,45 @@ unsafe fn paint_to(hwnd: HWND, hdc: HDC) {
             let bg = CreateSolidBrush(colorref(st.bg));
             FillRect(hdc, &rect, bg);
             let _ = DeleteObject(HGDIOBJ(bg.0));
+        }
+
+        // 外边框：模糊层在浅色桌面上边界会糊掉，描一圈细线界定窗口范围。
+        // 圆角窗口已经用 `SetWindowRgn` 裁过了，这里画的是同一个半径的框。
+        if st.border {
+            let pen = CreatePen(PS_SOLID, 1, colorref(mix(st.fg, st.bg, 0.78)));
+            let old_pen = SelectObject(hdc, HGDIOBJ(pen.0));
+            let old_brush = SelectObject(hdc, GetStockObject(NULL_BRUSH));
+            // 圆角窗口已经用 `SetWindowRgn` 裁过了，这里画的是同一个半径的框。
+            // 收进 1 像素：GDI 的线以坐标为中心，画到 `width` 上会被裁掉一半。
+            let _ = RoundRect(
+                hdc,
+                0,
+                0,
+                st.width - 1,
+                st.height - 1,
+                st.corner * 2,
+                st.corner * 2,
+            );
+            SelectObject(hdc, old_brush);
+            SelectObject(hdc, old_pen);
+            let _ = DeleteObject(HGDIOBJ(pen.0));
+        }
+
+        // 候选之间的分隔线：只在横排时画竖线，上下各留 22%，不顶到边。
+        // 竖排的每一行本身就是分隔，再加横线会显得表格式。
+        if st.separator && st.horizontal {
+            let color = mix(st.fg, st.bg, 0.84);
+            for pair in st.rects.windows(2) {
+                let (a, b) = (pair[0], pair[1]);
+                let x = (a.right + b.left) / 2;
+                let inset = (st.height as f32 * 0.22).round() as i32;
+                let pen = CreatePen(PS_SOLID, 1, colorref(color));
+                let old_pen = SelectObject(hdc, HGDIOBJ(pen.0));
+                let _ = windows::Win32::Graphics::Gdi::MoveToEx(hdc, x, inset, None);
+                let _ = windows::Win32::Graphics::Gdi::LineTo(hdc, x, st.height - inset);
+                SelectObject(hdc, old_pen);
+                let _ = DeleteObject(HGDIOBJ(pen.0));
+            }
         }
 
         let font = if st.font.is_invalid() || st.font_size_built != st.font_size {
@@ -747,6 +869,9 @@ unsafe fn paint_to(hwnd: HWND, hdc: HDC) {
         if !st.hint.is_empty() {
             SetTextColor(hdc, colorref(Color::rgb(128, 128, 138)));
             let mut wide: Vec<u16> = st.hint.encode_utf16().collect();
+            // 页码用比候选小一档的字，宽度取排版时量好的那一份。
+            let hint_font = st.hint_font;
+            let old_hint = SelectObject(hdc, HGDIOBJ(hint_font.0));
             // 横排时页码靠右居中；竖排时窗口很高，页码要留在顶端那一行，
             // 不能让 DT_SINGLELINE 把它垂直居中到整窗中间。
             let (top, bottom) = if st.horizontal {
@@ -757,11 +882,11 @@ unsafe fn paint_to(hwnd: HWND, hdc: HDC) {
             } else {
                 (
                     st.rects.first().map(|x| x.top).unwrap_or(0),
-                    st.font_size + 8,
+                    (st.hint_h + 8).max(st.hint_h),
                 )
             };
             let mut r = RECT {
-                left: (st.width - st.font_size * 4).max(0),
+                left: (st.width - st.hint_w - 8).max(0),
                 top,
                 right: st.width - 6,
                 bottom,
@@ -774,6 +899,7 @@ unsafe fn paint_to(hwnd: HWND, hdc: HDC) {
                     | windows::Win32::Graphics::Gdi::DT_SINGLELINE
                     | windows::Win32::Graphics::Gdi::DT_VCENTER,
             );
+            SelectObject(hdc, old_hint);
         }
 
         SelectObject(hdc, old_font);
@@ -789,6 +915,12 @@ unsafe fn state_of(hwnd: HWND) -> *mut WindowState {
 
 pub(crate) fn colorref(c: Color) -> COLORREF {
     COLORREF((c.r as u32) | ((c.g as u32) << 8) | ((c.b as u32) << 16))
+}
+
+/// 两色按 `t` 混（0 = 全 `a`，1 = 全 `b`）。GDI 没有 alpha，半透明色都预混成实色。
+fn mix(a: Color, b: Color, t: f32) -> Color {
+    let ch = |x: u8, y: u8| (x as f32 * (1.0 - t) + y as f32 * t).round() as u8;
+    Color::rgb(ch(a.r, b.r), ch(a.g, b.g), ch(a.b, b.b))
 }
 
 /// 把带 alpha 的颜色压到一个假定底色上，得到 GDI 能画的不透明颜色。

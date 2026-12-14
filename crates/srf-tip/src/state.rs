@@ -78,6 +78,28 @@ pub struct TipState {
     /// 音节表，只用来算组字区的显示分隔（`zhe'ge'ci`）。
     /// 候选打分在引擎进程里，这张表不参与。
     pub display_table: SyllableTable,
+    /// 上一键刚补出的成对符号的闭符号，以及补出的时刻。个别宿主读不到
+    /// 光标右侧字符，靠这条记账判断「再按一次闭符号是收尾，不是又打一个」。
+    /// 中间按过任何别的键就作废。
+    pub pending_pair: Option<(char, std::time::Instant)>,
+}
+
+/// 记账的有效期。超过这个时间就不敢再假定光标还停在闭符号左边。
+const PENDING_PAIR_TTL: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// 光标右侧的字符：优先用 TSF 读到的结果；读不到（个别宿主不给 range 文本）
+/// 时，若上一键刚补的正是这个闭符号且没过期，就按它算。
+fn right_char(
+    ahead: Option<char>,
+    pending: Option<(char, std::time::Instant)>,
+    close: Option<char>,
+) -> Option<char> {
+    let close = close?;
+    ahead.or_else(|| {
+        pending
+            .filter(|(c, at)| *c == close && at.elapsed() < PENDING_PAIR_TTL)
+            .map(|(c, _)| c)
+    })
 }
 
 /// 一个键的处置方式。
@@ -143,6 +165,7 @@ impl TipState {
             last_window_us: 0,
             last_log_us: 0,
             display_table,
+            pending_pair: None,
         }
     }
 
@@ -205,6 +228,10 @@ impl TipState {
             return false;
         }
 
+        // 上一键补出的成对符号记账：这一键若不是那个闭符号，就作废。
+        // 取出来在 Punct 分支里用，其余分支直接丢掉。
+        let pending_pair = self.pending_pair.take();
+
         // 一个键怎么处置全由 `plan` 决定。这里只负责执行，`would_eat` 用的是
         // 同一份判断，所以「吃掉但没输出」和「输出两次」都不会发生。
         let composing = self.session.is_active();
@@ -238,7 +265,7 @@ impl TipState {
                 if composing {
                     self.commit_best(ctx);
                 }
-                self.insert_punct(ctx, punct);
+                self.insert_punct(ctx, punct, pending_pair);
                 true
             }
             Plan::Key(key) => {
@@ -590,19 +617,32 @@ impl TipState {
         }
     }
 
-    /// 中文标点：成对符号补全，弯引号看上下文。
+    /// 处理一个中文标点：成对符号补全，弯引号看上下文。
     ///
-    /// 两条规则，覆盖所有情况：
+    /// 三条规则，覆盖所有情况：
     /// - 右边紧邻的字符就是要插入的那个（开符号右边是自己的闭符号，闭符号右边
     ///   是自己），只把插入点挪过去——这是「收尾」，不再补一对。
+    /// - 弯引号看前一个字符：前一个是字母或汉字就出闭引号，否则补一对。
     /// - 其余开工符号时把闭符号一起补上，插入点退回两个符号之间。
-    fn insert_punct(&mut self, ctx: &ITfContext, punct: keys::Punct) {
-        let ahead = self.apply_read(ctx, EditOp::Peek).and_then(|o| o.next_char);
+    ///
+    /// `pending` 是「上一键刚补了一对」的记账，用于 TSF 读不到右侧字符的宿主
+    /// （个别应用对外发的 range 不给文本）。
+    fn insert_punct(
+        &mut self,
+        ctx: &ITfContext,
+        punct: keys::Punct,
+        pending: Option<(char, std::time::Instant)>,
+    ) {
+        // 一次只读会话同时拿左右两侧的字符：弯引号要判前一个字，
+        // 每键跑两次编辑会话在大文档里是白扔的开销。
+        let peek = self.apply_read(ctx, EditOp::Peek);
+        let ahead = peek.as_ref().and_then(|o| o.next_char);
         match punct {
             keys::Punct::Plain(text) => self.insert_text(ctx, text),
             keys::Punct::Open { open, close } => {
+                let close_first = close.chars().next();
                 // 右边已经是配对的闭符号：说明这里有一对空的，光标穿过去
-                if ahead == close.chars().next() {
+                if right_char(ahead, pending, close_first) == close_first {
                     self.skip_right(ctx, close.chars().count());
                     return;
                 }
@@ -611,21 +651,23 @@ impl TipState {
             keys::Punct::Close(open) => {
                 // 右边就是同一个闭符号：收尾，光标挪过去
                 let close = keys::pair_close(open).unwrap_or("");
-                if ahead == close.chars().next() {
+                let close_first = close.chars().next();
+                if right_char(ahead, pending, close_first) == close_first {
                     self.skip_right(ctx, close.chars().count());
                     return;
                 }
                 self.insert_text(ctx, close);
             }
             keys::Punct::Quote { single } => {
-                let prev = self.apply_read(ctx, EditOp::Peek).and_then(|o| o.prev_char);
+                let prev = peek.as_ref().and_then(|o| o.prev_char);
                 let (open, close) = if single {
                     ("‘", "’")
                 } else {
                     ("“", "”")
                 };
+                let close_first = close.chars().next();
                 // 右边是闭引号 → 收尾
-                if ahead == close.chars().next() {
+                if right_char(ahead, pending, close_first) == close_first {
                     self.skip_right(ctx, 1);
                     return;
                 }
@@ -652,6 +694,8 @@ impl TipState {
             crate::log::log(format!("成对标点插入失败 {text}"));
             return;
         }
+        // 记下这对的闭符号：下一次按同一个键，即使读不到右侧字符也能认出「这是收尾」。
+        self.pending_pair = close.chars().next().map(|c| (c, std::time::Instant::now()));
         self.caret = None;
         self.hide_window();
         crate::log::log(format!("补全配对 {text}（右边是 {ahead:?}）"));
@@ -662,6 +706,9 @@ impl TipState {
         if self.apply(ctx, EditOp::SkipRight(n)).is_none() {
             crate::log::log("闭符号跳过失败（编辑会话没跑）");
         }
+        // 插入点动过了，上次记的光标位置作废；候选窗这会儿也该收起来
+        self.caret = None;
+        self.hide_window();
     }
 
     /// 直接往光标处插入一段文字（不走组字）。中文标点用。
@@ -886,5 +933,39 @@ impl TipState {
         self.session.cancel();
         self.caret = None;
         self.hide_window();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn right_char_prefers_what_the_document_says() {
+        let now = std::time::Instant::now();
+        // 文档读得到：说了算，记账不起作用
+        assert_eq!(
+            right_char(Some('a'), Some(('）', now)), Some('）')),
+            Some('a')
+        );
+    }
+
+    #[test]
+    fn right_char_falls_back_to_the_pair_just_inserted() {
+        let now = std::time::Instant::now();
+        // 宿主读不到右侧字符，但上一键刚补的正是「）」
+        assert_eq!(right_char(None, Some(('）', now)), Some('）')), Some('）'));
+        // 记账里是别的闭符号：不能拿它冒充
+        assert_eq!(right_char(None, Some(('」', now)), Some('）')), None);
+        // 没有记账
+        assert_eq!(right_char(None, None, Some('）')), None);
+        // 没有闭符号（Plain 标点走不到这里）
+        assert_eq!(right_char(Some('a'), Some(('）', now)), None), None);
+    }
+
+    #[test]
+    fn stale_pair_memory_expires() {
+        let old = std::time::Instant::now() - PENDING_PAIR_TTL - std::time::Duration::from_secs(1);
+        assert_eq!(right_char(None, Some(('）', old)), Some('）')), None);
     }
 }

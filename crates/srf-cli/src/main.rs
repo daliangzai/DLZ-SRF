@@ -185,6 +185,15 @@ enum DictAction {
         /// 要删的词
         word: String,
     },
+    /// 导入搜狗细胞词库（.scel），并进用户词库
+    ImportScel {
+        /// 一个或多个 .scel 文件
+        #[arg(required = true)]
+        files: Vec<PathBuf>,
+        /// 只看看会读到什么，不写用户词库
+        #[arg(long)]
+        dry_run: bool,
+    },
 }
 
 fn main() -> Result<()> {
@@ -217,6 +226,7 @@ fn main() -> Result<()> {
             } => dict_add(&word, &syllables, weight, &dict),
             DictAction::List => dict_list(),
             DictAction::Rm { word } => dict_rm(&word),
+            DictAction::ImportScel { files, dry_run } => dict_import_scel(&files, dry_run),
         },
         Command::Type {
             input,
@@ -615,6 +625,52 @@ fn dict_rm(word: &str) -> Result<()> {
     }
     std::fs::write(&path, out).with_context(|| format!("写入 {} 失败", path.display()))?;
     println!("已删除：{word}（剩余 {kept} 条）");
+    if srf_ipc::shm::request_shutdown() {
+        println!("已通知正在运行的引擎退出，下一次按键会用新词库重新加载");
+    }
+    Ok(())
+}
+
+/// 导入搜狗细胞词库：解析 → 过滤 → 并进用户词库。
+///
+/// 过滤规则和手加词一样严：音节数必须等于字数、音节必须在音节表里、
+/// 词条里不能夹拉丁字母或数字（这类词条进 KVD 也打不出来，只会占索引）。
+fn dict_import_scel(files: &[PathBuf], dry_run: bool) -> Result<()> {
+    use srf_engine::scel;
+
+    let settings = load_settings();
+    let table = SyllableTable::with_correction(
+        &settings.engine.fuzzy_pairs(),
+        &settings.engine.correction_pairs(),
+    );
+    let path = user_words_path();
+    let mut all = Vec::new();
+    for file in files {
+        let dict = scel::read_file(file).map_err(anyhow::Error::msg)?;
+        println!("{}：{} 条", dict.title, dict.entries.len());
+        all.extend(dict.entries);
+    }
+    if dry_run {
+        let valid = all
+            .iter()
+            .filter(|e| {
+                e.syllables.len() == e.word.chars().count()
+                    && e.word.chars().all(|c| !c.is_ascii())
+                    && e.syllables.iter().all(|s| table.lookup(s).is_some())
+            })
+            .count();
+        println!(
+            "\n可导入 {valid} 条，将被过滤 {} 条。--dry-run：没有写入。",
+            all.len() - valid
+        );
+        return Ok(());
+    }
+    let sum = scel::merge_user_words(&path, &all, &table).map_err(anyhow::Error::msg)?;
+    println!(
+        "\n新增 {} 条，更新 {} 条，跳过：字数不符 {} / 非法音节 {} / 含字母数字 {}",
+        sum.added, sum.replaced, sum.skipped[0], sum.skipped[1], sum.skipped[2]
+    );
+    println!("已写入 {}", path.display());
     if srf_ipc::shm::request_shutdown() {
         println!("已通知正在运行的引擎退出，下一次按键会用新词库重新加载");
     }

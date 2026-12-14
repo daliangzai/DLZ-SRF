@@ -68,6 +68,8 @@ pub enum Hit {
     Hotkey(Id),
     Revert(Id),
     Chip(Id, usize),
+    /// 「＋ 添加规则」：点开后在原地输入 `a=b`。
+    ChipAdd(Id),
     Action(Action),
     Save,
     Cancel,
@@ -873,7 +875,7 @@ fn measure_row(
         }
         Kind::Chips { .. } => {
             let (placed, chips_h) =
-                place_chips(hdc, fonts, row, card_left, card_w, top + header, &p);
+                place_chips(st, hdc, fonts, row, card_left, card_w, top + header, &p);
             parts.extend(placed);
             height = header + chips_h;
         }
@@ -962,6 +964,7 @@ fn hotkey_text(row: &Row) -> String {
 
 /// 规则条换行摆放。返回命中区与总高度。
 fn place_chips(
+    st: &WindowState,
     hdc: HDC,
     fonts: &Fonts,
     row: &Row,
@@ -974,6 +977,7 @@ fn place_chips(
         items,
         defaults,
         reset,
+        addable,
     } = &row.kind
     else {
         return (Vec::new(), 0);
@@ -999,6 +1003,31 @@ fn place_chips(
             bottom: y + chip_h,
         };
         out.push((Hit::Chip(id, i), rect));
+        x += w + p(6.0);
+    }
+    // 「＋ 添加规则」与它的输入框占同一个槽：点开后原地变输入框，
+    // 输入框宽度按已敲的字算，最少 120 像素，不至于一个字就把框撑得跳一下。
+    if *addable {
+        let editing = st.chip_edit.as_ref().filter(|e| e.id == id);
+        let w = if let Some(edit) = editing {
+            let shown = format!("{}|", edit.text);
+            (measure(hdc, &shown, fonts.value) + p(28.0)).max(p(120.0))
+        } else {
+            measure(hdc, "+ 添加规则", fonts.value) + p(28.0)
+        };
+        if x + w > max_x && x > card_left + pad {
+            x = card_left + pad;
+            y += line_h;
+        }
+        out.push((
+            Hit::ChipAdd(id),
+            RECT {
+                left: x,
+                top: y,
+                right: x + w,
+                bottom: y + chip_h,
+            },
+        ));
         x += w + p(6.0);
     }
     if items != defaults && !items.is_empty() {
@@ -2030,6 +2059,47 @@ unsafe fn draw_control(pt: &Painter, st: &WindowState, row: &RowBox) {
                 pt.line(cx - d, cy - d, cx + d, cy + d, color, pt.p(1.4));
                 pt.line(cx + d, cy - d, cx - d, cy + d, color, pt.p(1.4));
             }
+            // 「＋ 添加规则」或它展开后的输入框
+            if let Some(rect) = row
+                .parts
+                .iter()
+                .find(|(h, _)| *h == Hit::ChipAdd(row.row.id.unwrap()))
+                .map(|(_, r)| *r)
+            {
+                let id = row.row.id.unwrap();
+                let editing = st.chip_edit.as_ref().filter(|e| e.id == id);
+                if let Some(edit) = editing {
+                    pt.panel(&rect, pt.p(6.0), pal.ctl, pal.accent);
+                    if edit.text.is_empty() {
+                        pt.text_in(
+                            "如 zh=z，回车确认",
+                            &rect,
+                            pt.f.value,
+                            pal.txt3,
+                            pt.p(9.0),
+                            Align::Left,
+                        );
+                    } else {
+                        let shown = format!("{}|", edit.text);
+                        pt.text_in(&shown, &rect, pt.f.value, pal.txt1, pt.p(9.0), Align::Left);
+                    }
+                } else {
+                    let hovered = st.hover == Some(Hit::ChipAdd(id));
+                    pt.round(
+                        &rect,
+                        pt.p(6.0),
+                        if hovered { pal.hover } else { pal.accent_soft },
+                    );
+                    pt.text_in(
+                        "+ 添加规则",
+                        &rect,
+                        pt.f.value,
+                        pal.accent,
+                        pt.p(9.0),
+                        Align::Left,
+                    );
+                }
+            }
             // 「恢复默认」
             if let Some(reset) = match &row.row.kind {
                 Kind::Chips { reset, .. } => Some(*reset),
@@ -2979,6 +3049,7 @@ mod tests {
             cursor_row: std::sync::atomic::AtomicI32::new(i32::MIN),
             dragging: None,
             select: None,
+            chip_edit: None,
             ui_family,
         }
     }

@@ -182,6 +182,20 @@ fn main() {
                     }
                 }
             }
+            if let Ok(spec) = std::env::var("SRF_SHOT_CHIP") {
+                // `SRF_SHOT_CHIP=<Id 序号>,<已输入的内容>`：展开「＋ 添加规则」输入框。
+                // 输入框宽度随内容变，行高跟着变，截图才能看出排版有没有被挤坏。
+                let (n, text) = spec.split_once(',').unwrap_or((spec.as_str(), ""));
+                let n: usize = n.trim().parse().unwrap_or(0);
+                let text = text.to_string();
+                SendMessageW(
+                    f.hwnd,
+                    srf_ui::settings_window::WM_TEST_CHIP,
+                    n,
+                    (&text as *const String) as isize,
+                );
+                println!("展开规则输入框：{n} 内容「{text}」");
+            }
             if let Ok(spec) = std::env::var("SRF_SHOT_HOVER") {
                 // 把悬停状态钉到某个命中区上：标题栏三个按钮的 hover 底色
                 // 只有真的移动鼠标才会出现，截图核对时用这个代替人手。

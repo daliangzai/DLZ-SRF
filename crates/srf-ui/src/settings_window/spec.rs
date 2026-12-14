@@ -31,6 +31,8 @@ pub enum Id {
     Opacity,
     BlurRadius,
     Corner,
+    Border,
+    Separator,
     FontFamily,
     UiFamily,
     FontSize,
@@ -54,7 +56,7 @@ pub enum Id {
 }
 
 impl Id {
-    pub const ALL: [Id; 38] = [
+    pub const ALL: [Id; 40] = [
         Id::PageSize,
         Id::MixedEn,
         Id::FullWidth,
@@ -73,6 +75,8 @@ impl Id {
         Id::Opacity,
         Id::BlurRadius,
         Id::Corner,
+        Id::Border,
+        Id::Separator,
         Id::FontFamily,
         Id::UiFamily,
         Id::FontSize,
@@ -146,6 +150,8 @@ pub enum Kind {
         items: Vec<String>,
         defaults: Vec<String>,
         reset: Action,
+        /// 末尾再出一个「＋ 添加规则」，点开后原地输入 `a=b`。
+        addable: bool,
     },
     Button {
         label: &'static str,
@@ -174,6 +180,8 @@ pub enum Action {
     RestartEngine,
     ResetFuzzy,
     ResetCorrection,
+    /// 选文件导入第三方词库（.scel / .txt / .dict），并进用户词库。
+    ImportDict,
 }
 
 /// 一行。
@@ -361,6 +369,8 @@ pub fn get(s: &Settings, id: Id) -> Value {
         Id::Opacity => Int((s.appearance.opacity * 100.0).round() as i64),
         Id::BlurRadius => Int(s.appearance.blur_radius.round() as i64),
         Id::Corner => Int(s.appearance.corner_radius.round() as i64),
+        Id::Border => Bool(s.appearance.border),
+        Id::Separator => Bool(s.appearance.separator),
         Id::FontFamily => {
             let current = s.appearance.font_family.trim();
             if current.is_empty() {
@@ -443,6 +453,8 @@ pub fn set(s: &mut Settings, id: Id, value: Value) {
         (Id::Opacity, Int(v)) => s.appearance.opacity = v.clamp(40, 100) as f32 / 100.0,
         (Id::BlurRadius, Int(v)) => s.appearance.blur_radius = v.clamp(0, 48) as f32,
         (Id::Corner, Int(v)) => s.appearance.corner_radius = v.clamp(0, 24) as f32,
+        (Id::Border, Bool(v)) => s.appearance.border = v,
+        (Id::Separator, Bool(v)) => s.appearance.separator = v,
         (Id::FontFamily, Index(v)) => {
             let picked = candidate_font_options(s).get(v).cloned();
             match picked.as_deref() {
@@ -633,6 +645,7 @@ pub fn panes(s: &Settings, rt: &Runtime) -> Vec<Pane> {
                                 items: s.engine.fuzzy.clone(),
                                 defaults: Settings::default().engine.fuzzy,
                                 reset: Action::ResetFuzzy,
+                                addable: true,
                             },
                             s,
                             true,
@@ -645,6 +658,7 @@ pub fn panes(s: &Settings, rt: &Runtime) -> Vec<Pane> {
                                 items: s.engine.correction.clone(),
                                 defaults: Settings::default().engine.correction,
                                 reset: Action::ResetCorrection,
+                                addable: true,
                             },
                             s,
                             true,
@@ -792,6 +806,20 @@ pub fn panes(s: &Settings, rt: &Runtime) -> Vec<Pane> {
                             s,
                             true,
                         ),
+                        toggle(
+                            s,
+                            Id::Border,
+                            "外边框",
+                            "沿窗口边缘描一圈细线；浅色桌面上模糊边界会糊，描线才看得出窗口范围",
+                            true,
+                        ),
+                        toggle(
+                            s,
+                            Id::Separator,
+                            "候选分隔线",
+                            "相邻候选之间画一条浅色竖线，上下留白，不顶到边缘",
+                            true,
+                        ),
                     ],
                 },
                 Group {
@@ -892,6 +920,20 @@ pub fn panes(s: &Settings, rt: &Runtime) -> Vec<Pane> {
                     title: "细胞词库".into(),
                     note: "扩充专业领域词汇".into(),
                     rows: vec![
+                        Row {
+                            id: None,
+                            gate: None,
+                            title: "导入第三方词库".into(),
+                            desc: "支持搜狗细胞词库 .scel 与「词 + 音节」文本；导入后并进用户词库，重启引擎生效"
+                                .into(),
+                            kind: Kind::Button {
+                                label: "选择文件…",
+                                action: Action::ImportDict,
+                            },
+                            enabled: true,
+                            value: Value::None,
+                            gate_value: Value::None,
+                        },
                         toggle(
                             s,
                             Id::CellSubscribe,

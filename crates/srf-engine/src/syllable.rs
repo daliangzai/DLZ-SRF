@@ -471,6 +471,37 @@ impl SyllableTable {
         // 整串切不通，于是退化成原样英文候选，「这是好事」就永远打不出来。
         self.expand_abbreviated_segments(input, &separators, &mut edges);
 
+        // 自动 ü：`nu`/`lu`/`nue`/`lue` 再按 `nü`/`lü`/`nüe`/`lüe` 切一遍，
+        // 带一点代价，排在真正打对的音节后面。只对 2~3 个字母的小段做，
+        // 不会把整串输入搅乱。
+        for start in 0..bytes.len() {
+            if bytes[start] == SEPARATOR {
+                continue;
+            }
+            for len in 2..=3.min(bytes.len() - start) {
+                let end = start + len;
+                let slice = &input[start..end];
+                if slice.as_bytes().contains(&SEPARATOR) {
+                    break;
+                }
+                let Some(umlaut) = umlaut_spelling(slice) else {
+                    continue;
+                };
+                for &syl in self.variants(umlaut) {
+                    if edges[start].iter().any(|e| e.end == end && e.syl == syl) {
+                        continue;
+                    }
+                    edges[start].push(Edge {
+                        end,
+                        syl,
+                        text_len: len as u8,
+                        separator: false,
+                        cost: COST_UMLAUT,
+                    });
+                }
+            }
+        }
+
         // 第二遍：纠错边。
         //
         // 分两类，条件不一样：
@@ -615,6 +646,24 @@ const COST_SWAP: f32 = 2.0;
 const COST_DOUBLE: f32 = 2.5;
 const COST_NEIGHBOR: f32 = 4.0;
 const COST_MISSING: f32 = 4.0;
+/// 把 `u` 当成 `ü` 的代价。很轻：`nu` 里的 u 本来就可能是 ü，
+/// 只是不能压过真正打对的 `nu`（怒、努）。
+const COST_UMLAUT: f32 = 0.8;
+
+/// `u` 写法的音节对应的 `ü` 写法。只有 l/n 开头需要：
+/// j/q/x/y 后面的 `u` 本来就读 ü（ju = 居），音节表里也是按 `ju` 存的。
+///
+/// 用户打 `nv` 和 `nu` 都想要「女」，打 `lv` 和 `lu` 都想要「绿」——
+/// 这是中文输入法里最根深蒂固的一个「模糊音」，不该要求用户去设置里加规则。
+fn umlaut_spelling(slice: &str) -> Option<&'static str> {
+    Some(match slice {
+        "nu" => "nv",
+        "lu" => "lv",
+        "nue" => "nve",
+        "lue" => "lve",
+        _ => return None,
+    })
+}
 
 /// QWERTY 上物理相邻的键（含斜角）。只认真的挨着的键，
 /// 随机一串字母因此很难被「纠」成某个音节。
@@ -733,6 +782,59 @@ mod tests {
                 .any(|e| t.name(e.syl) == "an" && e.end == 4),
             "xi 之后应能接 an（xi'an 这条路）"
         );
+    }
+
+    /// `nu`/`lu` 也要能切出 `nü`/`lü`（表里写作 nv/lv），但 `nv` 不该反过来
+    /// 长出 `nu` 的边：v 只读 ü，u 才有两种读法。
+    #[test]
+    fn u_is_accepted_for_umlaut_one_way() {
+        let t = table();
+        let nu = t.split("nu");
+        assert!(
+            nu.edges[0]
+                .iter()
+                .any(|e| t.name(e.syl) == "nv" && e.end == 2),
+            "nu 应能切出 nv：{:?}",
+            nu.edges[0]
+                .iter()
+                .map(|e| (t.name(e.syl), e.cost))
+                .collect::<Vec<_>>()
+        );
+        let nv = t.split("nv");
+        assert!(
+            !nv.edges[0].iter().any(|e| t.name(e.syl) == "nu"),
+            "nv 不该切出 nu"
+        );
+        // ü 的边带代价，真正打对的音节（nu）排前面
+        let exact = nu.edges[0]
+            .iter()
+            .find(|e| t.name(e.syl) == "nu")
+            .map(|e| e.cost);
+        let umlaut = nu.edges[0]
+            .iter()
+            .find(|e| t.name(e.syl) == "nv")
+            .map(|e| e.cost);
+        assert_eq!(exact, Some(0.0));
+        assert!(umlaut.is_some_and(|c| c > 0.0));
+    }
+
+    /// `l` 开头同理，`lue`/`lve` 这一对也要通：打 `lue` 能切到 `lve`（略）。
+    #[test]
+    fn lu_and_lue_reach_the_umlaut_spelling() {
+        let t = table();
+        for (input, want) in [("lu", "lv"), ("lue", "lve")] {
+            let l = t.split(input);
+            assert!(
+                l.edges[0]
+                    .iter()
+                    .any(|e| t.name(e.syl) == want && e.end == input.len()),
+                "{input} 应能切出 {want}：{:?}",
+                l.edges[0]
+                    .iter()
+                    .map(|e| (t.name(e.syl), e.cost))
+                    .collect::<Vec<_>>()
+            );
+        }
     }
 
     #[test]

@@ -127,6 +127,11 @@ pub struct Appearance {
     #[serde(default = "default_ui_family")]
     pub ui_family: String,
     pub font_size: f32,
+    /// 候选窗外边框。背景模糊在浅色桌面上边界会糊进桌面，描一圈细线才看得出
+    /// 窗口到哪为止。
+    pub border: bool,
+    /// 候选词之间的浅色分隔线（横排时是竖线）。不顶到上下边缘，只用来分开词。
+    pub separator: bool,
     pub dark: Theme,
     pub light: Theme,
 }
@@ -154,6 +159,8 @@ impl Default for Appearance {
             font_family: String::new(),
             ui_family: default_ui_family(),
             font_size: 18.0,
+            border: true,
+            separator: true,
             dark: Theme::dark(),
             light: Theme::light(),
         }
