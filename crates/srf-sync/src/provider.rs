@@ -152,21 +152,27 @@ impl Client {
         body: Option<&[u8]>,
     ) -> Result<(u16, String), SyncError> {
         let mut last_err: Option<SyncError> = None;
-        for attempt in 0..3u32 {
+        const ATTEMPTS: u32 = 5;
+        for attempt in 0..ATTEMPTS {
             if attempt > 0 {
-                std::thread::sleep(std::time::Duration::from_millis(
-                    500 + 700 * u64::from(attempt),
-                ));
+                // 指数退避：代理/令牌服务偶发的 401、限流与断连通常过一两秒就恢复。
+                let backoff = 800u64 << attempt.min(4);
+                std::thread::sleep(std::time::Duration::from_millis(backoff));
             }
             match self.raw_once(method, path, body) {
                 Ok((status, text)) => {
-                    if matches!(status, 401 | 429 | 500 | 502 | 503 | 504) && attempt < 2 {
+                    let limited = status == 403 && {
+                        let lower = text.to_ascii_lowercase();
+                        lower.contains("rate limit") || lower.contains("abuse")
+                    };
+                    let retryable = matches!(status, 401 | 429 | 500 | 502 | 503 | 504) || limited;
+                    if retryable && attempt + 1 < ATTEMPTS {
                         last_err = Some(SyncError::Message(format!("HTTP {status}")));
                         continue;
                     }
                     return Ok((status, text));
                 }
-                Err(e) if attempt < 2 => last_err = Some(e),
+                Err(e) if attempt + 1 < ATTEMPTS => last_err = Some(e),
                 Err(e) => return Err(e),
             }
         }
@@ -185,7 +191,7 @@ impl Client {
             .arg("--connect-timeout")
             .arg("10")
             .arg("--max-time")
-            .arg("120");
+            .arg(if body.is_some() { "600" } else { "120" });
         // 环境变量没设代理时沿用 Windows 当前用户的系统代理，从资源管理器/托盘启动的程序也能联网。
         // 本机回环地址（测试用的 mock 服务）不走代理。
         let loopback = ["http://127.", "http://localhost", "http://[::1]"]
@@ -223,6 +229,8 @@ impl Client {
             std::fs::write(&path, data)?;
             cmd.arg("-H")
                 .arg("Content-Type: application/json")
+                .arg("-H")
+                .arg("Expect:")
                 .arg("--data-binary")
                 .arg(format!("@{}", path.display()));
             body_path = Some(path);
@@ -397,7 +405,7 @@ impl Client {
         blob_path: impl Fn(&str) -> String + Sync,
     ) -> Result<(BTreeMap<String, Vec<u8>>, BTreeMap<String, String>), SyncError> {
         let items: Vec<(&String, &String)> = shas.iter().collect();
-        let results = parallel_map(&items, 6, |(_, sha)| self.blob(&blob_path(sha)));
+        let results = parallel_map(&items, 8, |(_, sha)| self.blob(&blob_path(sha)));
         let mut files = BTreeMap::new();
         for ((rel, _), result) in items.into_iter().zip(results) {
             files.insert(rel.clone(), result?);
@@ -500,7 +508,7 @@ impl Client {
             .enumerate()
             .filter_map(|(i, c)| c.content.as_deref().map(|b| (i, b)))
             .collect();
-        let results = parallel_map(&uploads, 6, |(_, bytes)| {
+        let results = parallel_map(&uploads, 8, |(_, bytes)| {
             let body = json!({
                 "content": b64::encode(bytes),
                 "encoding": "base64",

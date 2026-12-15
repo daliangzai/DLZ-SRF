@@ -1912,6 +1912,11 @@ fn serve(dict_arg: Option<&Path>, idle_exit: u64, max_requests: u64) -> Result<(
     };
     let mut auto_sync_tried = false;
     let mut skip_final_save = false;
+    // 自动同步在后台线程里跑：首次同步要上传很多文件、可能花几分钟，
+    // 不能堵住主循环，否则 TIP 80 ms 的候选请求全部超时，所有窗口都打不出候选。
+    let mut sync_rx: Option<
+        std::sync::mpsc::Receiver<Result<srf_sync::Report, srf_sync::SyncError>>,
+    > = None;
 
     // 一次请求最多给这么多候选。共享区现在放得下 64 个，够翻七页；
     // 再往后的翻页由 TIP 带 `page_start` 续拉，不必一次全给。
@@ -1932,8 +1937,49 @@ fn serve(dict_arg: Option<&Path>, idle_exit: u64, max_requests: u64) -> Result<(
             emit!("收到重启请求，退出");
             break;
         }
-        // 自动同步：到点后挑一个没人在打字的时机跑一次。
+        // 后台同步结束了吗：拉到变化就退出，下一次按键 TIP 会带着新数据重新拉起引擎。
+        let recv = sync_rx.as_ref().map(|rx| rx.try_recv());
+        match recv {
+            Some(Ok(Ok(report))) => {
+                sync_rx = None;
+                emit!("自动同步：{}", report.summary());
+                if report.config_changed || report.user_data_changed {
+                    // 合并结果已经写到磁盘，内存里的旧数据不能留到退出时落盘。
+                    skip_final_save = true;
+                    emit!("同步拉到变化，退出让新数据生效");
+                    break;
+                }
+                // 同步期间攒下的词频与统计现在补写，避免和同步读写同一批文件打架。
+                if engine.learning().is_dirty() {
+                    let _ = engine.learning_mut().save(&learn_path);
+                }
+                if stats.is_dirty() {
+                    let _ = stats.save(&stats_path);
+                }
+                last_save = Instant::now();
+            }
+            Some(Ok(Err(err))) => {
+                sync_rx = None;
+                emit!("自动同步失败（不影响打字）：{err}");
+                if engine.learning().is_dirty() {
+                    let _ = engine.learning_mut().save(&learn_path);
+                }
+                if stats.is_dirty() {
+                    let _ = stats.save(&stats_path);
+                }
+                last_save = Instant::now();
+            }
+            Some(Err(std::sync::mpsc::TryRecvError::Empty)) => {}
+            Some(Err(std::sync::mpsc::TryRecvError::Disconnected)) => {
+                sync_rx = None;
+                emit!("自动同步失败（同步线程意外退出，不影响打字）");
+            }
+            None => {}
+        }
+        let sync_running = sync_rx.is_some();
+        // 自动同步：到点后挑一个没人在打字的时机在后台跑一次。
         if !auto_sync_tried
+            && !sync_running
             && let Some((due, config_path, user_dir, cfg)) = &auto_sync
             && Instant::now() >= *due
             && (handled == 0 || idle_ms >= 1500)
@@ -1945,17 +1991,18 @@ fn serve(dict_arg: Option<&Path>, idle_exit: u64, max_requests: u64) -> Result<(
             if stats.is_dirty() {
                 let _ = stats.save(&stats_path);
             }
-            match srf_sync::sync(config_path, user_dir, cfg) {
-                Ok(report) => {
-                    emit!("自动同步：{}", report.summary());
-                    if report.config_changed || report.user_data_changed {
-                        // 合并结果已经写到磁盘，内存里的旧数据不能留到退出时落盘。
-                        skip_final_save = true;
-                        emit!("同步拉到变化，退出让新数据生效");
-                        break;
-                    }
-                }
-                Err(err) => emit!("自动同步失败（不影响打字）：{err}"),
+            let config_path = config_path.clone();
+            let user_dir = user_dir.clone();
+            let cfg = cfg.clone();
+            let (tx, rx) = std::sync::mpsc::channel();
+            match std::thread::Builder::new()
+                .name("srf-auto-sync".into())
+                .spawn(move || {
+                    let result = srf_sync::sync(&config_path, &user_dir, &cfg);
+                    let _ = tx.send(result);
+                }) {
+                Ok(_) => sync_rx = Some(rx),
+                Err(err) => emit!("自动同步启动失败（不影响打字）：{err}"),
             }
         }
         // 时间感知排序：过了一个时段才更新一次。引擎是长驻进程，
@@ -1981,7 +2028,7 @@ fn serve(dict_arg: Option<&Path>, idle_exit: u64, max_requests: u64) -> Result<(
                     }
                     channel.publish(&Response::empty(req.seq));
                     handled += 1;
-                    if last_save.elapsed() >= SAVE_EVERY && stats.is_dirty() {
+                    if sync_rx.is_none() && last_save.elapsed() >= SAVE_EVERY && stats.is_dirty() {
                         let _ = stats.save(&stats_path);
                         last_save = Instant::now();
                     }
@@ -1992,7 +2039,10 @@ fn serve(dict_arg: Option<&Path>, idle_exit: u64, max_requests: u64) -> Result<(
                     engine.observe(req.composition_text(), req.previous_text());
                     channel.publish(&Response::empty(req.seq));
                     handled += 1;
-                    if last_save.elapsed() >= SAVE_EVERY && engine.learning().is_dirty() {
+                    if sync_rx.is_none()
+                        && last_save.elapsed() >= SAVE_EVERY
+                        && engine.learning().is_dirty()
+                    {
                         let _ = engine.learning_mut().save(&learn_path);
                         last_save = Instant::now();
                     }
@@ -2003,7 +2053,9 @@ fn serve(dict_arg: Option<&Path>, idle_exit: u64, max_requests: u64) -> Result<(
                     let word = req.adjust_word().to_string();
                     let raise = req.adjust_raise();
                     let after = engine.adjust_weight(&word, raise);
-                    let _ = engine.learning_mut().save(&learn_path);
+                    if sync_rx.is_none() {
+                        let _ = engine.learning_mut().save(&learn_path);
+                    }
                     emit!(
                         "候选「{}」权重{} → 偏移 {after:+.2}",
                         word,
@@ -2020,7 +2072,10 @@ fn serve(dict_arg: Option<&Path>, idle_exit: u64, max_requests: u64) -> Result<(
                     engine.learn_phrase(req.phrase_text(), &pinyin);
                     channel.publish(&Response::empty(req.seq));
                     handled += 1;
-                    if last_save.elapsed() >= SAVE_EVERY && engine.learning().is_dirty() {
+                    if sync_rx.is_none()
+                        && last_save.elapsed() >= SAVE_EVERY
+                        && engine.learning().is_dirty()
+                    {
                         let _ = engine.learning_mut().save(&learn_path);
                         last_save = Instant::now();
                     }
@@ -2061,7 +2116,7 @@ fn serve(dict_arg: Option<&Path>, idle_exit: u64, max_requests: u64) -> Result<(
                     emit!("已处理 {handled} 个请求，退出");
                     break;
                 }
-                if last_save.elapsed() >= SAVE_EVERY {
+                if sync_rx.is_none() && last_save.elapsed() >= SAVE_EVERY {
                     if engine.learning().is_dirty() {
                         let _ = engine.learning_mut().save(&learn_path);
                     }
@@ -2073,7 +2128,8 @@ fn serve(dict_arg: Option<&Path>, idle_exit: u64, max_requests: u64) -> Result<(
             }
             None => {
                 idle_ms += wait_ms as u64;
-                if idle_exit > 0 && idle_ms >= idle_exit * 1000 {
+                // 自动同步还挂在后台时别急着空闲退出，等它跑完再走。
+                if idle_exit > 0 && idle_ms >= idle_exit * 1000 && sync_rx.is_none() {
                     emit!("空闲 {idle_exit}s，退出");
                     break;
                 }
@@ -2082,8 +2138,8 @@ fn serve(dict_arg: Option<&Path>, idle_exit: u64, max_requests: u64) -> Result<(
     }
 
     // 退出前一定落盘：这些是用户敲出来的词频，丢了要重新「教」一遍。
-    // 自动同步拉到新数据后退出的那一轮跳过，免得用旧内存盖掉刚合并的文件。
-    if !skip_final_save {
+    // 自动同步拉到新数据（或同步还在读写文件）时跳过，免得用旧内存盖掉刚合并的文件。
+    if !skip_final_save && sync_rx.is_none() {
         if let Err(err) = engine.learning_mut().save(&learn_path) {
             emit!("学习记录保存失败：{err}");
         } else {
