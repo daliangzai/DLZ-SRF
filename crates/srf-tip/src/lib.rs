@@ -223,6 +223,8 @@ impl TextService {
         st.composition = None;
         st.caret = None;
         st.pending_pair = None;
+        st.pending_caret_fix = None;
+        st.synthetic_arrows.clear();
         st.committed_prefix.clear();
         drop(st);
         CURRENT.with(|slot| *slot.borrow_mut() = None);
@@ -279,8 +281,16 @@ impl ITfKeyEventSink_Impl for KeySink_Impl {
         let eat = self
             .get_impl()
             .state
-            .try_borrow()
-            .map(|st| st.would_eat(vk) || st.wants_key_down(vk))
+            .try_borrow_mut()
+            .map(|mut st| {
+                // 自己用 SendInput 注入的方向键：直接放行给宿主挪光标，
+                // 不能落进组字逻辑（快打时可能刚好有组字在）。这里只检查不消费，
+                // 留给 OnKeyDown 里的 handle_vk_inner 正式消费。
+                if matches!(vk, 0x25 | 0x27) && st.has_synthetic_arrow(vk) {
+                    return false;
+                }
+                st.would_eat(vk) || st.wants_key_down(vk)
+            })
             .unwrap_or(false);
         Ok(BOOL::from(eat))
     }

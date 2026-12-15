@@ -82,6 +82,11 @@ pub struct TipState {
     /// 光标右侧字符，靠这条记账判断「再按一次闭符号是收尾，不是又打一个」。
     /// 中间按过任何别的键就作废。
     pub pending_pair: Option<(char, std::time::Instant)>,
+    /// 因为修饰键还按着（例如打 `（` 的 Shift）而延后注入的方向键。
+    /// Shift 没松就注入会变成 Shift+方向键（选中文字），所以等修饰键松开再发。
+    pub pending_caret_fix: Option<PendingCaretFix>,
+    /// 刚由 SendInput 注入、还没回流到本 TIP 的方向键。回流时要放行且不动状态。
+    pub synthetic_arrows: Vec<(u32, std::time::Instant)>,
     /// 已经逐段选定、但还留在当前组字对象里的前缀文字。
     ///
     /// 段落候选（长句先选前一个词）以前是把组字结束掉再立刻开一个新的，
@@ -90,6 +95,56 @@ pub struct TipState {
     /// 组字对象：用户看到「前缀 + 剩余拼音」，候选窗只按剩余拼音出候选。
     /// 分窗显示时不写文档，前缀直接上屏，所以这里只记同窗显示用。
     pub committed_prefix: String,
+}
+
+/// 延后执行的方向键注入。后来者整条覆盖：只有最后一次配对/收尾的光标定位有意义。
+#[derive(Debug, Clone)]
+pub struct PendingCaretFix {
+    vk: u16,
+    count: usize,
+    tag: String,
+}
+
+/// 是不是修饰键。延后的方向键补正要等这些键松开。
+fn is_modifier_vk(vk: u32) -> bool {
+    matches!(vk, 0x10 | 0x11 | 0x12 | 0xA0..=0xA5)
+}
+
+/// 修饰键是否还按着。用 `GetAsyncKeyState` 而不是 `GetKeyState`：
+/// 后者是当前线程消息队列的状态，不一定及时反映刚松开的物理键。
+fn modifiers_held() -> bool {
+    modifiers_held_except(0)
+}
+
+/// 除 `released` 以外的修饰键是否还按着。
+///
+/// `handle_key_up` 处理某个修饰键的松开时，这个键在 `GetAsyncKeyState` 里
+/// 可能还没翻成抬起，把自己排除掉以免延后的补正永远发不出去。
+fn modifiers_held_except(released: u32) -> bool {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        GetAsyncKeyState, VK_CONTROL, VK_MENU, VK_SHIFT,
+    };
+    // 通用虚拟键（16/17/18）和左右具体虚拟键（0xA0..0xA5）
+    let ignored: &[i32] = match released {
+        0x10 | 0xA0 | 0xA1 => &[VK_SHIFT.0 as i32, 0xA0, 0xA1],
+        0x11 | 0xA2 | 0xA3 => &[VK_CONTROL.0 as i32, 0xA2, 0xA3],
+        0x12 | 0xA4 | 0xA5 => &[VK_MENU.0 as i32, 0xA4, 0xA5],
+        _ => &[],
+    };
+    unsafe {
+        [VK_SHIFT, VK_CONTROL, VK_MENU].iter().any(|k| {
+            let code = k.0 as i32;
+            !ignored.contains(&code) && (GetAsyncKeyState(code) as u16 & 0x8000) != 0
+        })
+    }
+}
+
+/// 修饰键松开时，延后的光标补正该不该现在发出去。
+///
+/// 只有松开的是修饰键、并且其他修饰键都没按着时才发。按住 Shift 打符号的场景
+/// 里，`Shift` 的 key up 就是结算点；`Ctrl` 还按着（例如 Ctrl+Shift 组合）就再等。
+fn should_flush_caret_fix(vk: u32, has_pending: bool, others_held: bool) -> bool {
+    has_pending && is_modifier_vk(vk) && !others_held
 }
 
 /// 记账的有效期。超过这个时间就不敢再假定光标还停在闭符号左边。
@@ -108,6 +163,66 @@ fn right_char(
             .filter(|(c, at)| *c == close && at.elapsed() < PENDING_PAIR_TTL)
             .map(|(c, _)| c)
     })
+}
+
+/// 标点这一键该怎么落地。和 `insert_punct` 拆开，纯逻辑好写单测。
+#[derive(Debug, PartialEq, Eq)]
+enum PunctAction {
+    /// 直接插入一个字符（或一串）
+    InsertText(&'static str),
+    /// 右边已经是闭符号：跳过它收尾
+    Skip { close: &'static str },
+    /// 补一整对，插入点放中间
+    Pair {
+        open: &'static str,
+        close: &'static str,
+    },
+}
+
+fn decide_punct(
+    punct: keys::Punct,
+    prev: Option<char>,
+    ahead: Option<char>,
+    pending: Option<(char, std::time::Instant)>,
+) -> PunctAction {
+    let skip_if_close = |close: &'static str| {
+        close
+            .chars()
+            .next()
+            .is_some_and(|c| right_char(ahead, pending, Some(c)) == Some(c))
+    };
+    match punct {
+        keys::Punct::Plain(text) => PunctAction::InsertText(text),
+        keys::Punct::Open { open, close } => {
+            if skip_if_close(close) {
+                PunctAction::Skip { close }
+            } else {
+                PunctAction::Pair { open, close }
+            }
+        }
+        keys::Punct::Close(open) => {
+            let close = keys::pair_close(open).unwrap_or("");
+            if !close.is_empty() && skip_if_close(close) {
+                PunctAction::Skip { close }
+            } else {
+                PunctAction::InsertText(close)
+            }
+        }
+        keys::Punct::Quote { single } => {
+            let (open, close) = if single {
+                ("‘", "’")
+            } else {
+                ("“", "”")
+            };
+            if skip_if_close(close) {
+                PunctAction::Skip { close }
+            } else if keys::smart_quote(single, prev) == close {
+                PunctAction::InsertText(close)
+            } else {
+                PunctAction::Pair { open, close }
+            }
+        }
+    }
 }
 
 /// 一个键的处置方式。
@@ -172,6 +287,8 @@ impl TipState {
             last_log_us: 0,
             display_table,
             pending_pair: None,
+            pending_caret_fix: None,
+            synthetic_arrows: Vec::new(),
             committed_prefix: String::new(),
         }
     }
@@ -201,6 +318,10 @@ impl TipState {
     }
 
     fn handle_vk_inner(&mut self, ctx: &ITfContext, vk: u32) -> bool {
+        // 刚注入的方向键回流：原样放行，且不能消费 pending_pair（下一步收尾还要用）。
+        if matches!(vk, 0x25 | 0x27) && self.take_synthetic_arrow(vk) {
+            return false;
+        }
         self.context = Some(ctx.clone());
 
         // 设置界面保存后配置会变。每秒最多查一次文件时间戳，变了就整份换掉：
@@ -487,28 +608,41 @@ impl TipState {
 
     /// 这个键的松开事件要不要交给 TIP 处理。同理，Shift 的 key up 是切中英文的
     /// 结算点，`OnTestKeyUp` 不放行的话 `OnKeyUp` 永远收不到。
+    ///
+    /// 有延后的光标补正时也要看修饰键松开：补正方向键必须等 Shift/Ctrl/Alt
+    /// 全部松开后再注入，否则会被宿主当成 Shift+方向键（选中文字）。
     pub fn wants_key_up(&self, vk: u32) -> bool {
-        vk == 0x10 && self.shift_alone
+        if vk == 0x10 && self.shift_alone {
+            return true;
+        }
+        self.pending_caret_fix.is_some() && is_modifier_vk(vk)
     }
 
-    /// 按键松开。只关心 Shift：单独按下再松开就切换中英文。
+    /// 按键松开。只关心 Shift：单独按下再松开就切换中英文；修饰键松开后
+    /// 把延后的方向键补正发出去。
     ///
     /// 返回是否吃掉这个 key up。吃掉能让应用看不到"只按了一下 Shift"，
     /// 避免某些软件（比如 Photoshop）把空按 Shift 当成状态切换。
     pub fn handle_key_up(&mut self, vk: u32) -> bool {
-        if vk != 0x10 {
-            return false;
+        if vk == 0x10 {
+            let alone = std::mem::take(&mut self.shift_alone);
+            if alone {
+                self.toggle_open();
+                crate::log::log(format!(
+                    "Shift 单击切换 → {}",
+                    if self.open { "中文" } else { "英文" }
+                ));
+                return true;
+            }
         }
-        let alone = std::mem::take(&mut self.shift_alone);
-        if !alone {
-            return false;
+        if should_flush_caret_fix(
+            vk,
+            self.pending_caret_fix.is_some(),
+            modifiers_held_except(vk),
+        ) {
+            self.flush_pending_caret_fix();
         }
-        self.toggle_open();
-        crate::log::log(format!(
-            "Shift 单击切换 → {}",
-            if self.open { "中文" } else { "英文" }
-        ));
-        true
+        false
     }
 
     /// 右键候选窗：提升/降低该候选的权重，然后按同一串输入刷新候选。
@@ -760,11 +894,10 @@ impl TipState {
 
     /// 处理一个中文标点：成对符号补全，弯引号看上下文。
     ///
-    /// 三条规则，覆盖所有情况：
-    /// - 右边紧邻的字符就是要插入的那个（开符号右边是自己的闭符号，闭符号右边
-    ///   是自己），只把插入点挪过去——这是「收尾」，不再补一对。
-    /// - 弯引号看前一个字符：前一个是字母或汉字就出闭引号，否则补一对。
-    /// - 其余开工符号时把闭符号一起补上，插入点退回两个符号之间。
+    /// 三条规则：
+    /// - 右边紧邻的字符已经是配对的闭符号：只把插入点挪过去收尾，不再补一对。
+    /// - 弯引号看前一个字符：前一个是字母、汉字或开引号就出闭引号，否则补一对。
+    /// - 其余开符号时把闭符号一起补上，插入点退回两个符号之间。
     ///
     /// `pending` 是「上一键刚补了一对」的记账，用于 TSF 读不到右侧字符的宿主
     /// （个别应用对外发的 range 不给文本）。
@@ -778,58 +911,27 @@ impl TipState {
         // 每键跑两次编辑会话在大文档里是白扔的开销。
         let peek = self.apply_read(ctx, EditOp::Peek);
         let ahead = peek.as_ref().and_then(|o| o.next_char);
-        match punct {
-            keys::Punct::Plain(text) => self.insert_text(ctx, text),
-            keys::Punct::Open { open, close } => {
-                let close_first = close.chars().next();
-                // 右边已经是配对的闭符号：说明这里有一对空的，光标穿过去
-                if right_char(ahead, pending, close_first) == close_first {
-                    self.skip_right(ctx, close.chars().count());
-                    return;
-                }
-                self.insert_pair(ctx, open, close, ahead);
-            }
-            keys::Punct::Close(open) => {
-                // 右边就是同一个闭符号：收尾，光标挪过去
-                let close = keys::pair_close(open).unwrap_or("");
-                let close_first = close.chars().next();
-                if right_char(ahead, pending, close_first) == close_first {
-                    self.skip_right(ctx, close.chars().count());
-                    return;
-                }
-                self.insert_text(ctx, close);
-            }
-            keys::Punct::Quote { single } => {
-                let prev = peek.as_ref().and_then(|o| o.prev_char);
-                let (open, close) = if single {
-                    ("‘", "’")
-                } else {
-                    ("“", "”")
-                };
-                let close_first = close.chars().next();
-                // 右边是闭引号 → 收尾
-                if right_char(ahead, pending, close_first) == close_first {
-                    self.skip_right(ctx, 1);
-                    return;
-                }
-                // 前一个是字母或汉字 → 这是闭引号
-                if matches!(prev, Some(c) if c.is_alphanumeric()) {
-                    self.insert_text(ctx, close);
-                    return;
-                }
-                self.insert_pair(ctx, open, close, ahead);
-            }
+        let prev = peek.as_ref().and_then(|o| o.prev_char);
+        match decide_punct(punct, prev, ahead, pending) {
+            PunctAction::InsertText(text) => self.insert_text(ctx, text),
+            PunctAction::Skip { close } => self.skip_right(ctx, close),
+            PunctAction::Pair { open, close } => self.insert_pair(ctx, open, close, ahead),
         }
     }
 
     /// 补一对符号并把插入点退到中间。
+    ///
+    /// 不依赖 TSF 的 `SetSelection`：Chromium/Electron 在非组字会话里只改自己
+    /// 的选区缓存，不同步回 Blink，光标实际留在整段之后。这里按普通文本插入
+    /// （所有宿主插入后光标都在末尾），再始终注入真实左方向键退回闭符号前面。
+    /// 修饰键还按着时延后到松开再发，避免变成 Shift+方向键选中文字。
     fn insert_pair(&mut self, ctx: &ITfContext, open: &str, close: &str, ahead: Option<char>) {
         let close_chars = close.chars().count().max(1);
         let mut text = String::with_capacity(open.len() + close.len());
         text.push_str(open);
         text.push_str(close);
         if self
-            .apply(ctx, EditOp::Pair(text.clone(), close_chars))
+            .apply(ctx, EditOp::End(None, Some(text.clone())))
             .is_none()
         {
             crate::log::log(format!("成对标点插入失败 {text}"));
@@ -839,17 +941,143 @@ impl TipState {
         self.pending_pair = close.chars().next().map(|c| (c, std::time::Instant::now()));
         self.caret = None;
         self.hide_window();
-        crate::log::log(format!("补全配对 {text}（右边是 {ahead:?}）"));
+        crate::log::log(format!(
+            "补全配对 {text}（右边是 {ahead:?}，回退 {close_chars} 格）"
+        ));
+        self.inject_arrows(0x25, close_chars, &format!("补全配对 {text} 回退"));
     }
 
-    /// 只把插入点往右挪，右边已经有符号了。
-    fn skip_right(&mut self, ctx: &ITfContext, n: usize) {
-        if self.apply(ctx, EditOp::SkipRight(n)).is_none() {
-            crate::log::log("闭符号跳过失败（编辑会话没跑）");
+    /// 收尾：把插入点挪过右边已经存在的闭符号。
+    ///
+    /// 不用 TSF 的 `SetSelection`：Chromium 在非组字会话里会先接受选区修改、
+    /// 又不把它同步回 Blink，造成 TSF 缓存和真实光标错位。直接注入真实右方向键，
+    /// 让宿主自己的光标逻辑去挪，所有宿主行为一致。
+    fn skip_right(&mut self, ctx: &ITfContext, close: &str) {
+        let n = close.chars().count().max(1);
+        if !self.inject_arrows(0x27, n, &format!("跳过闭符号 {close}")) {
+            // 注入被拦（UIPI 等）时的退路：只改 TSF 选区。部分宿主会忽略它，
+            // 但至少比什么都不做好，失败原因已在上一条日志里。
+            let _ = self.apply(ctx, EditOp::SkipRight(n));
         }
         // 插入点动过了，上次记的光标位置作废；候选窗这会儿也该收起来
         self.caret = None;
         self.hide_window();
+    }
+
+    /// 注入 `count` 次方向键（按下+松开）。光标补正和收尾跳过都靠它。
+    ///
+    /// 修饰键还按着就先记账，等 `handle_key_up` 在修饰键松开后补发。
+    /// 不在这里临时松开 Shift：系统会多生成 Shift keydown，物理 Shift 松开时
+    /// 容易把「打符号用的 Shift」误判成单击切中英文。
+    fn inject_arrows(&mut self, vk: u16, count: usize, tag: &str) -> bool {
+        if count == 0 {
+            return true;
+        }
+        if modifiers_held() {
+            self.pending_caret_fix = Some(PendingCaretFix {
+                vk,
+                count,
+                tag: tag.to_string(),
+            });
+            crate::log::log(format!(
+                "光标补正延后 vk=0x{vk:02X}×{count}（{tag}）：等修饰键松开"
+            ));
+            return true;
+        }
+        self.pending_caret_fix = None;
+        self.send_arrows(vk, count, tag)
+    }
+
+    /// 修饰键松开后，把延后的方向键补正发出去。
+    fn flush_pending_caret_fix(&mut self) {
+        let Some(fix) = self.pending_caret_fix.take() else {
+            return;
+        };
+        crate::log::log(format!(
+            "修饰键已松开，补发光标补正 vk=0x{:02X}×{}（{}）",
+            fix.vk, fix.count, fix.tag
+        ));
+        self.send_arrows(fix.vk, fix.count, &fix.tag);
+    }
+
+    /// 真正调用 `SendInput` 注入方向键。
+    fn send_arrows(&mut self, vk: u16, count: usize, tag: &str) -> bool {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{
+            INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_KEYUP,
+            SendInput, VIRTUAL_KEY,
+        };
+        if count == 0 {
+            return true;
+        }
+        let mut inputs = Vec::with_capacity(count * 2);
+        for _ in 0..count {
+            inputs.push(INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wVk: VIRTUAL_KEY(vk),
+                        wScan: 0,
+                        dwFlags: KEYBD_EVENT_FLAGS(0),
+                        time: 0,
+                        dwExtraInfo: 0,
+                    },
+                },
+            });
+            inputs.push(INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wVk: VIRTUAL_KEY(vk),
+                        wScan: 0,
+                        dwFlags: KEYEVENTF_KEYUP,
+                        time: 0,
+                        dwExtraInfo: 0,
+                    },
+                },
+            });
+        }
+        let sent = unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) };
+        if sent != inputs.len() as u32 {
+            crate::log::log(format!(
+                "光标补正注入方向键失败（vk=0x{vk:02X}×{count}，{tag}）：SendInput 只送入 {sent}/{}",
+                inputs.len()
+            ));
+            false
+        } else {
+            let now = std::time::Instant::now();
+            self.synthetic_arrows
+                .retain(|(_, t)| now.duration_since(*t) < std::time::Duration::from_secs(2));
+            self.synthetic_arrows
+                .extend(std::iter::repeat_n((vk as u32, now), count));
+            if self.synthetic_arrows.len() > 64 {
+                let cut = self.synthetic_arrows.len() - 64;
+                self.synthetic_arrows.drain(..cut);
+            }
+            crate::log::log(format!("注入方向键 vk=0x{vk:02X}×{count}（{tag}）"));
+            true
+        }
+    }
+
+    /// 这个方向键是不是我们刚注入、还没回流的。只看不消费：`OnTestKeyDown`
+    /// 放行后宿主会再调 `OnKeyDown`，由 `handle_vk_inner` 消费并跳过后续状态。
+    pub fn has_synthetic_arrow(&mut self, vk: u32) -> bool {
+        let now = std::time::Instant::now();
+        self.synthetic_arrows
+            .retain(|(_, t)| now.duration_since(*t) < std::time::Duration::from_secs(2));
+        self.synthetic_arrows.iter().any(|(v, _)| *v == vk)
+    }
+
+    /// 这个方向键是不是我们刚注入的。注入的箭头会经 TSF 回流到本 TIP，
+    /// 要原样放行且不能清掉 `pending_pair`（用户下一键还要靠它判断收尾）。
+    pub fn take_synthetic_arrow(&mut self, vk: u32) -> bool {
+        let now = std::time::Instant::now();
+        let Some(pos) = self.synthetic_arrows.iter().position(|(v, t)| {
+            *v == vk && now.duration_since(*t) < std::time::Duration::from_secs(2)
+        }) else {
+            return false;
+        };
+        self.synthetic_arrows.remove(pos);
+        true
     }
 
     /// 直接往光标处插入一段文字（不走组字）。中文标点用。
@@ -1050,6 +1278,8 @@ impl TipState {
         }
         self.session.cancel();
         self.caret = None;
+        self.pending_caret_fix = None;
+        self.synthetic_arrows.clear();
         self.hide_window();
     }
 
@@ -1115,5 +1345,125 @@ mod tests {
     fn stale_pair_memory_expires() {
         let old = std::time::Instant::now() - PENDING_PAIR_TTL - std::time::Duration::from_secs(1);
         assert_eq!(right_char(None, Some(('）', old)), Some('）')), None);
+    }
+
+    #[test]
+    fn deferred_caret_fix_waits_for_modifier_release() {
+        // Shift 松开且没有别的修饰键按着：补发
+        assert!(should_flush_caret_fix(0x10, true, false));
+        // 左右 Shift 的具体虚拟键也算
+        assert!(should_flush_caret_fix(0xA0, true, false));
+        assert!(should_flush_caret_fix(0xA1, true, false));
+        // Ctrl 或 Alt 还按着：继续等
+        assert!(!should_flush_caret_fix(0x10, true, true));
+        // 松开的是普通键：不归它结算
+        assert!(!should_flush_caret_fix(0x41, true, false));
+        // 没有待办：什么都不做
+        assert!(!should_flush_caret_fix(0x10, false, false));
+    }
+
+    #[test]
+    fn open_punct_skips_only_when_the_close_is_really_next() {
+        let now = std::time::Instant::now();
+        let paren = keys::classify("（");
+        // 右边就是闭符号：收尾，不再补一对
+        assert_eq!(
+            decide_punct(paren, None, Some('）'), None),
+            PunctAction::Skip { close: "）" }
+        );
+        // 右边读不到，但上一键刚补的正是这个闭符号
+        assert_eq!(
+            decide_punct(paren, None, None, Some(('）', now))),
+            PunctAction::Skip { close: "）" }
+        );
+        // 右边是换行/空格/别的字符：不跳过，正常补一对
+        for ahead in [Some('\n'), Some(' '), Some('a')] {
+            assert_eq!(
+                decide_punct(paren, None, ahead, Some(('）', now))),
+                PunctAction::Pair {
+                    open: "（",
+                    close: "）"
+                }
+            );
+        }
+        // 没有记账也不能跳过
+        assert_eq!(
+            decide_punct(paren, None, None, None),
+            PunctAction::Pair {
+                open: "（",
+                close: "）"
+            }
+        );
+        // 记账里是别的闭符号：不能冒充
+        assert_eq!(
+            decide_punct(paren, None, None, Some(('】', now))),
+            PunctAction::Pair {
+                open: "（",
+                close: "）"
+            }
+        );
+    }
+
+    #[test]
+    fn close_punct_skips_when_same_close_is_next() {
+        let bracket = keys::classify("】");
+        assert_eq!(
+            decide_punct(bracket, None, Some('】'), None),
+            PunctAction::Skip { close: "】" }
+        );
+        assert_eq!(
+            decide_punct(bracket, None, Some('a'), None),
+            PunctAction::InsertText("】")
+        );
+    }
+
+    #[test]
+    fn quotes_open_and_close_by_previous_character() {
+        let single = keys::Punct::Quote { single: true };
+        let double = keys::Punct::Quote { single: false };
+        // 字母、汉字后面是闭引号
+        assert_eq!(
+            decide_punct(single, Some('你'), None, None),
+            PunctAction::InsertText("’")
+        );
+        assert_eq!(
+            decide_punct(double, Some('a'), None, None),
+            PunctAction::InsertText("”")
+        );
+        // 空处、空白、普通标点后面补一对
+        for prev in [None, Some(' '), Some('，')] {
+            assert_eq!(
+                decide_punct(double, prev, None, None),
+                PunctAction::Pair {
+                    open: "“",
+                    close: "”"
+                }
+            );
+            assert_eq!(
+                decide_punct(single, prev, None, None),
+                PunctAction::Pair {
+                    open: "‘",
+                    close: "’"
+                }
+            );
+        }
+        // 紧跟开引号 → 补闭引号（不是再开一对）
+        assert_eq!(
+            decide_punct(double, Some('“'), None, None),
+            PunctAction::InsertText("”")
+        );
+        // 紧跟闭引号 → 开新的一对
+        assert_eq!(
+            decide_punct(double, Some('”'), None, None),
+            PunctAction::Pair {
+                open: "“",
+                close: "”"
+            }
+        );
+        // 右边就是这个闭引号 → 先收尾
+        assert_eq!(
+            decide_punct(double, Some('你'), Some('”'), None),
+            PunctAction::Skip { close: "”" }
+        );
     }
 }

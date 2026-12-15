@@ -35,9 +35,6 @@ pub enum EditOp {
     End(Option<ITfComposition>, Option<String>),
     /// 读光标前一个和右边一个字符，不改文档。自动补全闭符号用。
     Peek,
-    /// 在光标处插入一段文字，再把插入点挪回「末尾往前 `usize` 个字符」。
-    /// 成对标点用：插入 `“”`，插入点退回一个字符，落在两个引号中间。
-    Pair(String, usize),
     /// 只把插入点往右挪 `usize` 个字符，不插任何东西。
     /// 右边已经是闭符号时用：再按一次引号就是「收尾」，不该补出第二对。
     SkipRight(usize),
@@ -55,7 +52,6 @@ impl EditOp {
             Self::End(Some(_), Some(_)) => "End+上屏",
             Self::End(_, _) => "End+撤销",
             Self::Peek => "Peek",
-            Self::Pair(..) => "Pair",
             Self::SkipRight(_) => "SkipRight",
             Self::Caret => "Caret",
         }
@@ -203,15 +199,6 @@ impl EditSession {
                 next_char: self.next_char(ec),
                 ..Default::default()
             }),
-            EditOp::Pair(text, back) => {
-                let range = self.insert_at_selection(ec, text)?;
-                // 插入点落在「开头 + (总字数 - 回退)」处，正好在闭符号之前
-                let chars = text.chars().count().saturating_sub(*back);
-                if let Err(err) = set_selection_within(&self.context, ec, &range, chars as i32) {
-                    crate::log::log(format!("成对标点插入点回退失败 {}", err.code()));
-                }
-                Ok(EditOutcome::default())
-            }
             EditOp::SkipRight(n) => {
                 // 选区塌到光标处，再往右挪 n 个字符：不插字，只把插入点移过闭符号
                 let Some(range) = self.selection_range(ec) else {
