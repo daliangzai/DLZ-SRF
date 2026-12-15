@@ -884,6 +884,10 @@ unsafe fn on_click(hwnd: HWND, pt: POINT) {
                     st.search_focus = false;
                 }
             }
+            paint::Hit::LibToggle(index) => toggle_library(st, index),
+            paint::Hit::LibUpdate(index) => update_library(hwnd, st, index),
+            paint::Hit::LibExport(index) => export_library(st, index),
+            paint::Hit::LibRemove(index) => remove_library(st, index),
             paint::Hit::Action(action) => run_action(st, action),
             paint::Hit::Save => save(hwnd, st),
             paint::Hit::Cancel => {
@@ -1226,43 +1230,201 @@ fn run_action(st: &mut WindowState, action: Action) {
             spec::set(&mut st.settings, Id::Correction, Value::List(defaults));
         }
         Action::ImportDict => import_dict(st.hwnd, st),
+        Action::UpdateRimeIce => update_rime_ice(st.hwnd, st),
     }
 }
 
-/// 选文件 → 解析 → 并进用户词库 → 让引擎退出重读。
+/// 重新从磁盘算一遍运行信息（词库大小、已导入词库清单等）。
+fn refresh_runtime(st: &mut WindowState) {
+    st.runtime = spec::Runtime {
+        system_dark: st.runtime.system_dark,
+        ..spec::Runtime::load(&st.settings)
+    };
+}
+
+/// 选文件 → 解析 → 保存为独立词库 → 让引擎退出重读。
 ///
-/// 解析和合并都在引擎库里（CLI 的 `srf dict import-scel` 走同一份代码），
+/// 解析和落盘都在引擎库里（CLI 的 `srf dict import-scel` 走同一份代码），
 /// 这里只负责选文件、报告结果。
 fn import_dict(hwnd: HWND, st: &mut WindowState) {
     let Some(path) = pick_dict_file(hwnd) else {
         return;
     };
-    let dict = match srf_engine::scel::read_file(std::path::Path::new(&path)) {
-        Ok(d) => d,
-        Err(err) => {
-            st.toast(err);
-            return;
-        }
-    };
     let table = srf_engine::syllable::SyllableTable::with_correction(
         &st.settings.engine.fuzzy_pairs(),
         &st.settings.engine.correction_pairs(),
     );
-    let target = st.runtime.user_dir.join("words.txt");
-    match srf_engine::scel::merge_user_words(&target, &dict.entries, &table) {
-        Ok(sum) => {
-            srf_ipc::shm::request_shutdown();
+    match srf_engine::libraries::import_file(
+        &st.runtime.user_dir,
+        &table,
+        std::path::Path::new(&path),
+    ) {
+        Ok((meta, report)) => {
+            if meta.enabled {
+                srf_ipc::shm::request_shutdown();
+            }
             st.toast(format!(
-                "{}：新增 {} 条，更新 {} 条；引擎重启后生效",
-                dict.title, sum.added, sum.replaced
+                "{}：保存为词库「{}」{} 条{}；{}",
+                std::path::Path::new(&path)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("词库"),
+                meta.name,
+                meta.entries,
+                if meta.enabled {
+                    "并已启用"
+                } else {
+                    "（当前禁用）"
+                },
+                if meta.enabled {
+                    "引擎重启后生效"
+                } else {
+                    "可在列表里启用"
+                }
             ));
-            st.runtime = spec::Runtime {
-                system_dark: st.runtime.system_dark,
-                ..spec::Runtime::load(&st.settings)
-            };
+            let _ = report;
+            refresh_runtime(st);
         }
         Err(err) => st.toast(err),
     }
+}
+
+fn library_at(st: &WindowState, index: usize) -> Option<srf_engine::libraries::LibraryMeta> {
+    st.runtime.libraries.get(index).cloned()
+}
+
+fn toggle_library(st: &mut WindowState, index: usize) {
+    let Some(lib) = library_at(st, index) else {
+        return;
+    };
+    match srf_engine::libraries::set_enabled(&st.runtime.user_dir, &lib.id, !lib.enabled) {
+        Ok(meta) => {
+            let restarted = srf_ipc::shm::request_shutdown();
+            st.toast(format!(
+                "{}词库「{}」，{}",
+                if meta.enabled {
+                    "已启用"
+                } else {
+                    "已禁用"
+                },
+                meta.name,
+                if restarted {
+                    "引擎正在重启"
+                } else {
+                    "下一次按键生效"
+                }
+            ));
+            refresh_runtime(st);
+        }
+        Err(err) => st.toast(err),
+    }
+}
+
+fn remove_library(st: &mut WindowState, index: usize) {
+    let Some(lib) = library_at(st, index) else {
+        return;
+    };
+    let text: Vec<u16> = format!("确定删除词库「{}」？\n{}", lib.name, lib.detail())
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let answer = unsafe {
+        MessageBoxW(
+            Some(st.hwnd),
+            PCWSTR(text.as_ptr()),
+            w!("DLZ-SRF"),
+            MB_YESNO,
+        )
+    };
+    if answer != windows::Win32::UI::WindowsAndMessaging::IDYES {
+        return;
+    }
+    match srf_engine::libraries::remove(&st.runtime.user_dir, &lib.id) {
+        Ok(meta) => {
+            let restarted = srf_ipc::shm::request_shutdown();
+            st.toast(format!(
+                "已删除词库「{}」，{}",
+                meta.name,
+                if restarted {
+                    "引擎正在重启"
+                } else {
+                    "下一次按键生效"
+                }
+            ));
+            refresh_runtime(st);
+        }
+        Err(err) => st.toast(err),
+    }
+}
+
+fn export_library(st: &mut WindowState, index: usize) {
+    let Some(lib) = library_at(st, index) else {
+        return;
+    };
+    let default_name = format!("{}.txt", lib.id);
+    let Some(target) = pick_save_file(st.hwnd, &default_name) else {
+        return;
+    };
+    match srf_engine::libraries::export(
+        &st.runtime.user_dir,
+        &lib.id,
+        std::path::Path::new(&target),
+        false,
+    ) {
+        Ok(written) => st.toast(format!("已导出到 {}", written.display())),
+        Err(err) => st.toast(err),
+    }
+}
+
+fn table_for(s: &Settings) -> srf_engine::syllable::SyllableTable {
+    srf_engine::syllable::SyllableTable::with_correction(
+        &s.engine.fuzzy_pairs(),
+        &s.engine.correction_pairs(),
+    )
+}
+
+fn update_rime_ice(hwnd: HWND, st: &mut WindowState) {
+    let table = table_for(&st.settings);
+    st.toast("正在从 GitHub 更新雾凇拼音词库…");
+    unsafe {
+        let _ = InvalidateRect(Some(hwnd), None, false);
+        let _ = windows::Win32::Graphics::Gdi::UpdateWindow(hwnd);
+    }
+    let result = srf_engine::rime_ice::update_remote(
+        &st.runtime.user_dir,
+        &table,
+        Some("main"),
+        None,
+        &mut |_| {},
+    );
+    match result {
+        Ok((meta, _stats)) => {
+            let restarted = srf_ipc::shm::request_shutdown();
+            let short: String = meta.commit.chars().take(8).collect();
+            st.toast(format!(
+                "雾凇拼音已更新：{} 条（{}），{}",
+                meta.entries,
+                short,
+                if restarted {
+                    "引擎正在重启"
+                } else {
+                    "下一次按键生效"
+                }
+            ));
+            refresh_runtime(st);
+        }
+        Err(err) => st.toast(format!("更新雾凇拼音失败：{err}")),
+    }
+}
+
+fn update_library(hwnd: HWND, st: &mut WindowState, index: usize) {
+    let Some(lib) = library_at(st, index) else {
+        return;
+    };
+    if !lib.updatable() {
+        return;
+    }
+    update_rime_ice(hwnd, st);
 }
 
 /// 系统目录选择框。用户取消时返回 `None`。
@@ -1311,6 +1473,29 @@ fn copy_missing(from: &PathBuf, to: &PathBuf, names: &[&str]) -> usize {
         let src = from.join(name);
         let dst = to.join(name);
         if src.is_file() && !dst.exists() {
+            if let Some(parent) = dst.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            if std::fs::copy(&src, &dst).is_ok() {
+                copied += 1;
+            }
+        }
+    }
+    copied
+}
+
+/// 递归复制目录：目标里已有的文件不覆盖，也不删源目录。返回复制的文件数。
+fn copy_dir_missing(from: &std::path::Path, to: &std::path::Path) -> usize {
+    let Ok(entries) = std::fs::read_dir(from) else {
+        return 0;
+    };
+    let mut copied = 0;
+    for entry in entries.flatten() {
+        let src = entry.path();
+        let dst = to.join(entry.file_name());
+        if src.is_dir() {
+            copied += copy_dir_missing(&src, &dst);
+        } else if src.is_file() && !dst.exists() {
             if let Some(parent) = dst.parent() {
                 let _ = std::fs::create_dir_all(parent);
             }
@@ -1411,7 +1596,12 @@ fn pick_user_dir(st: &mut WindowState) {
     }
     let old = st.settings.dict.user_dir.clone();
     let _ = std::fs::create_dir_all(&dir);
-    let copied = copy_missing(&old, &dir, &USER_DATA_FILES);
+    // 用户目录下的导入词库 <user_dir>\dicts\ 也要一起搬过去
+    let copied = copy_missing(&old, &dir, &USER_DATA_FILES)
+        + copy_dir_missing(
+            &old.join(srf_engine::libraries::DICTS_DIR),
+            &dir.join(srf_engine::libraries::DICTS_DIR),
+        );
     st.settings.dict.user_dir = dir.clone();
     let mut saved = st.saved.clone();
     saved.dict.user_dir = dir.clone();
@@ -1457,6 +1647,35 @@ fn pick_dict_file(hwnd: HWND) -> Option<String> {
         ..Default::default()
     };
     let ok = unsafe { GetOpenFileNameW(&mut ofn) }.as_bool();
+    if !ok {
+        return None;
+    }
+    let len = buf.iter().position(|&c| c == 0).unwrap_or(0);
+    Some(String::from_utf16_lossy(&buf[..len]))
+}
+
+/// 系统另存为对话框；默认文件名放进 `buf`。用户取消时返回 `None`。
+fn pick_save_file(hwnd: HWND, default_name: &str) -> Option<String> {
+    use windows::Win32::UI::Controls::Dialogs::{
+        GetSaveFileNameW, OFN_HIDEREADONLY, OFN_OVERWRITEPROMPT, OFN_PATHMUSTEXIST, OPENFILENAMEW,
+    };
+    let filter: Vec<u16> = "词库文本 (*.txt)\0*.txt\0所有文件 (*.*)\0*.*\0\0"
+        .encode_utf16()
+        .collect();
+    let mut buf = [0u16; 4096];
+    for (i, ch) in default_name.encode_utf16().take(buf.len() - 1).enumerate() {
+        buf[i] = ch;
+    }
+    let mut ofn = OPENFILENAMEW {
+        lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
+        hwndOwner: hwnd,
+        lpstrFilter: PCWSTR(filter.as_ptr()),
+        lpstrFile: windows::core::PWSTR(buf.as_mut_ptr()),
+        nMaxFile: buf.len() as u32,
+        Flags: OFN_PATHMUSTEXIST | OFN_OVERWRITEPROMPT | OFN_HIDEREADONLY,
+        ..Default::default()
+    };
+    let ok = unsafe { GetSaveFileNameW(&mut ofn) }.as_bool();
     if !ok {
         return None;
     }

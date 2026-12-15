@@ -11,6 +11,7 @@
 | 拼音智能纠错（打反/连按/邻键/漏字/规则表）| 完成（可开关）|
 | 85 万词条词库（Rime 词表导入：base + 8105 + ext + tencent）| 完成 |
 | 用户词库 `srf dict add/rm/list`（补词不动主词库）| 完成 |
+| 导入词库管理：独立存放、启用/禁用/删除/导出，rime-ice 可手动更新 | 完成 |
 | 波束搜索排序、bigram、用户学习 | 完成 |
 | 词级语言模型（Rime octagram `.gram`）| 完成（39 MB，整句搭配）|
 | 逐字组词：段落候选 + 拼音内光标 + 音节分隔显示 | 完成 |
@@ -141,6 +142,30 @@ srf dict rm 算力池             # 删掉
 ```
 
 加完会自动通知正在运行的引擎退出，下一次按键用新词库重新加载。
+
+### 导入词库与雾凇拼音
+
+第三方词库（搜狗细胞词库 `.scel`、「词 + 音节」文本）导入为独立词库，每本放在
+`<用户词库目录>\dicts\<id>\`（`dict.txt` + `meta.toml`，原文件留在同目录备导出）。
+启用、禁用只改 `meta.toml`，删除删整个目录，导出复制一份 KVD 文本或原文件。
+引擎按「主词库 → 启用的导入词库 → `words.txt` → 学习记录」顺序加载，跨库重复词合并权重。
+设置窗「词库与同步」页有同样的列表操作。
+
+```powershell
+srf dict import-scel 医学词汇.scel   # 导入为独立词库并启用
+srf dict libs                        # 列出导入词库、状态、词条数、来源
+srf dict disable <id>                # 禁用，重启引擎后生效
+srf dict enable <id>                 # 启用
+srf dict export <id> out.txt         # 导出 KVD 文本；加 --raw 导出原文件
+srf dict remove <id>                 # 删除
+srf dict rime-ice                    # 接入/更新雾凇拼音（取 main 最新 commit）
+srf dict rime-ice --ref <commit>     # 锁定版本；--from <目录> 可离线转换
+```
+
+`srf dict rime-ice` 拉取 `cn_dicts/` 下与主词库相同的五份词典，转换成
+`dicts\rime-ice\dict.txt`；设置窗列表里 rime-ice 额外有「更新」按钮。
+下载按实测速度轮询镜像（fastly.jsdelivr → gcore → ghfast → GitHub raw），
+单次更新约十几秒。
 
 搜狗那边提供的是**手感校准**而不是词表：个人词库、个人 bigram、模糊音/纠错/标点表。
 规则文件已经能解析。个人词库和二元模型的容器头都已识别，但载荷是私有熵编码

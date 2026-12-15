@@ -198,14 +198,53 @@ enum DictAction {
         /// 要删的词
         word: String,
     },
-    /// 导入搜狗细胞词库（.scel），并进用户词库
+    /// 导入搜狗细胞词库（.scel）或「词 + 音节」文本，保存为可管理的独立词库
     ImportScel {
-        /// 一个或多个 .scel 文件
+        /// 一个或多个词库文件
         #[arg(required = true)]
         files: Vec<PathBuf>,
-        /// 只看看会读到什么，不写用户词库
+        /// 只看看会读到什么，不写词库
         #[arg(long)]
         dry_run: bool,
+    },
+    /// 列出导入词库（启用状态、词条数、更新时间）
+    Libs,
+    /// 启用一本导入词库，重启引擎后生效
+    Enable {
+        /// 词库 id（srf dict libs 查看）
+        id: String,
+    },
+    /// 禁用一本导入词库，重启引擎后生效
+    Disable {
+        /// 词库 id（srf dict libs 查看）
+        id: String,
+    },
+    /// 删除一本导入词库
+    Remove {
+        /// 词库 id（srf dict libs 查看）
+        id: String,
+    },
+    /// 导出一本导入词库：默认导出 KVD 文本，加 --raw 导出原始文件
+    Export {
+        /// 词库 id（srf dict libs 查看）
+        id: String,
+        /// 输出文件路径，或一个已存在的目录（自动起名）
+        out: PathBuf,
+        /// 导出原始文件（.scel 等）而不是 KVD 文本
+        #[arg(long)]
+        raw: bool,
+    },
+    /// 接入或更新雾凇拼音（rime-ice）词库
+    RimeIce {
+        /// 版本引用：commit 或分支；默认取 main 最新 commit
+        #[arg(long = "ref", default_value = "main")]
+        git_ref: String,
+        /// 已下载的 cn_dicts 目录（离线/测试用）；给了就不联网，--ref 作为版本标签
+        #[arg(long)]
+        from: Option<PathBuf>,
+        /// 下载缓存目录（默认系统临时目录）
+        #[arg(long)]
+        cache: Option<PathBuf>,
     },
 }
 
@@ -240,6 +279,16 @@ fn main() -> Result<()> {
             DictAction::List => dict_list(),
             DictAction::Rm { word } => dict_rm(&word),
             DictAction::ImportScel { files, dry_run } => dict_import_scel(&files, dry_run),
+            DictAction::Libs => dict_libs(),
+            DictAction::Enable { id } => dict_set_enabled(&id, true),
+            DictAction::Disable { id } => dict_set_enabled(&id, false),
+            DictAction::Remove { id } => dict_remove(&id),
+            DictAction::Export { id, out, raw } => dict_export(&id, &out, raw),
+            DictAction::RimeIce {
+                git_ref,
+                from,
+                cache,
+            } => dict_rime_ice(&git_ref, from.as_deref(), cache.as_deref()),
         },
         Command::Type {
             input,
@@ -431,6 +480,11 @@ fn install(
                 let _ = std::fs::copy(&src, &dst);
             }
         }
+        // 导入词库 <user_dir>\dicts\ 跟着用户目录一起搬
+        copy_dir_missing(
+            &old_user.join(srf_engine::libraries::DICTS_DIR),
+            &user_dir.join(srf_engine::libraries::DICTS_DIR),
+        );
     }
     settings.dict.dir = dict_dir.clone();
     settings.dict.user_dir = user_dir.clone();
@@ -744,10 +798,34 @@ fn dict_rm(word: &str) -> Result<()> {
     Ok(())
 }
 
-/// 导入搜狗细胞词库：解析 → 过滤 → 并进用户词库。
+/// 导入本地词库：解析 → 过滤 → 保存成一本可管理的独立词库。
 ///
 /// 过滤规则和手加词一样严：音节数必须等于字数、音节必须在音节表里、
 /// 词条里不能夹拉丁字母或数字（这类词条进 KVD 也打不出来，只会占索引）。
+/// 文件默认启用；之后可以用 `srf dict disable/enable/remove/export` 管理。
+/// 递归复制目录：目标里已有的文件不覆盖，也不删源目录。返回复制的文件数。
+fn copy_dir_missing(from: &Path, to: &Path) -> usize {
+    let Ok(entries) = std::fs::read_dir(from) else {
+        return 0;
+    };
+    let mut copied = 0;
+    for entry in entries.flatten() {
+        let src = entry.path();
+        let dst = to.join(entry.file_name());
+        if src.is_dir() {
+            copied += copy_dir_missing(&src, &dst);
+        } else if src.is_file() && !dst.exists() {
+            if let Some(parent) = dst.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            if std::fs::copy(&src, &dst).is_ok() {
+                copied += 1;
+            }
+        }
+    }
+    copied
+}
+
 fn dict_import_scel(files: &[PathBuf], dry_run: bool) -> Result<()> {
     use srf_engine::scel;
 
@@ -756,36 +834,187 @@ fn dict_import_scel(files: &[PathBuf], dry_run: bool) -> Result<()> {
         &settings.engine.fuzzy_pairs(),
         &settings.engine.correction_pairs(),
     );
-    let path = user_words_path();
-    let mut all = Vec::new();
-    for file in files {
-        let dict = scel::read_file(file).map_err(anyhow::Error::msg)?;
-        println!("{}：{} 条", dict.title, dict.entries.len());
-        all.extend(dict.entries);
-    }
+    let user_dir = settings.dict.user_dir.clone();
     if dry_run {
-        let valid = all
-            .iter()
-            .filter(|e| {
-                e.syllables.len() == e.word.chars().count()
-                    && e.word.chars().all(|c| !c.is_ascii())
-                    && e.syllables.iter().all(|s| table.lookup(s).is_some())
-            })
-            .count();
-        println!(
-            "\n可导入 {valid} 条，将被过滤 {} 条。--dry-run：没有写入。",
-            all.len() - valid
-        );
+        let mut resolved = 0usize;
+        for file in files {
+            let dict = scel::read_file(file).map_err(anyhow::Error::msg)?;
+            let valid = dict
+                .entries
+                .iter()
+                .filter(|e| {
+                    e.syllables.len() == e.word.chars().count()
+                        && e.word.chars().all(|c| !c.is_ascii())
+                        && e.syllables.iter().all(|s| table.lookup(s).is_some())
+                })
+                .count();
+            println!(
+                "{}：{} 条，可导入 {valid} 条，将过滤 {} 条（--dry-run 未写入）",
+                dict.title,
+                dict.entries.len(),
+                dict.entries.len() - valid
+            );
+            resolved += valid;
+        }
+        println!("\n共可导入 {resolved} 条。");
         return Ok(());
     }
-    let sum = scel::merge_user_words(&path, &all, &table).map_err(anyhow::Error::msg)?;
-    println!(
-        "\n新增 {} 条，更新 {} 条，跳过：字数不符 {} / 非法音节 {} / 含字母数字 {}",
-        sum.added, sum.replaced, sum.skipped[0], sum.skipped[1], sum.skipped[2]
-    );
-    println!("已写入 {}", path.display());
+
+    let mut done = 0usize;
+    let mut failed = 0usize;
+    let mut any_enabled = false;
+    for file in files {
+        match srf_engine::libraries::import_file(&user_dir, &table, file) {
+            Ok((meta, report)) => {
+                done += 1;
+                any_enabled |= meta.enabled;
+                println!(
+                    "{} → 词库「{}」[{}]：{} 条，已{}",
+                    file.display(),
+                    meta.name,
+                    meta.id,
+                    meta.entries,
+                    if meta.enabled { "启用" } else { "禁用" }
+                );
+                println!(
+                    "  跳过：字数不符 {} / 非法音节 {} / 含字母数字 {} / 重复 {}",
+                    report.skipped_len,
+                    report.skipped_syllable,
+                    report.skipped_ascii,
+                    report.skipped_duplicate
+                );
+                println!(
+                    "  目录：{}",
+                    srf_engine::libraries::library_dir(&user_dir, &meta.id).display()
+                );
+            }
+            Err(err) => {
+                failed += 1;
+                eprintln!("{}：导入失败：{err}", file.display());
+            }
+        }
+    }
+    if any_enabled {
+        note_engine_restart();
+    }
+    if done == 0 && failed > 0 {
+        anyhow::bail!("{failed} 个文件都没有导入成功");
+    }
+    Ok(())
+}
+
+/// 改完词库后通知正在运行的引擎退出，下一次按键 TIP 会拉起新引擎重读。
+fn note_engine_restart() {
     if srf_ipc::shm::request_shutdown() {
         println!("已通知正在运行的引擎退出，下一次按键会用新词库重新加载");
+    } else {
+        println!("引擎当前没在运行，下一次按键生效");
+    }
+}
+
+fn dict_libs() -> Result<()> {
+    let settings = load_settings();
+    let user_dir = settings.dict.user_dir;
+    let libs = srf_engine::libraries::list(&user_dir);
+    if libs.is_empty() {
+        println!("还没有导入词库。");
+        println!("  导入本地词库：srf dict import-scel <文件>…");
+        println!("  接入雾凇词库：srf dict rime-ice");
+        return Ok(());
+    }
+    println!(
+        "{:<20} {:<6} {:>10}  {:<16} 名称 / 来源",
+        "ID", "状态", "词条", "更新时间"
+    );
+    for m in &libs {
+        println!(
+            "{:<20} {:<6} {:>10}  {:<16} {}（{}）",
+            m.id,
+            if m.enabled { "启用" } else { "禁用" },
+            m.entries,
+            m.updated_at,
+            m.name,
+            m.kind_label()
+        );
+        let mut source = String::new();
+        if !m.source.is_empty() {
+            source.push_str(&m.source);
+        }
+        if !m.commit.is_empty() {
+            if !source.is_empty() {
+                source.push_str(" @ ");
+            }
+            source.push_str(&m.commit);
+        }
+        if !source.is_empty() {
+            println!("{:<20} 来源：{source}", "");
+        }
+    }
+    println!(
+        "\n共 {} 本，目录：{}",
+        libs.len(),
+        srf_engine::libraries::dicts_dir(&user_dir).display()
+    );
+    Ok(())
+}
+
+fn dict_set_enabled(id: &str, enabled: bool) -> Result<()> {
+    let user_dir = load_settings().dict.user_dir;
+    let meta =
+        srf_engine::libraries::set_enabled(&user_dir, id, enabled).map_err(anyhow::Error::msg)?;
+    println!(
+        "已{}词库「{}」（{} 条）",
+        if enabled { "启用" } else { "禁用" },
+        meta.name,
+        meta.entries
+    );
+    note_engine_restart();
+    Ok(())
+}
+
+fn dict_remove(id: &str) -> Result<()> {
+    let user_dir = load_settings().dict.user_dir;
+    let meta = srf_engine::libraries::remove(&user_dir, id).map_err(anyhow::Error::msg)?;
+    println!("已删除词库「{}」（{} 条）", meta.name, meta.entries);
+    note_engine_restart();
+    Ok(())
+}
+
+fn dict_export(id: &str, out: &Path, raw: bool) -> Result<()> {
+    let user_dir = load_settings().dict.user_dir;
+    let written =
+        srf_engine::libraries::export(&user_dir, id, out, raw).map_err(anyhow::Error::msg)?;
+    println!("已导出到 {}", written.display());
+    Ok(())
+}
+
+fn dict_rime_ice(git_ref: &str, from: Option<&Path>, cache: Option<&Path>) -> Result<()> {
+    let settings = load_settings();
+    let user_dir = settings.dict.user_dir.clone();
+    let table = srf_engine::rime_ice::build_table();
+    let (meta, _stats) = match from {
+        Some(dir) => {
+            let label = if git_ref == "main" { "local" } else { git_ref };
+            srf_engine::rime_ice::update_from_dir(&user_dir, &table, dir, label)
+        }
+        None => srf_engine::rime_ice::update_remote(
+            &user_dir,
+            &table,
+            Some(git_ref),
+            cache,
+            &mut |msg| println!("  {msg}"),
+        ),
+    }
+    .map_err(anyhow::Error::msg)?;
+    println!(
+        "雾凇拼音词库已更新：{} 条，版本 {}，位置 {}",
+        meta.entries,
+        meta.commit,
+        srf_engine::libraries::library_dir(&user_dir, &meta.id).display()
+    );
+    println!("状态：{}", if meta.enabled { "启用" } else { "禁用" });
+    if meta.enabled {
+        note_engine_restart();
     }
     Ok(())
 }
@@ -814,15 +1043,22 @@ fn type_input(
     let (added, _) = lex
         .load_file(dict, &table)
         .with_context(|| format!("读取词库 {} 失败", dict.display()))?;
-    // 试打也要带上用户词库，否则刚加的词用 `srf type` 验证不出来
-    let user_words = load_settings().dict.user_dir.join("words.txt");
+    // 试打也要带上启用中的导入词库与用户词库，否则 srf type 和 TIP 结果对不上
+    let settings = load_settings();
+    let mut lib_added = 0usize;
+    for lib in srf_engine::libraries::load_enabled(&mut lex, &table, &settings.dict.user_dir) {
+        lib_added += lib.added + lib.merged;
+    }
+    let user_words = settings.dict.user_dir.join("words.txt");
     let user_added = lex
         .load_user_file(&user_words, &table)
         .map(|(n, _)| n)
         .unwrap_or(0);
     let load_time = started.elapsed();
     if verbose {
-        eprintln!("词库 {added} 条 + 用户词 {user_added} 条，加载 {load_time:.0?}");
+        eprintln!(
+            "词库 {added} 条 + 导入词库 {lib_added} 条 + 用户词 {user_added} 条，加载 {load_time:.0?}"
+        );
     }
 
     let mut engine = Engine::new(
@@ -998,6 +1234,19 @@ fn serve(dict_arg: Option<&Path>, idle_exit: u64, max_requests: u64) -> Result<(
     let (added, skipped) = lex
         .load_file(&dict, &table)
         .with_context(|| format!("读取词库 {} 失败", dict.display()))?;
+    // 导入词库：`<user_dir>\dicts\` 下启用中的词库，按清单顺序叠在主词库上。
+    let loaded_libs =
+        srf_engine::libraries::load_enabled(&mut lex, &table, &settings.dict.user_dir);
+    for lib in &loaded_libs {
+        emit!(
+            "导入词库「{}」{} 条（新增 {} / 合并 {} / 跳过 {}）",
+            lib.meta.name,
+            lib.meta.entries,
+            lib.added,
+            lib.merged,
+            lib.skipped
+        );
+    }
     // 用户词库：`srf dict add` 写的那一份，叠在主词库上面。
     // 装好的主词库是只读快照，补词不该动它。
     let user_words = settings.dict.user_dir.join("words.txt");

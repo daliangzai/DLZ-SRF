@@ -574,10 +574,12 @@ name = "srf-engine"
 version = "0.1.0"
 dependencies = [
  "parking_lot",
+ "serde",
  "smallvec",
  "srf-config",
  "srf-data",
  "thiserror",
+ "toml",
  "tracing",
 ]
 

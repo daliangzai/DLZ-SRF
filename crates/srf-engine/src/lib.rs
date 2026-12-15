@@ -13,6 +13,8 @@
 pub mod import;
 pub mod learning;
 pub mod lexicon;
+pub mod libraries;
+pub mod rime_ice;
 pub mod scel;
 pub mod session;
 pub mod syllable;

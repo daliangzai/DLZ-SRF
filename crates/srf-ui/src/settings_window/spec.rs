@@ -157,6 +157,13 @@ pub enum Kind {
         label: &'static str,
         action: Action,
     },
+    /// 导入词库列表里的一行：右侧是启用开关与（对 rime-ice 而言）更新、导出、删除按钮。
+    Library {
+        /// 在 `Runtime::libraries` 里的下标。
+        index: usize,
+        /// 是否支持手动更新（目前只有 rime-ice）。
+        updatable: bool,
+    },
     Path {
         text: String,
         /// 右侧紧跟的动作按钮（「打开」「更改…」这类），从右向左排。没有就不画。
@@ -186,8 +193,10 @@ pub enum Action {
     RestartEngine,
     ResetFuzzy,
     ResetCorrection,
-    /// 选文件导入第三方词库（.scel / .txt / .dict），并进用户词库。
+    /// 选文件导入第三方词库（.scel / .txt / .dict），保存为独立词库。
     ImportDict,
+    /// 接入或更新雾凇拼音（rime-ice）词库（联网下载 cn_dicts 并转换）。
+    UpdateRimeIce,
 }
 
 /// 一行。
@@ -228,6 +237,8 @@ pub struct Runtime {
     pub dict_dir: PathBuf,
     pub user_dir: PathBuf,
     pub stats_path: PathBuf,
+    /// 已导入词库的清单（从 `<user_dir>\dicts\` 读）。
+    pub libraries: Vec<srf_engine::libraries::LibraryMeta>,
 }
 
 impl Runtime {
@@ -256,6 +267,7 @@ impl Runtime {
             dict_size,
             dict_dir,
             config_path: srf_config::Settings::default_path(),
+            libraries: srf_engine::libraries::list(&s.dict.user_dir),
             user_dir: s.dict.user_dir.clone(),
             stats_path,
         }
@@ -931,7 +943,7 @@ pub fn panes(s: &Settings, rt: &Runtime) -> Vec<Pane> {
                             id: None,
                             gate: None,
                             title: "导入第三方词库".into(),
-                            desc: "支持搜狗细胞词库 .scel 与「词 + 音节」文本；导入后并进用户词库，重启引擎生效"
+                            desc: "支持搜狗细胞词库 .scel 与「词 + 音节」文本；保存为独立词库，可启用、禁用、导出或删除"
                                 .into(),
                             kind: Kind::Button {
                                 label: "选择文件…",
@@ -977,6 +989,7 @@ pub fn panes(s: &Settings, rt: &Runtime) -> Vec<Pane> {
                         },
                     ],
                 },
+                library_group(rt),
                 Group {
                     title: "搜狗词库".into(),
                     note: "只读本机数据，不上传".into(),
@@ -1220,6 +1233,63 @@ pub fn panes(s: &Settings, rt: &Runtime) -> Vec<Pane> {
     ]
 }
 
+/// 「词库与同步」页的「已接入词库」组：rime-ice 接入入口 + 每本已导入词库一行。
+fn library_group(rt: &Runtime) -> Group {
+    let mut rows = Vec::new();
+    let has_rime = rt.libraries.iter().any(|m| m.kind == "rime-ice");
+    if !has_rime {
+        rows.push(Row {
+            id: None,
+            gate: None,
+            title: "雾凇拼音（rime-ice）".into(),
+            desc: "从 iDvel/rime-ice 拉取 cn_dicts 五份词典并转换成引擎词库，接入后可手动更新"
+                .into(),
+            kind: Kind::Button {
+                label: "接入",
+                action: Action::UpdateRimeIce,
+            },
+            enabled: true,
+            value: Value::None,
+            gate_value: Value::None,
+        });
+    }
+    for (index, lib) in rt.libraries.iter().enumerate() {
+        rows.push(Row {
+            id: None,
+            gate: None,
+            title: lib.name.clone(),
+            desc: lib.detail(),
+            kind: Kind::Library {
+                index,
+                updatable: lib.updatable(),
+            },
+            enabled: true,
+            value: Value::Bool(lib.enabled),
+            gate_value: Value::None,
+        });
+    }
+    if rt.libraries.is_empty() {
+        rows.push(Row {
+            id: None,
+            gate: None,
+            title: String::new(),
+            desc: String::new(),
+            kind: Kind::Note {
+                text: "还没有导入词库。点上方「选择文件…」导入本地词库，或接入雾凇拼音词库；每本词库都能单独启用、禁用、导出和删除。"
+                    .into(),
+            },
+            enabled: true,
+            value: Value::None,
+            gate_value: Value::None,
+        });
+    }
+    Group {
+        title: "已接入词库".into(),
+        note: "独立存放于用户词库目录的 dicts\\ 下".into(),
+        rows,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1235,6 +1305,58 @@ mod tests {
             set(&mut s, id, v.clone());
             assert_eq!(get(&s, id), v, "{id:?} 写进去读不回来");
         }
+    }
+
+    #[test]
+    fn library_group_lists_rime_and_local_libraries() {
+        let mut s = Settings::default();
+        s.dict.user_dir = std::env::temp_dir().join("srf-spec-libs-none");
+        let rt = Runtime {
+            libraries: vec![srf_engine::libraries::LibraryMeta {
+                id: "rime-ice".into(),
+                name: "雾凇拼音 rime-ice".into(),
+                kind: "rime-ice".into(),
+                entries: 100,
+                enabled: true,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let pane = &panes(&s, &rt)[2];
+        let group = pane
+            .groups
+            .iter()
+            .find(|g| g.title == "已接入词库")
+            .expect("词库页应有已接入词库组");
+        assert_eq!(group.rows.len(), 1);
+        assert!(matches!(
+            group.rows[0].kind,
+            Kind::Library {
+                index: 0,
+                updatable: true
+            }
+        ));
+        assert_eq!(group.rows[0].value, Value::Bool(true));
+
+        // 没有任何词库时：既有 rime-ice 接入入口，也有空状态说明
+        let rt = Runtime {
+            libraries: Vec::new(),
+            ..Default::default()
+        };
+        let pane = &panes(&s, &rt)[2];
+        let group = pane
+            .groups
+            .iter()
+            .find(|g| g.title == "已接入词库")
+            .unwrap();
+        assert!(matches!(
+            group.rows[0].kind,
+            Kind::Button {
+                action: Action::UpdateRimeIce,
+                ..
+            }
+        ));
+        assert!(matches!(group.rows[1].kind, Kind::Note { .. }));
     }
 
     #[test]

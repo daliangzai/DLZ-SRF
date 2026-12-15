@@ -70,6 +70,11 @@ pub enum Hit {
     Chip(Id, usize),
     /// 「＋ 添加规则」：点开后在原地输入 `a=b`。
     ChipAdd(Id),
+    /// 导入词库列表：启用开关、更新、导出、删除。
+    LibToggle(usize),
+    LibUpdate(usize),
+    LibExport(usize),
+    LibRemove(usize),
     Action(Action),
     Save,
     Cancel,
@@ -899,6 +904,45 @@ fn measure_row(
                 };
             }
             put!(Hit::Action(*action), ctl);
+        }
+        Kind::Library { index, updatable } => {
+            height = p(64.0);
+            let row_right = card_left + card_w - p(ROW_PAD);
+            let h = p(30.0);
+            let mut x = row_right;
+            let mut buttons: Vec<(&str, Hit, bool)> = vec![
+                ("删除", Hit::LibRemove(*index), true),
+                ("导出", Hit::LibExport(*index), false),
+            ];
+            if *updatable {
+                buttons.push(("更新", Hit::LibUpdate(*index), false));
+            }
+            for (label, hit, _) in buttons.iter() {
+                let w = (measure(hdc, label, fonts.button) + p(26.0)).max(p(52.0));
+                let rect = RECT {
+                    left: x - w,
+                    top: center - h / 2,
+                    right: x,
+                    bottom: center + h / 2,
+                };
+                put!(*hit, rect);
+                x -= w + p(6.0);
+            }
+            let (sw, sh) = (p(40.0), p(21.0));
+            let sw_right = x - p(8.0);
+            let sw_rect = RECT {
+                left: sw_right - sw,
+                top: center - sh / 2,
+                right: sw_right,
+                bottom: center + sh / 2,
+            };
+            put!(Hit::LibToggle(*index), sw_rect);
+            ctl = RECT {
+                left: sw_rect.left,
+                top,
+                right: row_right,
+                bottom: top + height,
+            };
         }
         Kind::Path { buttons, .. } => {
             height = header + p(42.0);
@@ -2116,6 +2160,43 @@ unsafe fn draw_control(pt: &Painter, st: &WindowState, row: &RowBox) {
                 pal.ctl_border,
             );
             pt.text_in(label, &rect, pt.f.button, pal.txt1, 0, Align::Center);
+        },
+        Kind::Library { index, updatable } => unsafe {
+            if let Some(rect) = row
+                .parts
+                .iter()
+                .find(|(h, _)| *h == Hit::LibToggle(*index))
+                .map(|(_, r)| *r)
+            {
+                draw_switch(pt, &rect, matches!(row.row.value, Value::Bool(true)), false);
+            }
+            let mut buttons: Vec<(&str, Hit, bool)> = vec![
+                ("删除", Hit::LibRemove(*index), true),
+                ("导出", Hit::LibExport(*index), false),
+            ];
+            if *updatable {
+                buttons.push(("更新", Hit::LibUpdate(*index), false));
+            }
+            for (label, hit, danger) in buttons {
+                let Some(rect) = row.parts.iter().find(|(h, _)| *h == hit).map(|(_, r)| *r) else {
+                    continue;
+                };
+                let hovered = st.hover == Some(hit);
+                pt.panel(
+                    &rect,
+                    pt.p(6.0),
+                    if hovered { pal.hover } else { pal.ctl },
+                    pal.ctl_border,
+                );
+                pt.text_in(
+                    label,
+                    &rect,
+                    pt.f.button,
+                    if danger { pal.danger } else { pal.txt1 },
+                    0,
+                    Align::Center,
+                );
+            }
         },
         Kind::Path { text, buttons } => unsafe {
             let header = if row.row.title.is_empty() {

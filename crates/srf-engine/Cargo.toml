@@ -12,3 +12,5 @@ thiserror.workspace = true
 tracing.workspace = true
 smallvec.workspace = true
 parking_lot.workspace = true
+serde.workspace = true
+toml.workspace = true

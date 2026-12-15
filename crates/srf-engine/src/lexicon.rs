@@ -59,9 +59,116 @@ pub struct Lexicon {
     total_weight: f64,
 }
 
+/// 插入一个词的结果。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InsertOutcome {
+    /// 新词条，已经挂进各张索引。
+    Added,
+    /// 同音同形的词已在库里，权重加到了已有词条上。
+    Merged,
+    /// 音节不合法或词为空，丢弃。
+    Invalid,
+}
+
 impl Lexicon {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// 加一个词。音节必须是音节表里的合法音节，否则丢弃并计数。
+    pub fn insert(
+        &mut self,
+        text: &str,
+        syllables: &[&str],
+        weight: f32,
+        table: &SyllableTable,
+    ) -> bool {
+        self.insert_with(text, syllables, weight, table, false, false) == InsertOutcome::Added
+    }
+
+    /// 插入导入词库的词条：同音同形的词已经在库里时把权重合到已有条目上，
+    /// 不新增重复条目；`user` 为真时把新词条标成用户层。
+    ///
+    /// 导入词库天然会和主词库、其他导入词库重叠。直接追加会让同一个词在
+    /// `by_syllables` 里出现多份，权重总量也被重复计一遍；合并后既保持索引干净，
+    /// 也把「两本词库都有这个词」变成权重上的证据。
+    pub fn insert_merged(
+        &mut self,
+        text: &str,
+        syllables: &[&str],
+        weight: f32,
+        table: &SyllableTable,
+        user: bool,
+    ) -> InsertOutcome {
+        self.insert_with(text, syllables, weight, table, user, true)
+    }
+
+    fn insert_with(
+        &mut self,
+        text: &str,
+        syllables: &[&str],
+        weight: f32,
+        table: &SyllableTable,
+        user: bool,
+        merge: bool,
+    ) -> InsertOutcome {
+        if text.is_empty() || syllables.is_empty() {
+            return InsertOutcome::Invalid;
+        }
+        let mut syls = Vec::with_capacity(syllables.len());
+        for s in syllables {
+            match table.lookup(s) {
+                Some(syl) => syls.push(syl),
+                None => {
+                    tracing::trace!(syllable = s, word = text, "非法音节，词条已跳过");
+                    return InsertOutcome::Invalid;
+                }
+            }
+        }
+        let w = weight.max(0.0) as f64;
+        if merge {
+            let existing = self.by_syllables.get(&syls).and_then(|ids| {
+                ids.iter()
+                    .copied()
+                    .find(|&id| self.words[id as usize].text == text)
+            });
+            if let Some(id) = existing {
+                let word = &mut self.words[id as usize];
+                word.weight += weight.max(0.0);
+                if user {
+                    word.user = true;
+                }
+                self.total_weight += w;
+                for &syl in &syls {
+                    *self.syllable_weight.entry(syl).or_insert(0.0) += w;
+                    self.syllable_total += w;
+                }
+                return InsertOutcome::Merged;
+            }
+        }
+        let id = self.words.len() as u32;
+        let initials: String = syllables.iter().filter_map(|s| s.chars().next()).collect();
+
+        self.by_syllables.entry(syls.clone()).or_default().push(id);
+        // 单字不建简拼索引：一个字母对应几百个字，查了也没意义
+        if syllables.len() > 1 {
+            self.by_initials.entry(initials).or_default().push(id);
+            self.index_mixed(id, syllables);
+        }
+        self.total_weight += w;
+        for &syl in &syls {
+            *self.syllable_weight.entry(syl).or_insert(0.0) += w;
+            // 音节总权重也按「出现次数」累：一个三字词给三个音节各记一次，
+            // 这样 sum(音节) / 总音节权重 才是一个概率
+            self.syllable_total += w;
+        }
+        self.words.push(Word {
+            text: text.to_string(),
+            syls,
+            weight,
+            user,
+        });
+        InsertOutcome::Added
     }
 
     pub fn len(&self) -> usize {
@@ -139,53 +246,6 @@ impl Lexicon {
     /// 混拼查词（`zhongg` → 中国，`beijdx` → 北京大学）。
     pub fn by_mixed(&self, input: &str) -> &[u32] {
         self.by_mixed.get(input).map(Vec::as_slice).unwrap_or(&[])
-    }
-
-    /// 加一个词。音节必须是音节表里的合法音节，否则丢弃并计数。
-    pub fn insert(
-        &mut self,
-        text: &str,
-        syllables: &[&str],
-        weight: f32,
-        table: &SyllableTable,
-    ) -> bool {
-        if text.is_empty() || syllables.is_empty() {
-            return false;
-        }
-        let mut syls = Vec::with_capacity(syllables.len());
-        for s in syllables {
-            match table.lookup(s) {
-                Some(syl) => syls.push(syl),
-                None => {
-                    tracing::trace!(syllable = s, word = text, "非法音节，词条已跳过");
-                    return false;
-                }
-            }
-        }
-        let id = self.words.len() as u32;
-        let initials: String = syllables.iter().filter_map(|s| s.chars().next()).collect();
-
-        self.by_syllables.entry(syls.clone()).or_default().push(id);
-        // 单字不建简拼索引：一个字母对应几百个字，查了也没意义
-        if syllables.len() > 1 {
-            self.by_initials.entry(initials).or_default().push(id);
-            self.index_mixed(id, syllables);
-        }
-        self.total_weight += weight.max(0.0) as f64;
-        let w = weight.max(0.0) as f64;
-        for &syl in &syls {
-            *self.syllable_weight.entry(syl).or_insert(0.0) += w;
-            // 音节总权重也按「出现次数」累：一个三字词给三个音节各记一次，
-            // 这样 sum(音节) / 总音节权重 才是一个概率
-            self.syllable_total += w;
-        }
-        self.words.push(Word {
-            text: text.to_string(),
-            syls,
-            weight,
-            user: false,
-        });
-        true
     }
 
     /// 给词条建混拼索引：`k` 个音节打全拼，其余打首字母。
@@ -322,6 +382,51 @@ impl Lexicon {
     ) -> std::io::Result<(usize, usize)> {
         let text = std::fs::read_to_string(path)?;
         Ok(self.load_str(&text, table))
+    }
+
+    /// 加载一本导入词库（KVD 文本），`scale` 是权重缩放。
+    /// 同音同形的词与已有词条合并权重；新词条按普通词库词条处理，不标成用户词。
+    /// 返回 `(新增, 合并, 跳过)`。
+    pub fn load_library_str(
+        &mut self,
+        text: &str,
+        table: &SyllableTable,
+        scale: f32,
+    ) -> (usize, usize, usize) {
+        let scale = scale.max(0.0);
+        let mut added = 0;
+        let mut merged = 0;
+        let mut skipped = 0;
+        for raw in text.lines() {
+            let line = raw.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let mut parts = line.split('\t');
+            let (Some(word), Some(syllables), weight) = (parts.next(), parts.next(), parts.next())
+            else {
+                skipped += 1;
+                continue;
+            };
+            let weight: f32 = weight.and_then(|w| w.trim().parse().ok()).unwrap_or(1.0) * scale;
+            let syllables: Vec<&str> = syllables.split_whitespace().collect();
+            match self.insert_merged(word.trim(), &syllables, weight, table, false) {
+                InsertOutcome::Added => added += 1,
+                InsertOutcome::Merged => merged += 1,
+                InsertOutcome::Invalid => skipped += 1,
+            }
+        }
+        (added, merged, skipped)
+    }
+
+    pub fn load_library_file(
+        &mut self,
+        path: &Path,
+        table: &SyllableTable,
+        scale: f32,
+    ) -> std::io::Result<(usize, usize, usize)> {
+        let text = std::fs::read_to_string(path)?;
+        Ok(self.load_library_str(&text, table, scale))
     }
 }
 
