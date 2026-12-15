@@ -144,7 +144,36 @@ impl Client {
     }
 
     /// 发一次请求，返回 (HTTP 状态码, 响应文本)。curl 自身失败（网络错误）才返回 Err。
+    /// 对网络抖动、401/429/5xx 做几次短暂重试，避免一次同步中途被代理掉线打断。
     fn raw(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<&[u8]>,
+    ) -> Result<(u16, String), SyncError> {
+        let mut last_err: Option<SyncError> = None;
+        for attempt in 0..3u32 {
+            if attempt > 0 {
+                std::thread::sleep(std::time::Duration::from_millis(
+                    500 + 700 * u64::from(attempt),
+                ));
+            }
+            match self.raw_once(method, path, body) {
+                Ok((status, text)) => {
+                    if matches!(status, 401 | 429 | 500 | 502 | 503 | 504) && attempt < 2 {
+                        last_err = Some(SyncError::Message(format!("HTTP {status}")));
+                        continue;
+                    }
+                    return Ok((status, text));
+                }
+                Err(e) if attempt < 2 => last_err = Some(e),
+                Err(e) => return Err(e),
+            }
+        }
+        Err(last_err.unwrap_or_else(|| SyncError::Message("网络请求失败".into())))
+    }
+
+    fn raw_once(
         &self,
         method: &str,
         path: &str,
@@ -156,8 +185,16 @@ impl Client {
             .arg("--connect-timeout")
             .arg("10")
             .arg("--max-time")
-            .arg("120")
-            .arg("-X")
+            .arg("120");
+        // 环境变量没设代理时沿用 Windows 当前用户的系统代理，从资源管理器/托盘启动的程序也能联网。
+        // 本机回环地址（测试用的 mock 服务）不走代理。
+        let loopback = ["http://127.", "http://localhost", "http://[::1]"]
+            .iter()
+            .any(|prefix| self.api.starts_with(prefix));
+        if !loopback && let Some(proxy) = system_proxy() {
+            cmd.arg("--proxy").arg(proxy);
+        }
+        cmd.arg("-X")
             .arg(method)
             .arg("-K")
             .arg("-")
@@ -937,6 +974,102 @@ impl Client {
         commit_sha_from(&v)
             .ok_or_else(|| SyncError::Message("Gitea 创建提交后没有返回 commit sha".into()))
     }
+}
+
+/// 代理地址：优先用环境变量（curl 自己会读）；环境变量没配时读 Windows
+/// 当前用户的系统代理（WinINET），这样从资源管理器或托盘启动、没有代理
+/// 环境变量的进程也能连上 GitHub。
+fn system_proxy() -> Option<String> {
+    for key in ["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"] {
+        if std::env::var(key)
+            .map(|v| !v.trim().is_empty())
+            .unwrap_or(false)
+        {
+            return None;
+        }
+    }
+    #[cfg(windows)]
+    {
+        windows_system_proxy()
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
+#[cfg(windows)]
+fn windows_system_proxy() -> Option<String> {
+    use windows::Win32::Foundation::ERROR_SUCCESS;
+    use windows::Win32::System::Registry::{
+        HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RRF_RT_REG_SZ, RegGetValueW,
+    };
+    use windows::core::PCWSTR;
+
+    const SUBKEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings";
+    fn wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+    let subkey = wide(SUBKEY);
+    let name_enable = wide("ProxyEnable");
+    let mut enabled: u32 = 0;
+    let mut size = std::mem::size_of::<u32>() as u32;
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            PCWSTR(subkey.as_ptr()),
+            PCWSTR(name_enable.as_ptr()),
+            RRF_RT_REG_DWORD,
+            None,
+            Some(&mut enabled as *mut u32 as *mut core::ffi::c_void),
+            Some(&mut size),
+        )
+    };
+    if status != ERROR_SUCCESS || enabled == 0 {
+        return None;
+    }
+    let name_server = wide("ProxyServer");
+    let mut buf = [0u16; 512];
+    let mut size = (buf.len() * 2) as u32;
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            PCWSTR(subkey.as_ptr()),
+            PCWSTR(name_server.as_ptr()),
+            RRF_RT_REG_SZ,
+            None,
+            Some(buf.as_mut_ptr() as *mut core::ffi::c_void),
+            Some(&mut size),
+        )
+    };
+    if status != ERROR_SUCCESS {
+        return None;
+    }
+    let len = ((size as usize) / 2).min(buf.len());
+    let raw = String::from_utf16_lossy(&buf[..len]);
+    let raw = raw.trim_matches('\0').trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let server = if raw.contains('=') {
+        let pick = |scheme: &str| {
+            raw.split(';')
+                .filter_map(|part| part.split_once('='))
+                .find(|(s, _)| s.trim().eq_ignore_ascii_case(scheme))
+                .map(|(_, addr)| addr.trim().to_string())
+        };
+        pick("https").or_else(|| pick("http"))?
+    } else {
+        raw.to_string()
+    };
+    if server.is_empty() {
+        return None;
+    }
+    Some(if server.contains("://") {
+        server
+    } else {
+        format!("http://{server}")
+    })
 }
 
 /// 在 URL 路径/查询里安全编码一段文本（保留 RFC 3986 非保留字符）。
