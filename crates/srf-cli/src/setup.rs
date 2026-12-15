@@ -355,7 +355,7 @@ fn prepare_payload(
     Ok((temp, payload))
 }
 
-/// 跑载荷里的 `srf.exe`，把输出逐行转给日志。成功返回 Ok，否则带上退出码。
+/// 跑载荷里的 `srf.exe`，把输出逐行转给日志。成功返回 Ok，否则带上退出码和最后一条输出。
 fn run_srf(srf: &Path, args: &[&std::ffi::OsStr], log: &mut dyn FnMut(&str)) -> Result<(), String> {
     let out = Command::new(srf)
         .args(args)
@@ -365,17 +365,21 @@ fn run_srf(srf: &Path, args: &[&std::ffi::OsStr], log: &mut dyn FnMut(&str)) -> 
         .map_err(|e| format!("无法运行 srf.exe：{e}"))?;
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
+    let mut last_line = String::new();
     for line in stdout.lines().chain(stderr.lines()) {
         let line = line.trim_end();
         if !line.is_empty() {
             log(line);
+            last_line = line.to_string();
         }
     }
     if !out.status.success() {
-        return Err(format!(
-            "srf.exe 退出码 {}",
-            out.status.code().unwrap_or(-1)
-        ));
+        let code = out.status.code().unwrap_or(-1);
+        return Err(if last_line.is_empty() {
+            format!("srf.exe 退出码 {code}")
+        } else {
+            format!("srf.exe 退出码 {code}：{last_line}")
+        });
     }
     Ok(())
 }
@@ -2980,9 +2984,38 @@ fn start_job(st: &mut Ui, job: Job) {
     }
     let shared = st.shared.clone();
     let hwnd_raw = st.hwnd.0 as isize;
+    let log_path = job.install_dir.join("logs").join("setup.log");
+    let _ = fs::create_dir_all(
+        log_path
+            .parent()
+            .unwrap_or_else(|| std::path::Path::new(".")),
+    );
     std::thread::spawn(move || {
+        let mut log_file = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&log_path)
+            .ok();
+        let write_log = |log_file: &mut Option<fs::File>, line: &str| {
+            if let Some(f) = log_file.as_mut() {
+                use std::io::Write as _;
+                let _ = writeln!(f, "{line}");
+            }
+        };
+        write_log(
+            &mut log_file,
+            &format!(
+                "=== DLZ-SRF 安装向导 v{VERSION}（{}）===",
+                match op {
+                    Op::Install => "install",
+                    Op::Repair => "repair",
+                    Op::Uninstall => "uninstall",
+                }
+            ),
+        );
         let s_log = shared.clone();
         let s_prog = shared.clone();
+        let log_file_cell = std::cell::RefCell::new(log_file);
         let result = run_job(
             &job,
             &mut |line| {
@@ -2992,14 +3025,29 @@ fn start_job(st: &mut Ui, job: Job) {
                         g.lines.remove(0);
                     }
                 }
+                write_log(&mut log_file_cell.borrow_mut(), line);
             },
             &mut |p, status| {
                 if let Ok(mut g) = s_prog.lock() {
                     g.progress = p;
                     g.status = status.to_string();
                 }
+                write_log(&mut log_file_cell.borrow_mut(), status);
             },
         );
+        {
+            let mut lf = log_file_cell.borrow_mut();
+            match &result {
+                Ok(report) => {
+                    for (k, v) in &report.rows {
+                        write_log(&mut lf, &format!("{k}：{v}"));
+                    }
+                    write_log(&mut lf, &report.note);
+                    write_log(&mut lf, "结果：成功");
+                }
+                Err(err) => write_log(&mut lf, &format!("结果：失败：{err}")),
+            }
+        }
         if let Ok(mut g) = shared.lock() {
             g.progress = 1.0;
             g.status = if result.is_ok() {

@@ -113,7 +113,12 @@ pub fn stage(dict: &Path, dict_dir: &Path) -> Result<PathBuf> {
         // 上一版的引擎/托盘/面板还在跑时会锁住这个文件（os error 32）。
         // 先请它们退出，等映像释放再复制；copy_with_retry 兜住剩下的尾巴。
         stop_running();
-        copy_with_retry(&exe, &dst_exe).context("复制 srf.exe")?;
+        copy_with_retry(&exe, &dst_exe).with_context(|| {
+            format!(
+                "复制 srf.exe 到 {} 失败（可能有旧版 srf.exe 仍在运行，例如设置窗口、托盘或命令行 `srf sync`；请先退出后重试）",
+                dst_exe.display()
+            )
+        })?;
     }
 
     let src_dll = src_dir.join("srf_tip.dll");
