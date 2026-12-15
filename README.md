@@ -40,11 +40,23 @@
 | 候选窗 | GDI 版本可用；背景模糊已接（CPU 抓屏 + 三遍盒式模糊）|
 | 搜狗个人词库导入 | 未开始（容器头已识别，载荷是私有熵编码）|
 
-装到系统里：
+### 下载安装（推荐）
+
+到 GitHub Releases 下载：
+
+- `DLZ-SRF-Setup-v0.1.0.exe`：单文件图形安装向导，内嵌 `srf.exe`、TIP DLL、主词库和语言模型；
+  双击后在向导里选三个目录（或直接用默认值）点「开始安装」，会弹 UAC 提权注册。
+- `DLZ-SRF-v0.1.0-win-x64.zip`：便携包，解压后双击 `install.cmd` 走命令行向导。
+
+详细说明、默认目录、卸载与常见问题见 [`docs/INSTALL.md`](docs/INSTALL.md)。
+
+从源码构建并安装：
 
 ```powershell
 pwsh -File scripts/install.ps1     # 构建 + 复制 + 注册，弹 UAC
 pwsh -File scripts/uninstall.ps1   # 卸载
+pwsh -File scripts/package-release.ps1            # 打包单文件安装向导 + 便携 zip 到 dist\
+pwsh -File scripts/package-release.ps1 -Publish   # 再打 tag 并发布 GitHub Release（需 GITHUB_TOKEN）
 ```
 
 装完 `Win+Space` 选「DLZ-SRF 中文输入法」。第一次切过去引擎要读词库和语言模型，
@@ -94,7 +106,7 @@ crates/
   srf-sync/     仓库同步：DPAPI 令牌、三方合并、多 git 源 API（GitHub/Gitee/GitLab/Gitea，走 curl.exe）
   srf-ui/       候选窗、拼音条、托盘图标、设置窗、粘贴板面板（GDI）
   srf-tip/      TSF TIP：按键、组字编辑会话、中英文隔间、注册
-  srf-cli/      srf 命令行：导入词库、试打、引擎 serve/probe、安装
+  srf-cli/      srf 命令行：导入词库、试打、引擎 serve/probe、安装；srf-setup 图形安装向导
 data/
   fixtures/     搜狗 13.10.0.8469 安装目录与个人目录快照（不入库）
   lexicon-src/  rime-ice 词典原件（不入库，脚本拉取）
@@ -108,6 +120,8 @@ scripts/
   fetch-grammar.ps1   拉取 octagram 语言模型
   install.ps1         构建 + 安装 + 注册（提权）
   uninstall.ps1       撤注册 + 删文件
+  portable-install.ps1 便携包内 install.cmd 调用的命令行安装脚本
+  package-release.ps1 打包单文件安装向导 + 便携 zip，可选发布 GitHub Release
 ```
 
 ## 架构
