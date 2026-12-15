@@ -593,6 +593,37 @@ impl Engine {
                 merge_unique(&mut out, extra, limit);
             }
         }
+        // 通用混拼：每个音节都可以全拼或只打首字母，全拼不必集中在开头。
+        // `zmyangl` = z + m + yang + l → 怎么样了；`zmyang` 里的 `yang`
+        // 是完整音节，按旧索引（全拼前缀 + 首字母后缀）查不到。
+        if !lattice.complete
+            && out.len() < limit
+            && normalized.bytes().all(|b| b.is_ascii_lowercase())
+        {
+            let extra = self.mixed_candidates(&normalized, limit);
+            merge_unique(&mut out, extra, limit);
+            // 多打了尾巴上的首字母、或最后一个音节还没打完（上面没命中整串）：
+            // 退到最长的、能按通用混拼命中的前缀，作为段落候选。选中它只上屏
+            // 这一段，剩下的字母留在组字区里继续选。`zmyangl` → 怎么样了
+            // 之后接「怎么样」（消费 `zmyang`，尾巴 `l` 继续组字）。
+            if out.len() < limit {
+                for cut in (2..n).rev() {
+                    if !normalized.is_char_boundary(cut) {
+                        continue;
+                    }
+                    let head = &normalized[..cut];
+                    let mut extra = self.mixed_candidates(head, limit);
+                    if extra.is_empty() {
+                        continue;
+                    }
+                    for cand in &mut extra {
+                        cand.consumed = cut;
+                    }
+                    merge_unique(&mut out, extra, limit);
+                    break;
+                }
+            }
+        }
         if out.is_empty() && !lattice.complete && !lattice.separator_beyond_prefix() {
             // 尾部音节还没打完（`nih`、`chongx`）：候选退到最长完整前缀。
             // 搜狗就是这个行为——候选跟着打全的部分走，组字里仍显示整串拼音。
@@ -790,6 +821,118 @@ impl Engine {
                 (score, id)
             })
             .collect();
+        scored.sort_by(|a, b| b.0.total_cmp(&a.0));
+        scored.truncate(limit);
+        scored
+            .into_iter()
+            .map(|(score, id)| {
+                let w = self.lexicon.word(id);
+                Candidate {
+                    text: w.text.clone(),
+                    score,
+                    kind: if w.user {
+                        CandidateKind::User
+                    } else {
+                        CandidateKind::Phrase
+                    },
+                    consumed: input.len(),
+                }
+            })
+            .collect()
+    }
+
+    /// 通用混拼查询：输入里的每个音节可以是完整音节，也可以只打首字母，
+    /// 完整音节可以出现在任意位置（`zmyangl` = z + m + yang + l）。
+    ///
+    /// 先枚举输入所有可能的「音节/首字母」切分；每段首字母拼起来就是简拼键，
+    /// 直接查 `by_initials`，再拿切分模式逐音节过滤（单字母段只比首字母，
+    /// 多字母段要求是同一音节等价类）。这样一个两字词到八字词的混拼都能命中，
+    /// 不用给词库建 2^音节数 张索引。
+    fn mixed_candidates(&self, input: &str, limit: usize) -> Vec<Candidate> {
+        const MAX_TOKENS: usize = 8;
+        const MAX_NODES: usize = 4096;
+        if !(2..=40).contains(&input.len()) || !input.bytes().all(|b| b.is_ascii_lowercase()) {
+            return Vec::new();
+        }
+        let n = input.len();
+        let mut seen_ids = std::collections::HashSet::new();
+        let mut scored: Vec<(f32, u32)> = Vec::new();
+        let ln_total = self.lexicon.ln_total_weight();
+        // 栈里放的是「当前切到哪 + 已切出的片段（起始..结束）」
+        let mut stack: Vec<(usize, Vec<(usize, usize)>, String)> =
+            vec![(0, Vec::new(), String::new())];
+        let mut nodes = 0usize;
+        while let Some((pos, tokens, key)) = stack.pop() {
+            nodes += 1;
+            if nodes > MAX_NODES {
+                break;
+            }
+            if pos == n {
+                if tokens.len() < 2 {
+                    continue;
+                }
+                for &id in self.lexicon.by_initials(&key) {
+                    if !seen_ids.insert(id) {
+                        continue;
+                    }
+                    let w = self.lexicon.word(id);
+                    if w.syls.len() != tokens.len() {
+                        continue;
+                    }
+                    let mut ok = true;
+                    for (&(a, b), &syl) in tokens.iter().zip(&w.syls) {
+                        let tok = &input[a..b];
+                        let name = self.table.name(syl);
+                        if tok.len() == 1 {
+                            if !name.starts_with(tok) {
+                                ok = false;
+                                break;
+                            }
+                        } else if !self.table.variants(tok).contains(&syl) {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    if !ok {
+                        continue;
+                    }
+                    let score = ln_prob(w.weight, ln_total)
+                        + self.learning.boost(&w.text)
+                        + w.syls.len() as f32 * ABBREV_PENALTY;
+                    scored.push((score, id));
+                }
+                continue;
+            }
+            if tokens.len() >= MAX_TOKENS {
+                continue;
+            }
+            let max_len = 6.min(n - pos);
+            // 完整音节优先：这个位置能切出多字母音节（`zheg` 的 `zhe`）时，
+            // 不把它拆成首字母串（`z h e g` 会命中「找活儿干」这种无关四字词）。
+            let mut syllables: Vec<usize> = Vec::new();
+            for len in 2..=max_len {
+                if !self.table.variants(&input[pos..pos + len]).is_empty() {
+                    syllables.push(len);
+                }
+            }
+            if syllables.is_empty() {
+                // 选项一：这个字母单独成段，当首字母用
+                let mut next_tokens = tokens.clone();
+                next_tokens.push((pos, pos + 1));
+                let mut next_key = key.clone();
+                next_key.push(input.as_bytes()[pos] as char);
+                stack.push((pos + 1, next_tokens, next_key));
+            }
+            // 选项二：从这个位置起切出一个完整音节
+            for len in syllables {
+                let slice = &input[pos..pos + len];
+                let mut next_tokens = tokens.clone();
+                next_tokens.push((pos, pos + len));
+                let mut next_key = key.clone();
+                next_key.push(slice.as_bytes()[0] as char);
+                stack.push((pos + len, next_tokens, next_key));
+            }
+        }
         scored.sort_by(|a, b| b.0.total_cmp(&a.0));
         scored.truncate(limit);
         scored
@@ -1425,6 +1568,45 @@ mod tests {
                 "`{input}` 的首选应是「{want}」: {c:?}"
             );
         }
+    }
+
+    #[test]
+    fn mixed_input_with_full_syllable_in_the_middle() {
+        // `zmyangl` = z + m + yang + l：完整音节不在开头，旧的
+        // 「全拼前缀 + 首字母后缀」索引查不到，要靠通用混拼。
+        let table = SyllableTable::new(&[]);
+        let mut lex = Lexicon::new();
+        lex.insert("怎么样了", &["zen", "me", "yang", "le"], 33_965.0, &table);
+        lex.insert("怎么样", &["zen", "me", "yang"], 394_185.0, &table);
+        lex.insert("这么样", &["zhe", "me", "yang"], 9_915.0, &table);
+        lex.insert("女孩", &["nv", "hai"], 500_000.0, &table);
+        let eng = Engine::new(
+            table,
+            lex,
+            Bigram::new(),
+            Learning::new(),
+            EngineConfig::default(),
+        );
+
+        let c = eng.candidates("zmyangl", 9);
+        let texts: Vec<&str> = c.iter().map(|x| x.text.as_str()).collect();
+        assert_eq!(c[0].text, "怎么样了", "{texts:?}");
+        assert_eq!(c[0].consumed, 7, "整串输入应全部消费: {c:?}");
+        // `zmyang` 能整串命中「怎么样」；输入末尾多出的 `l` 让它作为
+        // 段落候选出现，选中后 `l` 留在组字区继续选
+        let zmy = c
+            .iter()
+            .find(|x| x.text == "怎么样")
+            .unwrap_or_else(|| panic!("应给出段落候选「怎么样」: {texts:?}"));
+        assert_eq!(zmy.consumed, 6, "{c:?}");
+        assert!(texts.contains(&"这么样"), "{texts:?}");
+
+        // 不带尾巴的 `zmyang` 直接命中「怎么样」，且 `zmy` 仍按简拼走
+        let c2 = eng.candidates("zmyang", 9);
+        assert_eq!(c2[0].text, "怎么样", "{c2:?}");
+        assert_eq!(c2[0].consumed, 6);
+        let c3 = eng.candidates("nh", 9);
+        assert_eq!(c3[0].text, "女孩", "{c3:?}");
     }
 
     #[test]
