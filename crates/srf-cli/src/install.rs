@@ -21,7 +21,8 @@ use windows::Win32::UI::Shell::{IsUserAnAdmin, ShellExecuteW};
 use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
 use windows::core::{PCWSTR, w};
 
-/// `%LOCALAPPDATA%\DLZ-SRF`：程序、日志固定在这里，配置与词库可另选位置。
+/// 安装根目录：默认 `%LOCALAPPDATA%\DLZ-SRF`，安装时可选别的位置（记在指针里）。
+/// 程序、配置、词库、用户数据与日志都相对它派生。
 pub fn install_dir() -> PathBuf {
     Settings::root_dir()
 }

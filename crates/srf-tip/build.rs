@@ -44,6 +44,7 @@ fn main() {
     let ico = assets.join("icon.ico");
     println!("cargo:rerun-if-changed={}", ico.display());
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-env-changed=RC");
 
     // 只给 MSVC 目标嵌资源；其他工具链没有 rc.exe 和 link.exe 这套约定
     if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() != Ok("msvc") {

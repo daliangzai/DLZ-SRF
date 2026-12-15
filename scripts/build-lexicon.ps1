@@ -53,7 +53,7 @@ if (-not (Test-Path $cargo)) { $cargo = 'cargo' }
 
 Push-Location $root
 try {
-    & $cargo run -q -p srf-cli --release -- dict import `
+    & $cargo run -q -p srf-cli --bin srf --release -- dict import `
         (Join-Path $src 'base.dict.yaml') `
         (Join-Path $src '8105.dict.yaml') `
         (Join-Path $src 'others.dict.yaml') `

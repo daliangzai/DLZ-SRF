@@ -67,6 +67,7 @@ pub struct Palette {
     pub switch_off: Rgb,
     pub track: Rgb,
     pub danger: Rgb,
+    pub danger_hover: Rgb,
     pub preview_border: Rgb,
     /// 内容区背景上那条很淡的分隔（标题栏下缘、导航右边）。
     pub hover: Rgb,
@@ -97,6 +98,7 @@ impl Palette {
             switch_off: Rgb(0, 0, 0).mix(card, 0.30),
             track: Rgb(0, 0, 0).mix(card, 0.06),
             danger: Rgb(196, 43, 28),
+            danger_hover: Rgb(196, 43, 28),
             preview_border: Rgb(0, 0, 0).mix(card, 0.11),
             hover: Rgb(0, 0, 0).mix(card, 0.037),
             press: Rgb(0, 0, 0).mix(card, 0.06),
@@ -126,6 +128,7 @@ impl Palette {
             switch_off: Rgb(255, 255, 255).mix(card, 0.35),
             track: Rgb(255, 255, 255).mix(card, 0.07),
             danger: Rgb(196, 43, 28),
+            danger_hover: Rgb(225, 65, 48),
             preview_border: Rgb(255, 255, 255).mix(card, 0.15),
             hover: Rgb(255, 255, 255).mix(card, 0.05),
             press: Rgb(255, 255, 255).mix(card, 0.08),

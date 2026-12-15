@@ -718,46 +718,82 @@ pub enum ConfigError {
     Serialize(#[from] toml::ser::Error),
 }
 
-/// 指针文件：记录配置文件被搬到了哪个目录。固定放在安装根目录下，
-/// 这样配置本身换地方之后，所有进程仍然能靠它找到配置文件。
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// 指针文件：固定放在 `%LOCALAPPDATA%\DLZ-SRF\paths.toml`。
+///
+/// 记录两件事：安装根目录（用户把输入法装到了别的盘）和配置文件被搬到了哪个目录。
+/// 固定位置不变，所有进程（设置窗、TIP、引擎、向导）都靠它找到真正的安装根。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct ConfigPointer {
-    config_dir: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    config_dir: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    install_dir: Option<PathBuf>,
+}
+
+fn non_empty(p: Option<PathBuf>) -> Option<PathBuf> {
+    p.filter(|d| !d.as_os_str().is_empty())
 }
 
 impl Settings {
-    /// 安装根目录：`%LOCALAPPDATA%\DLZ-SRF`。程序、默认词库位置、日志都在这里，
-    /// 不随配置文件搬家而改变。
-    pub fn root_dir() -> PathBuf {
+    /// 默认安装根目录：`%LOCALAPPDATA%\DLZ-SRF`。
+    pub fn default_root_dir() -> PathBuf {
         dirs::data_local_dir()
             .unwrap_or_else(|| PathBuf::from("."))
             .join("DLZ-SRF")
     }
 
-    /// 配置文件位置指针：`<安装根>\paths.toml`。
-    fn pointer_path() -> PathBuf {
-        Self::root_dir().join("paths.toml")
+    /// 安装根目录：程序、配置、词库、用户数据与日志都放在它下面。
+    ///
+    /// 默认是 `%LOCALAPPDATA%\DLZ-SRF`；安装时选了别的目录则记录在固定位置的
+    /// `paths.toml` 里。环境变量 `SRF_ROOT` 直接指定安装根，优先级最高（测试用）。
+    pub fn root_dir() -> PathBuf {
+        if let Some(p) = std::env::var_os("SRF_ROOT")
+            && !p.is_empty()
+        {
+            return PathBuf::from(p);
+        }
+        let default = Self::default_root_dir();
+        if let Some(ptr) = Self::read_pointer_struct(&Self::pointer_path())
+            && let Some(dir) = non_empty(ptr.install_dir)
+        {
+            return dir;
+        }
+        default
+    }
+
+    /// 安装根目录指针的位置：`%LOCALAPPDATA%\DLZ-SRF\paths.toml`。
+    /// 环境变量 `SRF_ROOT` 指定隔离安装根时，指针也落在隔离目录里。
+    pub fn pointer_path() -> PathBuf {
+        if let Some(p) = std::env::var_os("SRF_ROOT")
+            && !p.is_empty()
+        {
+            return PathBuf::from(p).join("paths.toml");
+        }
+        Self::default_root_dir().join("paths.toml")
+    }
+
+    fn read_pointer_struct(path: &Path) -> Option<ConfigPointer> {
+        let text = std::fs::read_to_string(path).ok()?;
+        toml::from_str(&text).ok()
     }
 
     fn read_pointer(path: &Path) -> Option<PathBuf> {
-        let text = std::fs::read_to_string(path).ok()?;
-        let ptr: ConfigPointer = toml::from_str(&text).ok()?;
-        let dir = ptr.config_dir;
-        if dir.as_os_str().is_empty() {
-            None
-        } else {
-            Some(dir)
-        }
+        non_empty(Self::read_pointer_struct(path)?.config_dir)
     }
 
-    fn write_pointer_at(pointer: &Path, root: &Path, target_dir: &Path) -> Result<(), ConfigError> {
-        if let Some(parent) = pointer.parent() {
-            std::fs::create_dir_all(parent).map_err(|source| ConfigError::Write {
-                path: parent.to_path_buf(),
-                source,
-            })?;
-        }
-        if same_dir(target_dir, root) {
+    fn write_pointer_at(
+        pointer: &Path,
+        install_dir: &Path,
+        target_dir: &Path,
+    ) -> Result<(), ConfigError> {
+        let default_root = Self::default_root_dir();
+        let is_default_install = same_dir(install_dir, &default_root);
+        let config_custom = !same_dir(target_dir, install_dir);
+        let ptr = ConfigPointer {
+            config_dir: config_custom.then(|| target_dir.to_path_buf()),
+            install_dir: (!is_default_install).then(|| install_dir.to_path_buf()),
+        };
+        if ptr.config_dir.is_none() && ptr.install_dir.is_none() {
             match std::fs::remove_file(pointer) {
                 Ok(()) => {}
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -770,9 +806,13 @@ impl Settings {
             }
             return Ok(());
         }
-        let body = toml::to_string_pretty(&ConfigPointer {
-            config_dir: target_dir.to_path_buf(),
-        })?;
+        if let Some(parent) = pointer.parent() {
+            std::fs::create_dir_all(parent).map_err(|source| ConfigError::Write {
+                path: parent.to_path_buf(),
+                source,
+            })?;
+        }
+        let body = toml::to_string_pretty(&ptr)?;
         let tmp = tmp_sibling(pointer);
         std::fs::write(&tmp, body).map_err(|source| ConfigError::Write {
             path: tmp.clone(),
@@ -782,6 +822,26 @@ impl Settings {
             path: pointer.to_path_buf(),
             source,
         })
+    }
+
+    /// 设置安装根目录（安装向导 / `srf install --install-dir` 调用）。
+    ///
+    /// 写入固定位置的指针；配置回到新安装根下的 `config.toml`。设回默认目录时删除指针。
+    pub fn set_install_root(root: &Path) -> Result<(), ConfigError> {
+        let root = if root.is_absolute() {
+            root.to_path_buf()
+        } else {
+            std::env::current_dir()
+                .unwrap_or_else(|_| PathBuf::from("."))
+                .join(root)
+        };
+        let pointer = Self::pointer_path();
+        // 先确保新安装根可写，再落指针。
+        std::fs::create_dir_all(&root).map_err(|source| ConfigError::Write {
+            path: root.clone(),
+            source,
+        })?;
+        Self::write_pointer_at(&pointer, &root, &root)
     }
 
     /// 默认配置路径：`%LOCALAPPDATA%\DLZ-SRF\config.toml`；如果用户把配置搬到了
@@ -1218,20 +1278,24 @@ mod tests {
         std::fs::create_dir_all(&root).unwrap();
         let pointer = root.join("paths.toml");
         let target_dir = root.join("custom-cfg");
-        let mut s = Settings::default();
-        s.engine.page_size = 7;
 
         // 目标就是安装根：删掉指针，回到默认位置
-        s.save(&root.join("config.toml")).unwrap();
-        Settings::write_pointer_at(&pointer, &root, &root).unwrap();
+        // 只验证指针文件，不在真实的默认安装根下写任何东西。
+        let default_root = Settings::default_root_dir();
+        Settings::write_pointer_at(&pointer, &default_root, &default_root).unwrap();
         assert!(!pointer.exists());
 
         // 搬到别的目录：写配置 + 写指针，从指针能读回同一个目录
-        s.save(&root.join("config.toml")).unwrap();
-        Settings::write_pointer_at(&pointer, &root, &target_dir).unwrap();
+        Settings::write_pointer_at(&pointer, &default_root, &target_dir).unwrap();
         assert!(pointer.exists());
         assert_eq!(Settings::read_pointer(&pointer).unwrap(), target_dir);
-        assert_eq!(same_dir(&target_dir, &root), false);
+        assert_eq!(same_dir(&target_dir, &default_root), false);
+
+        // 自定义安装根：指针记录 install_dir，配置默认跟安装根走
+        Settings::write_pointer_at(&pointer, &root, &root).unwrap();
+        let ptr = Settings::read_pointer_struct(&pointer).unwrap();
+        assert_eq!(ptr.install_dir, Some(root.clone()));
+        assert!(ptr.config_dir.is_none());
 
         // 指针写坏时退回默认路径，不崩
         std::fs::write(&pointer, "not = [toml").unwrap();

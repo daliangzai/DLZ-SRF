@@ -44,9 +44,10 @@
 
 到 GitHub Releases 下载：
 
-- `DLZ-SRF-Setup-v0.1.0.exe`：单文件图形安装向导，内嵌 `srf.exe`、TIP DLL、主词库和语言模型；
-  双击后在向导里选三个目录（或直接用默认值）点「开始安装」，会弹 UAC 提权注册。
-- `DLZ-SRF-v0.1.0-win-x64.zip`：便携包，解压后双击 `install.cmd` 走命令行向导。
+- `DLZ-SRF-Setup-v0.2.0.exe`：单文件图形安装向导，内嵌 `srf.exe`、TIP DLL、主词库和语言模型；
+  界面与设置窗口同源（自绘标题栏、左侧任务导航、卡片、深浅色切换），支持安装、修复与卸载，
+  双击后在向导里选一个安装目录（默认 `%LOCALAPPDATA%\DLZ-SRF`）点「开始安装」，会弹 UAC 提权注册。
+- `DLZ-SRF-v0.2.0-win-x64.zip`：便携包，解压后双击 `install.cmd` 走命令行向导。
 
 详细说明、默认目录、卸载与常见问题见 [`docs/INSTALL.md`](docs/INSTALL.md)。
 

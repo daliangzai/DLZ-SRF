@@ -10,11 +10,12 @@
 use windows::Win32::Foundation::{POINT, RECT, SIZE};
 use windows::Win32::Graphics::Gdi::HDC;
 use windows::Win32::Graphics::Gdi::{
-    BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreatePen, CreateRoundRectRgn,
-    CreateSolidBrush, DeleteDC, DeleteObject, Ellipse, ExtSelectClipRgn, GetTextExtentPoint32W,
-    GetTextMetricsW, HFONT, HGDIOBJ, IntersectClipRect, LineTo, MoveToEx, PS_SOLID, RGN_AND,
-    ReleaseDC, RestoreDC, RoundRect, SRCCOPY, SaveDC, SelectObject, SetBkMode, SetTextColor,
-    TEXTMETRICW, TRANSPARENT, TextOutW,
+    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC,
+    CreateDIBSection, CreatePen, CreateRoundRectRgn, CreateSolidBrush, DIB_RGB_COLORS, DeleteDC,
+    DeleteObject, Ellipse, ExtSelectClipRgn, GetTextExtentPoint32W, GetTextMetricsW, HFONT,
+    HGDIOBJ, IntersectClipRect, LineTo, MoveToEx, PS_SOLID, RGN_AND, ReleaseDC, RestoreDC,
+    RoundRect, SRCCOPY, SaveDC, SelectObject, SetBkMode, SetTextColor, TEXTMETRICW, TRANSPARENT,
+    TextOutW,
 };
 use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
 
@@ -1464,7 +1465,27 @@ unsafe fn paint_into(hdc: HDC, st: &WindowState, l: &Layout) {
     };
 
     let mem = unsafe { CreateCompatibleDC(Some(hdc)) };
-    let bmp = unsafe { CreateCompatibleBitmap(hdc, w, h) };
+    // ClearType 的亚像素抗锯齿只在支持它的设备表面上生效。以前这里用
+    // `CreateCompatibleBitmap(hdc, ...)` 建的是设备相关位图（DDB），GDI 在 DDB 上
+    // 会悄悄退回成黑白/灰度抗锯齿，文字边缘就出现了明显的锯齿和毛边。
+    // 换成 32 位 top-down DIB section：它和屏幕表面同格式，GDI 才会真正走 ClearType。
+    // 万一创建失败（极老驱动/内存不足）再退回旧路径，至少界面还能画出来。
+    let mut info = BITMAPINFO::default();
+    info.bmiHeader = BITMAPINFOHEADER {
+        biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+        biWidth: w,
+        biHeight: -h,
+        biPlanes: 1,
+        biBitCount: 32,
+        biCompression: BI_RGB.0 as u32,
+        ..Default::default()
+    };
+    let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
+    let dib = unsafe { CreateDIBSection(Some(hdc), &info, DIB_RGB_COLORS, &mut bits, None, 0) };
+    let bmp = match dib {
+        Ok(bmp) => bmp,
+        Err(_) => unsafe { CreateCompatibleBitmap(hdc, w, h) },
+    };
     let old_bmp = unsafe { SelectObject(mem, HGDIOBJ(bmp.0)) };
 
     let pal = st.palette();

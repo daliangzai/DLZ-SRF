@@ -1,4 +1,4 @@
-# DLZ-SRF 安装说明（v0.1.0）
+# DLZ-SRF 安装说明（v0.2.0）
 
 DLZ-SRF 是一个自用的 Windows TSF 中文输入法：`srf_tip.dll` 作为 TSF 文本服务注册到系统，
 `srf.exe` 提供词库引擎、设置窗口、托盘图标与粘贴板面板。发布包已经内置主词库
@@ -8,23 +8,33 @@ DLZ-SRF 是一个自用的 Windows TSF 中文输入法：`srf_tip.dll` 作为 TS
 
 | 方式 | 文件 | 说明 |
 | --- | --- | --- |
-| 图形向导（推荐） | `DLZ-SRF-Setup-v0.1.0.exe` | 单文件，内嵌全部组件。双击后弹出 UAC，确认后按向导选择三个目录，点「开始安装」。 |
-| 便携包 / 命令行向导 | `DLZ-SRF-v0.1.0-win-x64.zip` | 解压后双击 `install.cmd`，在命令行里逐个确认三个目录（直接回车用默认值）。 |
+| 图形向导（推荐） | `DLZ-SRF-Setup-v0.2.0.exe` | 单文件，内嵌全部组件。双击后弹出 UAC，确认后进入向导，左侧可切换「安装 / 修复 / 卸载」，选好安装目录后点「开始安装」。界面与设置窗口一致，支持深浅色切换与高 DPI。 |
+| 便携包 / 命令行向导 | `DLZ-SRF-v0.2.0-win-x64.zip` | 解压后双击 `install.cmd`，在命令行里确认安装目录（直接回车用默认值）。 |
 
 系统要求：Windows 10 1809 及以上或 Windows 11，64 位。安装与注册需要管理员权限
 （会写 `HKLM` 的 TSF 注册项）；图形向导自己请求提权，便携包脚本会弹 UAC。
 
-## 安装时会问的三个位置
+## 安装目录与相对路径
 
-安装时程序文件固定装到 `%LOCALAPPDATA%\DLZ-SRF\bin`，下面三个位置可以在向导里修改：
+安装时只指定一个**安装目录**，默认 `%LOCALAPPDATA%\DLZ-SRF`；程序与数据都按相对路径放在它下面：
 
-| 位置 | 默认值 | 内容 |
-| --- | --- | --- |
-| 配置文件目录 | `%LOCALAPPDATA%\DLZ-SRF` | `config.toml`；改到别处后由安装根目录的 `paths.toml` 指针定位 |
-| 主词库目录 | `%LOCALAPPDATA%\DLZ-SRF\data` | `lexicon.txt`（约 25 MB）与 `grammar.gram`（约 39 MB） |
-| 用户词库目录 | `%LOCALAPPDATA%\DLZ-SRF\user` | `words.txt`、`learning.txt`、`stats.tsv`、自定义短语、导入词库（建议纳入备份） |
+| 相对路径 | 内容 |
+| --- | --- |
+| `bin\` | `srf.exe` 与带指纹的 TIP DLL |
+| `config.toml` | 配置文件 |
+| `data\` | 主词库 `lexicon.txt`（约 25 MB）与语言模型 `grammar.gram`（约 39 MB） |
+| `user\` | 用户词库：`words.txt`、`learning.txt`、`stats.tsv`、自定义短语、导入词库（建议纳入备份） |
+| `logs\` | `setup.log`、`tip.log` 等运行日志 |
 
-重复安装或升级会保留已有的配置和用户词库；目录换了位置时安装程序会把旧用户数据复制过去。
+安装到别的目录时，安装程序会在固定位置 `%LOCALAPPDATA%\DLZ-SRF\paths.toml` 记录安装根，所有进程（引擎、TIP、设置窗）都靠它找到安装位置。重复安装或升级会保留已有的配置和用户词库；换目录时安装程序会把旧用户数据复制过去。
+
+## 修复与卸载
+
+图形向导左侧导航里有三个任务，已安装时会显示版本与注册状态：
+
+- **安装**：指定安装目录后复制程序、词库并注册输入法。已安装时会提示就地升级，配置与用户词库保持不变。
+- **修复**：重新复制 `srf.exe`、TIP DLL 与词库并重新注册输入法，修复损坏或被误删的文件；配置、用户词库与学习记录保留，正在运行的引擎会先退出并在修复后重新启动。
+- **卸载**：退出引擎、托盘与设置窗口，撤销 TSF/COM 注册与开机自启，删除程序文件和已复制的词库。默认保留配置与用户词库（开关「保留配置文件与用户词库」可关闭，关闭后连同自造词、学习记录、统计与导入词库一并删除，不可恢复）。
 
 ## 装完之后
 
@@ -43,6 +53,18 @@ DLZ-SRF 是一个自用的 Windows TSF 中文输入法：`srf_tip.dll` 作为 TS
 # 卸载：注销 TIP 并删除程序与词库，配置和用户词库保留
 & "$env:LOCALAPPDATA\DLZ-SRF\bin\srf.exe" uninstall
 ```
+
+无界面安装向导（验收与自动化用，日志写到 `%LOCALAPPDATA%\DLZ-SRF\logs\setup.log`）：
+
+```powershell
+# 只复制文件、不注册，不需要管理员权限
+.\DLZ-SRF-Setup-v0.2.0.exe --silent --stage-only --install-dir D:\SRF
+# 无界面修复 / 卸载（卸载加 --delete-data 才删除配置与用户词库）
+.\DLZ-SRF-Setup-v0.2.0.exe --silent --repair
+.\DLZ-SRF-Setup-v0.2.0.exe --silent --uninstall
+```
+
+旧的 `--config-dir` / `--dict-dir` / `--user-dir` 参数仍可单独覆盖派生目录（兼容已有脚本）。
 
 卸载后重新登录或重启，语言栏里的输入法才会消失。
 

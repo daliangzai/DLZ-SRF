@@ -110,14 +110,17 @@ enum Command {
         /// 只复制文件，不注册
         #[arg(long)]
         stage_only: bool,
-        /// 配置文件存放目录（省略时在交互向导里询问）
+        /// 安装目录：程序装在 <目录>\bin，配置、词库与用户数据都在它下面
         #[arg(long)]
+        install_dir: Option<PathBuf>,
+        /// 兼容旧参数：单独指定配置文件目录（省略时用 <安装目录>）
+        #[arg(long, hide = true)]
         config_dir: Option<PathBuf>,
-        /// 主词库目录（lexicon.txt 与 grammar.gram）
-        #[arg(long)]
+        /// 兼容旧参数：单独指定主词库目录（省略时用 <安装目录>\data）
+        #[arg(long, hide = true)]
         dict_dir: Option<PathBuf>,
-        /// 用户词库目录（自造词、学习记录、统计）
-        #[arg(long)]
+        /// 兼容旧参数：单独指定用户词库目录（省略时用 <安装目录>\user）
+        #[arg(long, hide = true)]
         user_dir: Option<PathBuf>,
         /// 不询问，直接用参数与默认位置安装
         #[arg(long)]
@@ -473,11 +476,20 @@ fn main() -> Result<()> {
         Command::Install {
             dict,
             stage_only,
+            install_dir,
             config_dir,
             dict_dir,
             user_dir,
             yes,
-        } => install(&dict, stage_only, config_dir, dict_dir, user_dir, yes),
+        } => install(
+            &dict,
+            stage_only,
+            install_dir,
+            config_dir,
+            dict_dir,
+            user_dir,
+            yes,
+        ),
         Command::Uninstall { keep_files } => uninstall(keep_files),
         Command::Status => install::status(),
         Command::Settings => settings(),
@@ -971,6 +983,7 @@ fn hide_console() {
 fn install(
     dict: &Path,
     stage_only: bool,
+    install_dir: Option<PathBuf>,
     config_dir: Option<PathBuf>,
     dict_dir: Option<PathBuf>,
     user_dir: Option<PathBuf>,
@@ -978,33 +991,27 @@ fn install(
 ) -> Result<()> {
     use std::io::IsTerminal;
 
-    let mut settings = Settings::load_or_create(&Settings::default_path()).unwrap_or_default();
-    // 交互向导：只在终端里、没加 --yes 时询问三个位置；回车接受括号里的默认值
+    // 现有配置（还没装过就只用内存默认值，避免在旧目录留下空配置）。
+    let old_config = Settings::default_path();
+    let mut settings = if old_config.is_file() {
+        Settings::load_or_create(&old_config).unwrap_or_default()
+    } else {
+        Settings::default()
+    };
+    // 交互向导：只在终端里、没加 --yes 时询问安装目录；回车接受括号里的默认值
     let interactive = !yes && std::io::stdin().is_terminal();
-    let default_cfg = Settings::config_dir();
-    let default_dict = settings.dict.dir.clone();
-    let default_user = settings.dict.user_dir.clone();
-    let cfg_dir = choose_dir(
+    let default_root = Settings::root_dir();
+    let root = choose_dir(
         interactive,
-        config_dir,
-        "配置文件存放目录",
-        &default_cfg,
-        "config.toml 会写在这里（小文件，可放同步盘）",
+        install_dir,
+        "安装目录",
+        &default_root,
+        "程序装在 bin\\ 下，配置、主词库与用户词库也默认放在这个目录里（config.toml、data\\、user\\）",
     );
-    let dict_dir = choose_dir(
-        interactive,
-        dict_dir,
-        "主词库目录",
-        &default_dict,
-        "存放 lexicon.txt 与 grammar.gram（约 60 MB）",
-    );
-    let user_dir = choose_dir(
-        interactive,
-        user_dir,
-        "用户词库目录",
-        &default_user,
-        "存放自造词、学习记录与统计（建议备份）",
-    );
+    // 其余路径都相对安装目录推导；旧参数显式给出时仍可单独覆盖。
+    let cfg_dir = config_dir.map(absolute).unwrap_or_else(|| root.clone());
+    let dict_dir = dict_dir.map(absolute).unwrap_or_else(|| root.join("data"));
+    let user_dir = user_dir.map(absolute).unwrap_or_else(|| root.join("user"));
 
     // 用户词库换位置时，旧目录里已有的文件一并复制过去
     let old_user = settings.dict.user_dir.clone();
@@ -1031,6 +1038,9 @@ fn install(
     }
     settings.dict.dir = dict_dir.clone();
     settings.dict.user_dir = user_dir.clone();
+    // 先记下安装根，后续程序文件、日志与 TSF 进程都按它定位
+    Settings::set_install_root(&root)
+        .with_context(|| format!("记录安装目录失败（{}）", root.display()))?;
     let config_path = settings
         .save_config_in(&cfg_dir)
         .with_context(|| format!("写配置失败（{}）", cfg_dir.display()))?;
@@ -1038,6 +1048,7 @@ fn install(
     let dll = install::stage(dict, &dict_dir)?;
     if stage_only {
         println!("只复制了文件（{}），未注册", dll.display());
+        println!("安装目录：{}", root.display());
         println!("配置文件：{}", config_path.display());
         return Ok(());
     }
@@ -1045,6 +1056,7 @@ fn install(
     println!();
     println!("已安装。按 Win+Space（或点任务栏输入法图标）选「DLZ-SRF 中文输入法」。");
     println!("第一次切过去时引擎要读词库，约 1 秒后开始出候选。");
+    println!("安装目录：{}", root.display());
     println!("配置文件：{}", config_path.display());
     println!("主词库  ：{}", dict_dir.display());
     println!("用户词库：{}", user_dir.display());

@@ -8,8 +8,8 @@
 # -Publish 需要环境变量 GITHUB_TOKEN。
 #
 # 产物：
-#   dist\DLZ-SRF-Setup-v0.1.0.exe    单文件图形安装向导（内嵌 srf.exe、srf_tip.dll、词库、语言模型）
-#   dist\DLZ-SRF-v0.1.0-win-x64.zip  便携包（相同文件 + 安装说明 + 许可 + install.cmd）
+#   dist\DLZ-SRF-Setup-v<版本>.exe    单文件图形安装向导（内嵌 srf.exe、srf_tip.dll、词库、语言模型）
+#   dist\DLZ-SRF-v<版本>-win-x64.zip  便携包（相同文件 + 安装说明 + 许可 + install.cmd）
 #   dist\SHA256SUMS.txt
 
 [CmdletBinding()]

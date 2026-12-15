@@ -1,25 +1,26 @@
 # 构建并安装 DLZ-SRF
 
-把 TIP 的 DLL、引擎装到 `%LOCALAPPDATA%\DLZ-SRF`，词库与配置装到你指定的位置，再注册到系统。
+把 TIP 的 DLL、引擎、配置、词库与用户数据都装到你指定的安装目录（默认 `%LOCALAPPDATA%\DLZ-SRF`），其余路径相对它派生，再注册到系统。
 注册要写 HKLM 和 TSF 类别，必须提权：脚本会自己检查，需要时弹 UAC。
 
 ```powershell
 pwsh -File scripts/install.ps1
 ```
 
-安装时会进入命令行向导，依次询问三个位置（直接回车用方括号里的默认值）：
+安装时会进入命令行向导，只询问一个位置（直接回车用方括号里的默认值）：
 
-| 位置 | 默认值 | 内容 |
-| --- | --- | --- |
-| 配置文件目录 | `%LOCALAPPDATA%\DLZ-SRF` | `config.toml`；换位置后由安装根目录的 `paths.toml` 指针定位 |
-| 主词库目录 | `%LOCALAPPDATA%\DLZ-SRF\data` | `lexicon.txt` 与 `grammar.gram`（约 60 MB） |
-| 用户词库目录 | `%LOCALAPPDATA%\DLZ-SRF\user` | `words.txt`、`learning.txt`、`stats.tsv`（建议备份） |
+| 相对路径 | 内容 |
+| --- | --- |
+| `bin\` | `srf.exe` 与 TIP DLL |
+| `config.toml` | 配置文件 |
+| `data\` | `lexicon.txt` 与 `grammar.gram`（约 60 MB） |
+| `user\` | `words.txt`、`learning.txt`、`stats.tsv`（建议备份） |
 
-非交互安装可以直接传参数（`-Yes` 跳过敏捷向导；只传部分参数时其余项用默认值）：
+非交互安装可以直接传参数（`-Yes` 跳过敏捷向导；省略时用默认安装目录）：
 
 ```powershell
 pwsh -File scripts/install.ps1 -Yes
-pwsh -File scripts/install.ps1 -ConfigDir 'D:\SRF\config' -DictDir 'D:\SRF\dict' -UserDir 'D:\SRF\user' -Yes
+pwsh -File scripts/install.ps1 -InstallDir 'D:\SRF' -Yes
 ```
 
 只装已构建好的文件时加 `-SkipBuild`。装完按 `Win+Space` 选「DLZ-SRF 中文输入法」。
