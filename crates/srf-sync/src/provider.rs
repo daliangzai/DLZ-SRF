@@ -394,11 +394,13 @@ impl Client {
     fn load_files(
         &self,
         shas: BTreeMap<String, String>,
-        blob_path: impl Fn(&str) -> String,
+        blob_path: impl Fn(&str) -> String + Sync,
     ) -> Result<(BTreeMap<String, Vec<u8>>, BTreeMap<String, String>), SyncError> {
+        let items: Vec<(&String, &String)> = shas.iter().collect();
+        let results = parallel_map(&items, 6, |(_, sha)| self.blob(&blob_path(sha)));
         let mut files = BTreeMap::new();
-        for (rel, sha) in &shas {
-            files.insert(rel.clone(), self.blob(&blob_path(sha))?);
+        for ((rel, _), result) in items.into_iter().zip(results) {
+            files.insert(rel.clone(), result?);
         }
         Ok((files, shas))
     }
@@ -492,24 +494,39 @@ impl Client {
         changes: &[Change],
     ) -> Result<String, SyncError> {
         let repo_path = format!("/repos/{}", self.repo);
+        // 先把所有要新建的 blob 并发上传（每批最多 6 个），减少代理下逐个等待的时间。
+        let uploads: Vec<(usize, &[u8])> = changes
+            .iter()
+            .enumerate()
+            .filter_map(|(i, c)| c.content.as_deref().map(|b| (i, b)))
+            .collect();
+        let results = parallel_map(&uploads, 6, |(_, bytes)| {
+            let body = json!({
+                "content": b64::encode(bytes),
+                "encoding": "base64",
+            });
+            let v = self.expect(
+                "POST",
+                &format!("{repo_path}/git/blobs"),
+                Some(&body),
+                &[201, 200],
+            )?;
+            v.get("sha")
+                .and_then(|s| s.as_str())
+                .map(str::to_string)
+                .ok_or_else(|| SyncError::Message("创建 blob 后没有拿到 sha".into()))
+        });
+        let mut blob_shas: Vec<Option<String>> = vec![None; changes.len()];
+        for (item, result) in uploads.iter().zip(results) {
+            blob_shas[item.0] = Some(result?);
+        }
         let mut entries: Vec<Value> = Vec::new();
-        for change in changes {
+        for (i, change) in changes.iter().enumerate() {
             match &change.content {
-                Some(bytes) => {
-                    let body = json!({
-                        "content": b64::encode(bytes),
-                        "encoding": "base64",
-                    });
-                    let v = self.expect(
-                        "POST",
-                        &format!("{repo_path}/git/blobs"),
-                        Some(&body),
-                        &[201, 200],
-                    )?;
-                    let sha = v
-                        .get("sha")
-                        .and_then(|s| s.as_str())
-                        .ok_or_else(|| SyncError::Message("创建 blob 后没有拿到 sha".into()))?;
+                Some(_) => {
+                    let sha = blob_shas[i]
+                        .as_deref()
+                        .ok_or_else(|| SyncError::Message("缺少已上传 blob 的 sha".into()))?;
                     entries.push(json!({
                         "path": change.path,
                         "mode": "100644",
@@ -974,6 +991,44 @@ impl Client {
         commit_sha_from(&v)
             .ok_or_else(|| SyncError::Message("Gitea 创建提交后没有返回 commit sha".into()))
     }
+}
+
+/// 用固定数量的工作线程把 `items` 并发映射一遍，结果按原顺序返回。
+fn parallel_map<T, R, F>(items: &[T], workers: usize, f: F) -> Vec<Result<R, SyncError>>
+where
+    T: Sync,
+    R: Send,
+    F: Fn(&T) -> Result<R, SyncError> + Sync,
+{
+    let n = items.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    let workers = workers.max(1).min(n);
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let results: std::sync::Mutex<Vec<Option<Result<R, SyncError>>>> =
+        std::sync::Mutex::new((0..n).map(|_| None).collect());
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| {
+                loop {
+                    let i = next.fetch_add(1, Ordering::Relaxed);
+                    if i >= n {
+                        break;
+                    }
+                    let res = f(&items[i]);
+                    let mut guard = results.lock().unwrap();
+                    guard[i] = Some(res);
+                }
+            });
+        }
+    });
+    results
+        .into_inner()
+        .unwrap()
+        .into_iter()
+        .map(|r| r.unwrap_or_else(|| Err(SyncError::Message("并发任务未返回结果".into()))))
+        .collect()
 }
 
 /// 代理地址：优先用环境变量（curl 自己会读）；环境变量没配时读 Windows
