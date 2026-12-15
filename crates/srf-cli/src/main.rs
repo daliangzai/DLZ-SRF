@@ -147,7 +147,7 @@ enum Command {
         #[arg(long)]
         dir: Option<PathBuf>,
     },
-    /// 同步到自己的 GitHub 仓库：配置、用户词库、学习记录、统计与导入词库
+    /// 同步到自己的 git 仓库（GitHub / Gitee / GitLab / Gitea）：配置、用户词库、学习记录、统计与导入词库
     Sync {
         #[command(subcommand)]
         action: SyncAction,
@@ -247,11 +247,17 @@ enum PluginAction {
 enum SyncAction {
     /// 查看同步配置、本机令牌与上次同步结果（会联网校验令牌）
     Status,
-    /// 保存 GitHub 访问令牌（DPAPI 加密存本机），可同时设置仓库
+    /// 保存访问令牌（DPAPI 加密存本机），可同时设置服务商、API 地址与仓库
     Login {
-        /// Personal Access Token（也可用环境变量 GITHUB_TOKEN）
+        /// 访问令牌（也可用环境变量：GitHub 为 GITHUB_TOKEN，Gitee 为 GITEE_TOKEN，其余类推）
         #[arg(long)]
         token: Option<String>,
+        /// 服务商：github / gitee / gitlab / gitea（默认按当前配置）
+        #[arg(long, value_parser = ["github", "gitee", "gitlab", "gitea", "forgejo"])]
+        provider: Option<String>,
+        /// 自定义 API 根地址（自建 Gitea/GitLab 等），留空用服务商默认地址
+        #[arg(long)]
+        api_base: Option<String>,
         /// 仓库 owner/repo
         #[arg(long)]
         repo: Option<String>,
@@ -264,8 +270,14 @@ enum SyncAction {
     },
     /// 删除本机保存的访问令牌
     Logout,
-    /// 修改同步仓库、分支、设备名或启停
+    /// 修改同步服务商、API 地址、仓库、分支、设备名或启停
     Set {
+        /// 服务商：github / gitee / gitlab / gitea
+        #[arg(long, value_parser = ["github", "gitee", "gitlab", "gitea", "forgejo"])]
+        provider: Option<String>,
+        /// 自定义 API 根地址；传空字符串恢复默认地址
+        #[arg(long)]
+        api_base: Option<String>,
         /// 仓库 owner/repo
         #[arg(long)]
         repo: Option<String>,
@@ -334,7 +346,7 @@ enum DictAction {
     },
     /// 导入搜狗细胞词库（.scel）或「词 + 音节」文本，保存为可管理的独立词库
     ImportScel {
-        /// 一个或多个词库文件
+        /// 一个或多个词库文件或文件夹；文件夹会递归收集其中的 .scel / .txt / .dict / .kvd
         #[arg(required = true)]
         files: Vec<PathBuf>,
         /// 只看看会读到什么，不写词库
@@ -661,10 +673,15 @@ fn plugin_command(action: PluginAction) -> Result<()> {
     Ok(())
 }
 
-/// GitHub 仓库同步的命令行入口。网络请求走 `srf-sync`，这里只管读写配置与打印。
+/// git 仓库同步的命令行入口。网络请求走 `srf-sync`，这里只管读写配置与打印。
 fn sync_command(action: SyncAction) -> Result<()> {
     let path = Settings::default_path();
     let mut settings = Settings::load_or_create(&path).unwrap_or_default();
+    let parse_provider = |raw: &str| -> Result<srf_config::SyncProvider> {
+        srf_config::SyncProvider::parse(raw).ok_or_else(|| {
+            anyhow::anyhow!("不支持的同步服务商：{raw}（可选 github / gitee / gitlab / gitea）")
+        })
+    };
     match action {
         SyncAction::Status => {
             settings.sanitize();
@@ -674,6 +691,11 @@ fn sync_command(action: SyncAction) -> Result<()> {
                 "同步开关：{}（自动同步：{}）",
                 if settings.sync.enabled { "开" } else { "关" },
                 if settings.sync.auto { "开" } else { "关" }
+            );
+            emit!(
+                "服务商：{}（API：{}）",
+                status.provider.label(),
+                status.api_base
             );
             emit!(
                 "仓库：{}",
@@ -694,9 +716,9 @@ fn sync_command(action: SyncAction) -> Result<()> {
                 }
             );
             match srf_sync::token::load_token(&path) {
-                Ok(Some(token)) => match srf_sync::verify_token(&token) {
-                    Ok(login) => emit!("GitHub 账号：{login}"),
-                    Err(err) => emit!("GitHub 账号：校验失败（{err}）"),
+                Ok(Some(token)) => match srf_sync::verify_token(&token, &settings.sync) {
+                    Ok(login) => emit!("{} 账号：{login}", settings.sync.provider.label()),
+                    Err(err) => emit!("{} 账号：校验失败（{err}）", settings.sync.provider.label()),
                 },
                 Ok(None) => {}
                 Err(err) => emit!("读取令牌失败：{err}"),
@@ -720,31 +742,52 @@ fn sync_command(action: SyncAction) -> Result<()> {
         }
         SyncAction::Login {
             token,
+            provider,
+            api_base,
             repo,
             branch,
             enable,
         } => {
+            if let Some(p) = provider {
+                settings.sync.provider = parse_provider(&p)?;
+            }
+            // 令牌未给时按当前服务商的环境变量兜底。
+            let env_name = settings.sync.provider.token_env();
             let token = token
-                .or_else(|| std::env::var("GITHUB_TOKEN").ok())
+                .or_else(|| std::env::var(env_name).ok())
                 .map(|t| t.trim().to_string())
                 .filter(|t| !t.is_empty())
                 .ok_or_else(|| {
-                    anyhow::anyhow!("缺少访问令牌：加 --token，或设置 GITHUB_TOKEN 环境变量")
+                    anyhow::anyhow!("缺少访问令牌：加 --token，或设置 {env_name} 环境变量")
                 })?;
+            if let Some(base) = &api_base {
+                settings.sync.api_base = base.trim().trim_end_matches('/').to_string();
+            }
             if let Some(r) = &repo {
                 settings.sync.repo = srf_sync::validate_repo(r)?;
             }
             if let Some(b) = &branch {
                 settings.sync.branch = srf_sync::validate_branch(b)?;
             }
-            let login = srf_sync::verify_token(&token)?;
+            settings.sanitize();
+            // 先确认 API 地址合法，再联网校验令牌。
+            let _ = srf_sync::resolved_api_base(&settings.sync)?;
+            let login = srf_sync::verify_token(&token, &settings.sync)?;
             srf_sync::token::save_token(&path, &token)?;
             if enable {
                 settings.sync.enabled = true;
             }
             settings.sanitize();
             settings.save(&path)?;
-            emit!("已保存访问令牌：GitHub 账号 {login}（DPAPI 加密，仅本机当前用户可解密）");
+            emit!(
+                "已保存访问令牌：{} 账号 {login}（DPAPI 加密，仅本机当前用户可解密）",
+                settings.sync.provider.label()
+            );
+            emit!(
+                "服务商：{} · API：{}",
+                settings.sync.provider.label(),
+                srf_sync::resolved_api_base(&settings.sync)?
+            );
             if settings.sync.repo.is_empty() {
                 emit!("还没有设置仓库，继续运行：srf sync set --repo owner/repo");
             } else {
@@ -760,11 +803,19 @@ fn sync_command(action: SyncAction) -> Result<()> {
             emit!("已删除本机保存的访问令牌");
         }
         SyncAction::Set {
+            provider,
+            api_base,
             repo,
             branch,
             device,
             enabled,
         } => {
+            if let Some(p) = provider {
+                settings.sync.provider = parse_provider(&p)?;
+            }
+            if let Some(base) = api_base {
+                settings.sync.api_base = base.trim().trim_end_matches('/').to_string();
+            }
             if let Some(r) = repo {
                 settings.sync.repo = srf_sync::validate_repo(&r)?;
             }
@@ -780,9 +831,12 @@ fn sync_command(action: SyncAction) -> Result<()> {
                 settings.sync.enabled = on;
             }
             settings.sanitize();
+            let api = srf_sync::resolved_api_base(&settings.sync)?;
             settings.save(&path)?;
             emit!(
-                "已保存：仓库 {} · 分支 {} · 设备 {} · 同步{}",
+                "已保存：{} · API {} · 仓库 {} · 分支 {} · 设备 {} · 同步{}",
+                settings.sync.provider.label(),
+                api,
                 if settings.sync.repo.is_empty() {
                     "（未设置）"
                 } else {
@@ -1324,6 +1378,29 @@ fn dict_import_scel(files: &[PathBuf], dry_run: bool) -> Result<()> {
         &settings.engine.correction_pairs(),
     );
     let user_dir = settings.dict.user_dir.clone();
+    // 允许直接给文件夹：递归收集里面的词库文件批量导入
+    let mut expanded: Vec<PathBuf> = Vec::new();
+    for item in files {
+        if item.is_dir() {
+            match srf_engine::libraries::collect_import_files(item) {
+                Ok(list) if list.is_empty() => eprintln!(
+                    "{}：没有找到词库文件（支持 .scel / .txt / .dict / .kvd）",
+                    item.display()
+                ),
+                Ok(list) => {
+                    println!("{}：找到 {} 个词库文件", item.display(), list.len());
+                    expanded.extend(list);
+                }
+                Err(err) => eprintln!("{err}"),
+            }
+        } else {
+            expanded.push(item.clone());
+        }
+    }
+    let files = expanded.as_slice();
+    if files.is_empty() {
+        anyhow::bail!("没有可导入的词库文件");
+    }
     if dry_run {
         let mut resolved = 0usize;
         for file in files {

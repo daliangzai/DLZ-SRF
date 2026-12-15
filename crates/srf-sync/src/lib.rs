@@ -1,24 +1,23 @@
-//! GitHub 仓库同步：把配置、用户词库、学习记录、统计和自建导入词库存进
-//! 用户自己的一个仓库里，多台机器之间双向合并。
+//! Git 仓库同步：把配置、用户词库、学习记录、统计和自建导入词库存进
+//! 用户自己的一个仓库里（GitHub / Gitee / GitLab / Gitea），多台机器之间双向合并。
 //!
 //! 传输只靠系统自带的 `curl.exe`（和 `rime_ice.rs` 同一思路，不引 HTTP 库），
-//! 走 GitHub 的 Git Data API：一次同步最多一个提交，仓库里与输入法无关的文件
-//! 原样保留。访问令牌用 DPAPI 加密存本机，不写进 `config.toml` 也不进命令行参数。
+//! 每次同步最多一个提交，仓库里与输入法无关的文件原样保留。访问令牌用 DPAPI
+//! 加密存本机，不写进 `config.toml` 也不进命令行参数。
 //!
-//! 冲突处理见 `merge.rs`：按文件结构做三方合并，合并前把本机旧文件备份到
-//! `<user_dir>\sync-backup\<时间>\`。
+//! 各 git 源的细节在 `provider.rs`；冲突处理见 `merge.rs`：按文件结构做三方合并，
+//! 合并前把本机旧文件备份到 `<user_dir>\sync-backup\<时间>\`。
 
 pub mod b64;
 pub mod merge;
+mod provider;
 pub mod token;
 
+use provider::{Change, Client};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use srf_config::SyncProvider;
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 /// 单个导入词库文件参与同步的大小上限：超过的多半是原始大词库文件，
 /// 让它在各台机器上各自导入更好，免得每次同步都搬几 MB。
@@ -27,13 +26,11 @@ pub const MAX_DICT_FILE: u64 = 8 * 1024 * 1024;
 /// 同步资料根目录名（相对于 `user_dir`）。
 pub const BACKUP_DIR: &str = "sync-backup";
 
-static REQ_COUNTER: AtomicU64 = AtomicU64::new(0);
-
 #[derive(Debug, thiserror::Error)]
 pub enum SyncError {
     #[error("文件读写失败：{0}")]
     Io(#[from] std::io::Error),
-    #[error("还没有保存 GitHub 访问令牌：先运行 `srf sync login` 或在设置里填入")]
+    #[error("还没有保存访问令牌：先运行 `srf sync login` 或在设置里填入")]
     MissingToken,
     #[error("还没有填写同步仓库（格式 owner/repo）")]
     MissingRepo,
@@ -43,7 +40,7 @@ pub enum SyncError {
 
 impl From<serde_json::Error> for SyncError {
     fn from(err: serde_json::Error) -> Self {
-        SyncError::Message(format!("解析 GitHub 返回内容失败：{err}"))
+        SyncError::Message(format!("解析远端返回内容失败：{err}"))
     }
 }
 
@@ -51,6 +48,10 @@ impl From<serde_json::Error> for SyncError {
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 struct State {
+    #[serde(default)]
+    provider: String,
+    #[serde(default)]
+    api_base: String,
     #[serde(default)]
     repo: String,
     #[serde(default)]
@@ -66,6 +67,9 @@ struct State {
 /// 不联网就能看到的本机同步状态，设置界面和 `srf sync status` 都用它。
 #[derive(Debug, Clone, Default)]
 pub struct LocalStatus {
+    pub provider: SyncProvider,
+    /// 生效的 API 根地址（自定义地址或服务商默认地址）。
+    pub api_base: String,
     pub repo: String,
     pub branch: String,
     pub token_saved: bool,
@@ -104,7 +108,17 @@ fn save_state(config_path: &Path, state: &State) -> Result<(), SyncError> {
 pub fn local_status(config_path: &Path, sync: &srf_config::Sync) -> LocalStatus {
     let state = load_state(config_path);
     let token_saved = token::token_path(config_path).is_file();
+    let api_base = provider::resolve_api(sync).unwrap_or_else(|_| {
+        let custom = sync.api_base.trim().trim_end_matches('/');
+        if custom.is_empty() {
+            sync.provider.default_api().to_string()
+        } else {
+            custom.to_string()
+        }
+    });
     LocalStatus {
+        provider: sync.provider,
+        api_base,
         repo: sync.repo.trim().to_string(),
         branch: sync.branch.trim().to_string(),
         token_saved,
@@ -409,375 +423,17 @@ fn collect_base(config_path: &Path, notes: &mut Vec<String>) -> BTreeMap<String,
     out
 }
 
-// ---------------------------------------------------------------- GitHub API
-
-struct Client {
-    token: String,
-    repo: String,
-    api: String,
-    work_dir: PathBuf,
-}
-
-impl Client {
-    fn new(token: String, repo: String, config_path: &Path) -> Self {
-        let api = std::env::var("SRF_GITHUB_API")
-            .ok()
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| "https://api.github.com".into());
-        Self {
-            token,
-            repo,
-            api: api.trim_end_matches('/').to_string(),
-            work_dir: state_dir(config_path),
-        }
-    }
-
-    /// 发一次请求，返回 (HTTP 状态码, 响应文本)。curl 自身失败（网络错误）才返回 Err。
-    fn raw(
-        &self,
-        method: &str,
-        path: &str,
-        body: Option<&[u8]>,
-    ) -> Result<(u16, String), SyncError> {
-        let url = format!("{}{}", self.api, path);
-        let mut cmd = Command::new("curl.exe");
-        cmd.arg("-sS")
-            .arg("--connect-timeout")
-            .arg("10")
-            .arg("--max-time")
-            .arg("120")
-            .arg("-X")
-            .arg(method)
-            .arg("-K")
-            .arg("-")
-            .arg("-H")
-            .arg("User-Agent: DLZ-SRF")
-            .arg("-H")
-            .arg("Accept: application/vnd.github+json")
-            .arg("-H")
-            .arg("X-GitHub-Api-Version: 2022-11-28")
-            .arg("-w")
-            .arg("\n%{http_code}");
-        let mut body_path: Option<PathBuf> = None;
-        if let Some(data) = body {
-            std::fs::create_dir_all(&self.work_dir)?;
-            let path = self.work_dir.join(format!(
-                "req-{}-{}.json",
-                std::process::id(),
-                REQ_COUNTER.fetch_add(1, Ordering::Relaxed)
-            ));
-            std::fs::write(&path, data)?;
-            cmd.arg("-H")
-                .arg("Content-Type: application/json")
-                .arg("--data-binary")
-                .arg(format!("@{}", path.display()));
-            body_path = Some(path);
-        }
-        cmd.arg(&url);
-        cmd.stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-
-        let mut child = cmd.spawn().map_err(|e| {
-            SyncError::Message(format!("启动 curl.exe 失败：{e}（本机缺少可用的 curl？）"))
-        })?;
-        if let Some(mut stdin) = child.stdin.take() {
-            // 令牌走 stdin 的 curl 配置，不出现在进程命令行里。
-            let auth = format!("header = \"Authorization: Bearer {}\"\n", self.token);
-            let _ = stdin.write_all(auth.as_bytes());
-        }
-        let output = child
-            .wait_with_output()
-            .map_err(|e| SyncError::Message(format!("等待 curl 请求失败：{e}")))?;
-        if let Some(path) = body_path {
-            let _ = std::fs::remove_file(path);
-        }
-        if !output.status.success() {
-            let err = String::from_utf8_lossy(&output.stderr);
-            let brief: String = err.trim().chars().take(300).collect();
-            return Err(SyncError::Message(format!("curl 请求失败：{brief}")));
-        }
-        let text = String::from_utf8_lossy(&output.stdout).into_owned();
-        let (body_text, status) = text
-            .rsplit_once('\n')
-            .ok_or_else(|| SyncError::Message("curl 没有返回 HTTP 状态码".into()))?;
-        let status: u16 = status
-            .trim()
-            .parse()
-            .map_err(|_| SyncError::Message(format!("curl 返回了无法识别的状态码：{status}")))?;
-        Ok((status, body_text.to_string()))
-    }
-
-    fn json(
-        &self,
-        method: &str,
-        path: &str,
-        body: Option<&Value>,
-    ) -> Result<(u16, Value), SyncError> {
-        let encoded = match body {
-            Some(v) => Some(serde_json::to_vec(v)?),
-            None => None,
-        };
-        let (status, text) = self.raw(method, path, encoded.as_deref())?;
-        let value: Value = if text.trim().is_empty() {
-            Value::Null
-        } else {
-            match serde_json::from_str(&text) {
-                Ok(v) => v,
-                Err(_) => Value::String(text),
-            }
-        };
-        Ok((status, value))
-    }
-
-    fn api_message(value: &Value) -> String {
-        value
-            .get("message")
-            .and_then(|v| v.as_str())
-            .unwrap_or("未知错误")
-            .to_string()
-    }
-
-    fn expect(
-        &self,
-        method: &str,
-        path: &str,
-        body: Option<&Value>,
-        ok: &[u16],
-    ) -> Result<Value, SyncError> {
-        let (status, value) = self.json(method, path, body)?;
-        if ok.contains(&status) {
-            return Ok(value);
-        }
-        let msg = Self::api_message(&value);
-        let hint = match status {
-            401 => "访问令牌无效或已过期，重新运行 `srf sync login` 或在设置里更新令牌",
-            403 => "GitHub 拒绝访问：令牌权限不足或触发了速率限制",
-            404 => "GitHub 找不到仓库、分支或对象：检查仓库名、分支名与令牌权限",
-            409 => "仓库是空的或发生冲突",
-            422 => "GitHub 拒绝了提交内容",
-            _ => "GitHub 返回错误",
-        };
-        let hint = if msg.to_lowercase().contains("fast forward") {
-            "同步期间远端有新提交，请重试一次"
-        } else {
-            hint
-        };
-        Err(SyncError::Message(format!(
-            "{hint}（HTTP {status}）：{msg}"
-        )))
-    }
-
-    fn whoami(&self) -> Result<String, SyncError> {
-        let v = self.expect("GET", "/user", None, &[200])?;
-        v.get("login")
-            .and_then(|x| x.as_str())
-            .map(str::to_string)
-            .ok_or_else(|| SyncError::Message("GitHub 返回的用户信息里没有 login".into()))
-    }
-
-    fn ref_path(&self, branch: &str) -> String {
-        format!("/repos/{}/git/ref/heads/{}", self.repo, branch)
-    }
-
-    /// 取分支头 commit；仓库为空返回 `Ok(None)`，分支不存在报错。
-    fn head(&self, branch: &str) -> Result<Option<String>, SyncError> {
-        let (status, value) = self.json("GET", &self.ref_path(branch), None)?;
-        if status == 200 {
-            let sha = value
-                .get("object")
-                .and_then(|o| o.get("sha"))
-                .and_then(|s| s.as_str())
-                .ok_or_else(|| SyncError::Message("分支引用里没有 commit sha".into()))?;
-            return Ok(Some(sha.to_string()));
-        }
-        if matches!(status, 404 | 409) {
-            // 先确认仓库本身可见：仓库名写错、私有仓库没给令牌权限也会是 404。
-            let (rs, info) = self.json("GET", &format!("/repos/{}", self.repo), None)?;
-            if rs != 200 {
-                return Err(SyncError::Message(format!(
-                    "找不到仓库 {} 或访问令牌没有权限（HTTP {rs}）：{}",
-                    self.repo,
-                    Self::api_message(&info)
-                )));
-            }
-            // 空仓库：列出全部引用区分「空仓库」与「分支名不存在」。
-            let (s2, refs) = self.json("GET", &format!("/repos/{}/git/refs", self.repo), None)?;
-            if s2 == 200 && refs.as_array().map(|a| a.is_empty()).unwrap_or(false) {
-                return Ok(None);
-            }
-            if s2 == 409 && Self::api_message(&refs).to_lowercase().contains("empty") {
-                return Ok(None);
-            }
-            return Err(SyncError::Message(format!(
-                "仓库 {} 里没有分支「{branch}」：检查分支名，或先用 GitHub 初始化仓库（带一个 README 即可）",
-                self.repo
-            )));
-        }
-        let msg = Self::api_message(&value);
-        Err(SyncError::Message(format!(
-            "读取分支「{branch}」失败（HTTP {status}）：{msg}"
-        )))
-    }
-
-    fn commit_tree(&self, commit: &str) -> Result<String, SyncError> {
-        let v = self.expect(
-            "GET",
-            &format!("/repos/{}/git/commits/{commit}", self.repo),
-            None,
-            &[200],
-        )?;
-        v.get("tree")
-            .and_then(|t| t.get("sha"))
-            .and_then(|s| s.as_str())
-            .map(str::to_string)
-            .ok_or_else(|| SyncError::Message("commit 里没有 tree sha".into()))
-    }
-
-    /// 递归树里的所有 blob：相对路径 → blob sha。
-    fn tree_blobs(&self, tree: &str) -> Result<BTreeMap<String, String>, SyncError> {
-        let v = self.expect(
-            "GET",
-            &format!("/repos/{}/git/trees/{tree}?recursive=1", self.repo),
-            None,
-            &[200],
-        )?;
-        if v.get("truncated").and_then(|x| x.as_bool()) == Some(true) {
-            return Err(SyncError::Message(
-                "仓库目录树太大，GitHub 的递归列表被截断了；请换一个专用的小仓库".into(),
-            ));
-        }
-        let mut out = BTreeMap::new();
-        if let Some(items) = v.get("tree").and_then(|t| t.as_array()) {
-            for item in items {
-                if item.get("type").and_then(|t| t.as_str()) != Some("blob") {
-                    continue;
-                }
-                let (Some(path), Some(sha)) = (
-                    item.get("path").and_then(|p| p.as_str()),
-                    item.get("sha").and_then(|s| s.as_str()),
-                ) else {
-                    continue;
-                };
-                if is_tracked_rel(path) {
-                    out.insert(path.to_string(), sha.to_string());
-                }
-            }
-        }
-        Ok(out)
-    }
-
-    fn blob(&self, sha: &str) -> Result<Vec<u8>, SyncError> {
-        let v = self.expect(
-            "GET",
-            &format!("/repos/{}/git/blobs/{sha}", self.repo),
-            None,
-            &[200],
-        )?;
-        let encoding = v
-            .get("encoding")
-            .and_then(|e| e.as_str())
-            .unwrap_or("base64");
-        if encoding != "base64" {
-            return Err(SyncError::Message(format!(
-                "不支持的 blob 编码：{encoding}"
-            )));
-        }
-        let content = v
-            .get("content")
-            .and_then(|c| c.as_str())
-            .ok_or_else(|| SyncError::Message("blob 响应里没有 content".into()))?;
-        b64::decode(content).map_err(SyncError::Message)
-    }
-
-    fn create_blob(&self, data: &[u8]) -> Result<String, SyncError> {
-        let body = json!({
-            "content": b64::encode(data),
-            "encoding": "base64",
-        });
-        let v = self.expect(
-            "POST",
-            &format!("/repos/{}/git/blobs", self.repo),
-            Some(&body),
-            &[201, 200],
-        )?;
-        v.get("sha")
-            .and_then(|s| s.as_str())
-            .map(str::to_string)
-            .ok_or_else(|| SyncError::Message("创建 blob 后没有拿到 sha".into()))
-    }
-
-    fn create_tree(&self, base_tree: Option<&str>, entries: &[Value]) -> Result<String, SyncError> {
-        let mut body = json!({ "tree": entries });
-        if let Some(base) = base_tree {
-            body["base_tree"] = json!(base);
-        }
-        let v = self.expect(
-            "POST",
-            &format!("/repos/{}/git/trees", self.repo),
-            Some(&body),
-            &[201, 200],
-        )?;
-        v.get("sha")
-            .and_then(|s| s.as_str())
-            .map(str::to_string)
-            .ok_or_else(|| SyncError::Message("创建 tree 后没有拿到 sha".into()))
-    }
-
-    fn create_commit(
-        &self,
-        message: &str,
-        tree: &str,
-        parent: Option<&str>,
-    ) -> Result<String, SyncError> {
-        let mut body = json!({
-            "message": message,
-            "tree": tree,
-        });
-        if let Some(parent) = parent {
-            body["parents"] = json!([parent]);
-        }
-        let v = self.expect(
-            "POST",
-            &format!("/repos/{}/git/commits", self.repo),
-            Some(&body),
-            &[201, 200],
-        )?;
-        v.get("sha")
-            .and_then(|s| s.as_str())
-            .map(str::to_string)
-            .ok_or_else(|| SyncError::Message("创建 commit 后没有拿到 sha".into()))
-    }
-
-    fn update_or_create_ref(&self, branch: &str, sha: &str, exists: bool) -> Result<(), SyncError> {
-        if exists {
-            let body = json!({ "sha": sha, "force": false });
-            self.expect(
-                "PATCH",
-                &format!("/repos/{}/git/refs/heads/{branch}", self.repo),
-                Some(&body),
-                &[200],
-            )?;
-        } else {
-            let body = json!({ "ref": format!("refs/heads/{branch}"), "sha": sha });
-            self.expect(
-                "POST",
-                &format!("/repos/{}/git/refs", self.repo),
-                Some(&body),
-                &[201, 200],
-            )?;
-        }
-        Ok(())
-    }
-}
-
-/// 验证令牌并返回对应的 GitHub 用户名。
-pub fn verify_token(token: &str) -> Result<String, SyncError> {
+/// 验证令牌并返回远端用户名（四种源都请求 `/user`）。
+pub fn verify_token(token: &str, cfg: &srf_config::Sync) -> Result<String, SyncError> {
     let token = token::validate_token(token)?;
-    // Client 只需要 base API 与临时工作目录；用系统临时目录即可。
-    let tmp = std::env::temp_dir().join("srf-sync-verify-config.toml");
-    let client = Client::new(token, String::new(), &tmp);
-    client.whoami()
+    // 校验只需要 API 地址与临时工作目录，不写本机状态。
+    let client = Client::new(token, String::new(), cfg, std::env::temp_dir())?;
+    client.verify()
+}
+
+/// 本次同步生效的 API 根地址（自定义地址、服务商默认地址或 GitHub 测试环境变量）。
+pub fn resolved_api_base(cfg: &srf_config::Sync) -> Result<String, SyncError> {
+    provider::resolve_api(cfg)
 }
 
 // ---------------------------------------------------------------- 同步
@@ -870,33 +526,37 @@ pub fn sync(
         std::env::current_dir()?.join(user_dir)
     };
 
-    // 换了仓库或分支：旧基线不再适用，清掉，按首次同步处理。
+    let client = Client::new(token, repo.clone(), cfg, state_dir(&config_path))?;
+    let provider_id = client.provider().id().to_string();
+    let api = client.api().to_string();
+
+    // 换了服务商、API 地址、仓库或分支：旧基线不再适用，清掉，按首次同步处理。
+    // 老版本的状态文件没有 provider / api_base，按 GitHub 默认地址补齐。
     let mut state = load_state(&config_path);
-    if state.repo != repo || state.branch != branch {
+    if state.provider.is_empty() {
+        state.provider = SyncProvider::GitHub.id().to_string();
+    }
+    if state.api_base.is_empty() && state.provider == SyncProvider::GitHub.id() {
+        state.api_base = SyncProvider::GitHub.default_api().to_string();
+    }
+    if state.repo != repo
+        || state.branch != branch
+        || state.provider != provider_id
+        || state.api_base != api
+    {
         let _ = std::fs::remove_dir_all(base_dir(&config_path));
         state = State {
+            provider: provider_id.clone(),
+            api_base: api.clone(),
             repo: repo.clone(),
             branch: branch.clone(),
             ..State::default()
         };
     }
 
-    let client = Client::new(token, repo.clone(), &config_path);
-    let head = client.head(&branch)?;
-    let (base_tree, tree_sha, remote_blobs) = match &head {
-        Some(commit) => {
-            let tree = client.commit_tree(commit)?;
-            let blobs = client.tree_blobs(&tree)?;
-            (Some(tree.clone()), Some(tree), blobs)
-        }
-        None => (None, None, BTreeMap::new()),
-    };
-
-    // 远端内容：只取同步范围内的 blob。
-    let mut remote: BTreeMap<String, Vec<u8>> = BTreeMap::new();
-    for (rel, sha) in &remote_blobs {
-        remote.insert(rel.clone(), client.blob(sha)?);
-    }
+    let snapshot = client.fetch(&branch)?;
+    let remote = &snapshot.files;
+    let head = snapshot.head.clone();
 
     let local = collect_local(&config_path, &user_dir, &mut report.notes)?;
     let base = collect_base(&config_path, &mut report.notes);
@@ -964,35 +624,23 @@ pub fn sync(
         }
     }
 
-    // 推远端：只有两边内容真的不同才写成新树
-    let mut tree_entries: Vec<Value> = Vec::new();
-    for rel in &remote_changed {
-        let r = remote.get(rel).map(Vec::as_slice);
-        match merged.get(rel).and_then(|x| x.as_deref()) {
-            Some(bytes) => {
-                let sha = client.create_blob(bytes)?;
-                tree_entries.push(json!({
-                    "path": rel,
-                    "mode": "100644",
-                    "type": "blob",
-                    "sha": sha,
-                }));
+    // 推远端：只有两边内容真的不同才写一次新提交
+    let changes: Vec<Change> = remote_changed
+        .iter()
+        .filter_map(|rel| {
+            let content = merged.get(rel).and_then(|x| x.clone());
+            let remote_sha = snapshot.shas.get(rel).cloned();
+            if content.is_none() && remote_sha.is_none() {
+                return None;
             }
-            None => {
-                if r.is_some() {
-                    tree_entries.push(json!({
-                        "path": rel,
-                        "mode": "100644",
-                        "type": "blob",
-                        "sha": null,
-                    }));
-                }
-            }
-        }
-    }
-
-    let new_head = if !tree_entries.is_empty() {
-        let new_tree = client.create_tree(base_tree.as_deref(), &tree_entries)?;
+            Some(Change {
+                path: rel.clone(),
+                content,
+                remote_sha,
+            })
+        })
+        .collect();
+    let new_head = if !changes.is_empty() {
         let device = if cfg.device.trim().is_empty() {
             "device"
         } else {
@@ -1004,8 +652,7 @@ pub fn sync(
             now_string(),
             remote_changed.join(", ")
         );
-        let commit = client.create_commit(&message, &new_tree, head.as_deref())?;
-        client.update_or_create_ref(&branch, &commit, head.is_some())?;
+        let commit = client.commit(&branch, &snapshot, &message, &changes)?;
         report.commit = Some(commit.clone());
         Some(commit)
     } else {
@@ -1036,10 +683,9 @@ pub fn sync(
             remove_if_exists(&rel_path(&base_root, rel))?;
         }
     }
-    if let Some(tree) = tree_sha {
-        let _ = tree;
-    }
 
+    state.provider = provider_id;
+    state.api_base = api;
     state.repo = repo;
     state.branch = branch;
     state.last_commit = new_head;
@@ -1077,6 +723,41 @@ mod tests {
         assert!(validate_branch("").is_err());
         assert!(validate_branch("a..b").is_err());
         assert!(validate_branch("a b").is_err());
+    }
+
+    #[test]
+    fn api_base_defaults_and_overrides() {
+        let mut cfg = srf_config::Sync {
+            provider: SyncProvider::Gitee,
+            ..Default::default()
+        };
+        assert_eq!(resolved_api_base(&cfg).unwrap(), "https://gitee.com/api/v5");
+        cfg.api_base = " https://gitee.example.com/api/v5/ ".into();
+        assert_eq!(
+            resolved_api_base(&cfg).unwrap(),
+            "https://gitee.example.com/api/v5"
+        );
+        cfg.api_base = "ftp://example.com".into();
+        assert!(resolved_api_base(&cfg).is_err());
+        cfg.api_base = "https://bad host/api".into();
+        assert!(resolved_api_base(&cfg).is_err());
+
+        let gitlab = srf_config::Sync {
+            provider: SyncProvider::GitLab,
+            ..Default::default()
+        };
+        assert_eq!(
+            resolved_api_base(&gitlab).unwrap(),
+            "https://gitlab.com/api/v4"
+        );
+        let gitea = srf_config::Sync {
+            provider: SyncProvider::Gitea,
+            ..Default::default()
+        };
+        assert_eq!(
+            resolved_api_base(&gitea).unwrap(),
+            "https://gitea.com/api/v1"
+        );
     }
 
     #[test]

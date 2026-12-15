@@ -2,7 +2,7 @@
 
 自用的 Windows 中文输入法，Rust 重写。目标是复刻本机搜狗拼音 13.10 的**打字手感**，
 砍掉一切与打字无关的东西：没有输入法账号体系、没有官方云同步、没有皮肤商城、没有弹窗、没有遥测。
-配置、用户词库、学习记录和统计可以选装同步到你**自己的 GitHub 仓库**。
+配置、用户词库、学习记录和统计可以选装同步到你**自己的 git 仓库**（GitHub / Gitee / GitLab / Gitea）。
 
 ## 现在能做什么
 
@@ -18,7 +18,7 @@
 | 逐字组词：段落候选 + 拼音内光标 + 音节分隔显示 | 完成 |
 | 拼音与候选分窗显示（拼音走独立小窗）| 完成（可开关）|
 | 输入统计（每日字数、上屏次数、打字速度）| 完成（`srf stats`，只存本地）|
-| GitHub 仓库账号同步（配置、用户词库、学习、统计、自建词库双向合并）| 完成（`srf sync`，令牌 DPAPI 加密）|
+| 仓库账号同步（GitHub / Gitee / GitLab / Gitea，配置、用户词库、学习、统计、自建词库双向合并）| 完成（`srf sync`，令牌 DPAPI 加密）|
 | 候选横排 / 竖排 | 完成（竖排一行一词）|
 | 时间感知排序（早上先出「早上」，深夜先出「晚安」）| 完成（可开关）|
 | 自造词（全拼选了词库外的词，下次它就成了候选）| 完成（读音要核得上才学）|
@@ -28,7 +28,7 @@
 | 拆字 / 部件反查（`uu` + 部件拼音）| 完成（`uunvzi` → 好）|
 | 英文词库补全（英文前缀补常见单词，保留原样英文候选）| 完成 |
 | 以词定字（组字中 `[` 取首字、`]` 取末字）| 完成 |
-| 中文标点成对自动补全（`【】`、`（）`、`“”`）| 完成 |
+| 中文标点成对自动补全（`【】`、`（）`、`“”` 等，含 Chromium/Electron 宿主光标补正）| 完成 |
 | 中文输入下的原样英文候选 | 完成 |
 | 命令行试打 `srf type` | 完成 |
 | 搜狗文本规则解析（模糊音/纠错/标点表）| 完成 |
@@ -91,7 +91,7 @@ crates/
   srf-ipc/      TIP ↔ 引擎的定长共享内存结构与命名事件通道
   srf-client/   引擎客户端：连接、自动重连、拉起进程，TIP 与面板共用
   srf-stats/    本地输入统计（每日字数/上屏次数/速度，纯文本落盘）
-  srf-sync/     GitHub 仓库同步：DPAPI 令牌、三方合并、Git Data API（走 curl.exe）
+  srf-sync/     仓库同步：DPAPI 令牌、三方合并、多 git 源 API（GitHub/Gitee/GitLab/Gitea，走 curl.exe）
   srf-ui/       候选窗、拼音条、托盘图标、设置窗、粘贴板面板（GDI）
   srf-tip/      TSF TIP：按键、组字编辑会话、中英文隔间、注册
   srf-cli/      srf 命令行：导入词库、试打、引擎 serve/probe、安装
@@ -159,10 +159,13 @@ srf dict rm 算力池             # 删掉
 `<用户词库目录>\dicts\<id>\`（`dict.txt` + `meta.toml`，原文件留在同目录备导出）。
 启用、禁用只改 `meta.toml`，删除删整个目录，导出复制一份 KVD 文本或原文件。
 引擎按「主词库 → 启用的导入词库 → `words.txt` → 学习记录」顺序加载，跨库重复词合并权重。
-设置窗「词库与同步」页有同样的列表操作。
+设置窗「词库与同步」页有同样的列表操作；「选择文件夹…」可递归收集文件夹里的
+`.scel` / `.txt` / `.dict` / `.kvd` 一次批量导入，每个文件各成一本独立词库
+（同名但来自不同位置的文件各自保留，不互相覆盖；单个文件失败不影响其余文件）。
 
 ```powershell
 srf dict import-scel 医学词汇.scel   # 导入为独立词库并启用
+srf dict import-scel D:\词库包        # 文件夹：递归收集并批量导入
 srf dict libs                        # 列出导入词库、状态、词条数、来源
 srf dict disable <id>                # 禁用，重启引擎后生效
 srf dict enable <id>                 # 启用
@@ -208,6 +211,11 @@ srf dict rime-ice --ref <commit>     # 锁定版本；--from <目录> 可离线�
 **以词定字**：组字中按 `[` 把当前高亮候选的首字上屏、按 `]` 上屏末字；与 Shift 组合仍按
 标点处理。
 
+**成对标点**：空闲时按 `（`、`【`、`《`、`"` 等开符号会补一整对并把插入点放进中间，
+再按同一个键跳过右边已有的闭符号收尾；引号按前一个字符决定开闭（字母/汉字后出闭引号）。
+插入后总是用真实左方向键退到两个符号中间（Chromium/Electron 忽略非组字会话里的 TSF
+选区修改），修饰键还按着时等松开再注入，避免变成 Shift+方向键选中文字。
+
 ```powershell
 srf phrase list                                  # 看自定义短语
 srf phrase add "我的邮箱" mail 5                  # 短语 编码 权重
@@ -219,7 +227,7 @@ srf plugin test riqi --at "2026-12-15 09:00:00"  # 用指定时间试渲染
 srf phrase path / srf plugin path                # 打印文件所在路径
 ```
 
-### 同步到自己的 GitHub 仓库
+### 同步到自己的 git 仓库
 
 多台机器之间同步配置、用户词库 `user\words.txt`、学习记录 `user\learning.txt`、
 输入统计 `user\stats.tsv`、自定义短语 `user\phrases.txt`、日期插件
@@ -227,19 +235,35 @@ srf phrase path / srf plugin path                # 打印文件所在路径
 `dict.txt`、`meta.toml`、`original.*`）。雾凇拼音（rime-ice）约 26 MB，不参与同步，
 新机器上点「更新」重新下载即可。同步数据存在这个仓库里，所以建议用**私有仓库**。
 
-1. 在 GitHub 建一个空仓库或带 README 的私有仓库（例如 `daliangzai/srf-sync`）。
-2. 建一个 Fine-grained Personal Access Token，只授权这个仓库的 **Contents: Read and write**。
+支持 GitHub、Gitee、GitLab、Gitea（Forgejo 选 Gitea 并填自建 API 根地址）：
+
+| 服务商 | 默认 API 根地址 | 令牌环境变量 | 鉴权头 |
+| --- | --- | --- | --- |
+| `github` | `https://api.github.com` | `GITHUB_TOKEN` | `Authorization: Bearer <token>` |
+| `gitee` | `https://gitee.com/api/v5` | `GITEE_TOKEN` | `Authorization: Bearer <token>` |
+| `gitlab` | `https://gitlab.com/api/v4` | `GITLAB_TOKEN` | `PRIVATE-TOKEN: <token>` |
+| `gitea` | `https://gitea.com/api/v1` | `GITEA_TOKEN` | `Authorization: token <token>` |
+
+1. 建一个空仓库或带 README 的私有仓库（例如 `owner/repo`）。
+2. 创建令牌：GitHub 用 Fine-grained PAT 授权该仓库 Contents 读写；Gitee 令牌需要
+   projects 读写权限；GitLab 用 `api` 或 `write_repository` 权限的 Token；Gitea/Forgejo
+   用仓库读写权限的令牌。
 3. 保存令牌并同步：
 
 ```powershell
-srf sync login --token <PAT> --repo owner/repo --enable   # 校验令牌后用 DPAPI 加密存本机（也可设 GITHUB_TOKEN 环境变量）
-srf sync status                                          # 看仓库、分支、账号、上次同步与待同步文件
-srf sync now                                             # 立即同步一次
-srf sync set --branch main --device 公司电脑 --enabled true
-srf sync logout                                          # 只删本机令牌，不动仓库
+srf sync login --token <TOKEN> --repo owner/repo --enable   # 默认 GitHub；校验令牌后用 DPAPI 加密存本机
+srf sync login --provider gitee --repo owner/repo --enable  # 切到 Gitee（令牌也可用 GITEE_TOKEN 环境变量）
+srf sync login --provider gitlab --repo owner/repo --enable # 切到 GitLab
+srf sync login --provider gitea --api-base https://git.example.com/api/v1 --repo owner/repo --enable
+srf sync status                                             # 看服务商、API 地址、仓库、分支、账号与待同步文件
+srf sync now                                                # 立即同步一次
+srf sync set --provider gitea --api-base https://git.example.com/api/v1 --branch main --device 公司电脑 --enabled true
+srf sync logout                                             # 只删本机令牌，不动仓库
 ```
 
-也可以在设置窗「词库与同步」页 →「GitHub 账号同步」里填仓库、分支和令牌，点「立即同步」。
+也可以在设置窗「词库与同步」页 →「账号同步」里选服务商、填 API 根地址（留空用默认地址）、
+仓库、分支和令牌，点「立即同步」。换服务商或自定义 API 地址后旧同步基线自动清掉，
+按首次同步处理。旧版 `config.toml` 没有 `provider` / `api_base` 字段时按 GitHub 与默认地址处理。
 勾上「启动时自动同步」后，引擎启动约 3 秒后、手上没有正在打的字时同步一次。
 同步前会先停掉正在运行的引擎并等它把学习记录与统计落盘，合并结果写出后再由下一次按键
 拉起新引擎，避免旧进程退出时把刚同步回来的 `learning.txt` / `stats.tsv` 盖回去。

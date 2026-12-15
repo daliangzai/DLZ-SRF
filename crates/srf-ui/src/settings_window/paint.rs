@@ -1002,6 +1002,46 @@ fn measure_row(
             }
             put!(Hit::Action(*action), ctl);
         }
+        Kind::Buttons { buttons } => {
+            let h = p(30.0);
+            let gap = p(8.0);
+            let widths: Vec<i32> = buttons
+                .iter()
+                .map(|(label, _)| measure(hdc, label, fonts.button) + p(30.0))
+                .collect();
+            let total: i32 =
+                widths.iter().sum::<i32>() + gap * (widths.len().saturating_sub(1) as i32);
+            let row_h = if row.title.is_empty() {
+                p(52.0)
+            } else {
+                header
+            };
+            let cy = if row.title.is_empty() {
+                top + row_h / 2
+            } else {
+                center
+            };
+            let mut x = right - total;
+            ctl = RECT {
+                left: x,
+                top: cy - h / 2,
+                right,
+                bottom: cy + h / 2,
+            };
+            for (w, (_, action)) in widths.iter().zip(buttons.iter()) {
+                put!(
+                    Hit::Action(*action),
+                    RECT {
+                        left: x,
+                        top: cy - h / 2,
+                        right: x + w,
+                        bottom: cy + h / 2,
+                    }
+                );
+                x += w + gap;
+            }
+            height = row_h;
+        }
         Kind::Library { index, updatable } => {
             height = p(64.0);
             let row_right = card_left + card_w - p(ROW_PAD);
@@ -2310,6 +2350,26 @@ unsafe fn draw_control(pt: &Painter, st: &WindowState, row: &RowBox) {
                 pal.ctl_border,
             );
             pt.text_in(label, &rect, pt.f.button, pal.txt1, 0, Align::Center);
+        },
+        Kind::Buttons { buttons } => unsafe {
+            for (label, action) in buttons {
+                let Some(rect) = row
+                    .parts
+                    .iter()
+                    .find(|(h, _)| *h == Hit::Action(*action))
+                    .map(|(_, r)| *r)
+                else {
+                    continue;
+                };
+                let hovered = st.hover == Some(Hit::Action(*action));
+                pt.panel(
+                    &rect,
+                    pt.p(6.0),
+                    if hovered { pal.hover } else { pal.ctl },
+                    pal.ctl_border,
+                );
+                pt.text_in(label, &rect, pt.f.button, pal.txt1, 0, Align::Center);
+            }
         },
         Kind::Library { index, updatable } => unsafe {
             if let Some(rect) = row

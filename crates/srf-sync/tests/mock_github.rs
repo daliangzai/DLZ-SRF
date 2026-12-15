@@ -366,6 +366,7 @@ fn setup_device(
         auto: true,
         device: format!("pc-{page_size}"),
         token: "test-token".into(),
+        ..Default::default()
     };
     (config_path, user_dir, cfg)
 }
@@ -378,8 +379,12 @@ fn full_roundtrip_against_mock_github() {
         std::env::set_var("NO_PROXY", "127.0.0.1,localhost");
         std::env::set_var("no_proxy", "127.0.0.1,localhost");
     }
-    assert_eq!(srf_sync::verify_token("test-token").unwrap(), "mockuser");
-    assert!(srf_sync::verify_token("wrong").is_err());
+    let github_cfg = srf_config::Sync::default();
+    assert_eq!(
+        srf_sync::verify_token("test-token", &github_cfg).unwrap(),
+        "mockuser"
+    );
+    assert!(srf_sync::verify_token("wrong", &github_cfg).is_err());
 
     let root = std::env::temp_dir().join(format!("srf-sync-mock-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);

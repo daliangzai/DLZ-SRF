@@ -54,6 +54,8 @@ pub enum Id {
     Stats,
     SyncSogou,
     SyncEnabled,
+    SyncProvider,
+    SyncApiBase,
     SyncRepo,
     SyncBranch,
     SyncAuto,
@@ -65,7 +67,7 @@ pub enum Id {
 }
 
 impl Id {
-    pub const ALL: [Id; 49] = [
+    pub const ALL: [Id; 51] = [
         Id::PageSize,
         Id::MixedEn,
         Id::FullWidth,
@@ -107,6 +109,8 @@ impl Id {
         Id::Stats,
         Id::SyncSogou,
         Id::SyncEnabled,
+        Id::SyncProvider,
+        Id::SyncApiBase,
         Id::SyncRepo,
         Id::SyncBranch,
         Id::SyncAuto,
@@ -340,6 +344,10 @@ pub enum Kind {
         label: &'static str,
         action: Action,
     },
+    /// 一排并排的动作按钮，从右向左排。
+    Buttons {
+        buttons: Vec<(&'static str, Action)>,
+    },
     /// 导入词库列表里的一行：右侧是启用开关与（对 rime-ice 而言）更新、导出、删除按钮。
     Library {
         /// 在 `Runtime::libraries` 里的下标。
@@ -396,11 +404,13 @@ pub enum Action {
     ResetCorrection,
     /// 选文件导入第三方词库（.scel / .txt / .dict），保存为独立词库。
     ImportDict,
+    /// 选文件夹批量导入其中的词库文件，每个文件保存为一本独立词库。
+    ImportDictFolder,
     /// 接入或更新雾凇拼音（rime-ice）词库（联网下载 cn_dicts 并转换）。
     UpdateRimeIce,
-    /// 立即同步一次 GitHub 仓库。
+    /// 立即同步一次 git 仓库（GitHub / Gitee / GitLab / Gitea）。
     SyncNow,
-    /// 删除本机保存的 GitHub 访问令牌。
+    /// 删除本机保存的访问令牌。
     SyncLogout,
     /// 打开日期插件新增草稿。
     AddPlugin,
@@ -456,7 +466,7 @@ pub struct Runtime {
     pub stats_path: PathBuf,
     /// 已导入词库的清单（从 `<user_dir>\dicts\` 读）。
     pub libraries: Vec<srf_engine::libraries::LibraryMeta>,
-    /// GitHub 账号同步的本机状态（不联网）。
+    /// 账号同步的本机状态（不联网）。
     pub sync: srf_sync::LocalStatus,
     /// 日期 / 农历插件（从 `<user_dir>\date_plugins.toml` 读）。
     pub date_plugins: Vec<srf_engine::date::DatePlugin>,
@@ -660,6 +670,8 @@ pub fn get(s: &Settings, id: Id) -> Value {
         Id::Stats => Bool(s.stats.enabled),
         Id::SyncSogou => Bool(s.dict.sync_from_sogou),
         Id::SyncEnabled => Bool(s.sync.enabled),
+        Id::SyncProvider => Index(s.sync.provider.index()),
+        Id::SyncApiBase => Text(s.sync.api_base.clone()),
         Id::SyncRepo => Text(s.sync.repo.clone()),
         Id::SyncBranch => Text(s.sync.branch.clone()),
         Id::SyncAuto => Bool(s.sync.auto),
@@ -760,6 +772,17 @@ pub fn set(s: &mut Settings, id: Id, value: Value) {
         (Id::Stats, Bool(v)) => s.stats.enabled = v,
         (Id::SyncSogou, Bool(v)) => s.dict.sync_from_sogou = v,
         (Id::SyncEnabled, Bool(v)) => s.sync.enabled = v,
+        (Id::SyncProvider, Index(v)) => {
+            let next = srf_config::SyncProvider::from_index(v);
+            if next != s.sync.provider {
+                s.sync.provider = next;
+                // 换服务商时清掉旧的自定义 API 地址，避免把 A 站的地址带到 B 站。
+                s.sync.api_base.clear();
+            }
+        }
+        (Id::SyncApiBase, Text(v)) => {
+            s.sync.api_base = v.trim().trim_end_matches('/').to_string();
+        }
         (Id::SyncRepo, Text(v)) => s.sync.repo = v.trim().to_string(),
         (Id::SyncBranch, Text(v)) => s.sync.branch = v.trim().to_string(),
         (Id::SyncAuto, Bool(v)) => s.sync.auto = v,
@@ -1195,11 +1218,13 @@ pub fn panes_with_draft(s: &Settings, rt: &Runtime, draft: Option<&Draft>) -> Ve
                             id: None,
                             gate: None,
                             title: "导入第三方词库".into(),
-                            desc: "支持搜狗细胞词库 .scel 与「词 + 音节」文本；保存为独立词库，可启用、禁用、导出或删除"
+                            desc: "支持搜狗细胞词库 .scel 与「词 + 音节」文本；可选单个文件，或选文件夹批量导入其中的词库（含子文件夹）"
                                 .into(),
-                            kind: Kind::Button {
-                                label: "选择文件…",
-                                action: Action::ImportDict,
+                            kind: Kind::Buttons {
+                                buttons: vec![
+                                    ("选择文件…", Action::ImportDict),
+                                    ("选择文件夹…", Action::ImportDictFolder),
+                                ],
                             },
                             enabled: true,
                             value: Value::None,
@@ -1798,7 +1823,7 @@ fn library_group(rt: &Runtime) -> Group {
             title: String::new(),
             desc: String::new(),
             kind: Kind::Note {
-                text: "还没有导入词库。点上方「选择文件…」导入本地词库，或接入雾凇拼音词库；每本词库都能单独启用、禁用、导出和删除。"
+                text: "还没有导入词库。点上方「选择文件…」导入单个词库，点「选择文件夹…」批量导入文件夹里的词库，或接入雾凇拼音词库；每本词库都能单独启用、禁用、导出和删除。"
                     .into(),
             },
             enabled: true,
@@ -1813,8 +1838,10 @@ fn library_group(rt: &Runtime) -> Group {
     }
 }
 
-/// 「词库与同步」页的「GitHub 账号同步」组。
+/// 「词库与同步」页的账号同步组（GitHub / Gitee / GitLab / Gitea）。
 fn sync_group(s: &Settings, rt: &Runtime) -> Group {
+    let provider = s.sync.provider;
+    let provider_name = provider.label();
     let token_text = if rt.sync.token_saved {
         "令牌已保存"
     } else {
@@ -1844,24 +1871,73 @@ fn sync_group(s: &Settings, rt: &Runtime) -> Group {
         format!("仓库 {}", s.sync.repo.trim())
     };
     let note = format!(
-        "{token_text} · {last} · {repo_line}。配置、用户词库、学习记录、统计与自建词库双向合并；\
-         雾凇拼音（rime-ice）26 MB 不随同步上传，新设备上点「更新」重新下载。"
+        "{token_text} · {last} · {repo_line}。配置、用户词库、学习记录、统计与自建词库双向合并，\
+         支持 GitHub / Gitee / GitLab / Gitea（Forgejo）；雾凇拼音（rime-ice）26 MB 不随同步上传，\
+         新设备上点「更新」重新下载。"
+    );
+    let token_placeholder = match provider {
+        srf_config::SyncProvider::GitHub => "github_pat_… 或 ghp_…",
+        srf_config::SyncProvider::Gitee => "Gitee 私人令牌",
+        srf_config::SyncProvider::GitLab => "glpat-… 或 Project Access Token",
+        srf_config::SyncProvider::Gitea => "Gitea / Forgejo 访问令牌",
+    };
+    let token_desc = match provider {
+        srf_config::SyncProvider::GitHub => {
+            "Fine-grained token，对目标仓库有 Contents 读写；只在本机用 DPAPI 加密保存"
+        }
+        srf_config::SyncProvider::Gitee => {
+            "私人令牌，需要 projects 读写出入权限；只在本机用 DPAPI 加密保存"
+        }
+        srf_config::SyncProvider::GitLab => {
+            "Personal / Project Access Token，需要 api 或 write_repository 权限；只在本机用 DPAPI 加密保存"
+        }
+        srf_config::SyncProvider::Gitea => {
+            "访问令牌，需要仓库读写出入权限；只在本机用 DPAPI 加密保存"
+        }
+    };
+    let api_desc = format!(
+        "留空使用默认地址 {}；自建 Gitea / GitLab 等填完整根地址（如 https://git.example.com/api/v1）",
+        provider.default_api()
     );
     Group {
-        title: "GitHub 账号同步".into(),
-        note: "存到自己的仓库，多台设备双向合并".into(),
+        title: format!("{provider_name} 账号同步"),
+        note: "存到自己的仓库，多台设备双向合并；支持 GitHub / Gitee / GitLab / Gitea".into(),
         rows: vec![
             toggle(
                 s,
                 Id::SyncEnabled,
                 "启用账号同步",
-                "把配置、用户词库、学习记录、统计与自建导入词库存到自己的 GitHub 仓库",
+                "把配置、用户词库、学习记录、统计与自建导入词库存到自己的 git 仓库",
+                true,
+            ),
+            row(
+                Id::SyncProvider,
+                "同步服务商",
+                "GitHub / Gitee / GitLab / Gitea（Forgejo 选 Gitea 并填自建 API 地址）",
+                Kind::Select(vec![
+                    "GitHub".into(),
+                    "Gitee".into(),
+                    "GitLab".into(),
+                    "Gitea / Forgejo".into(),
+                ]),
+                s,
+                true,
+            ),
+            row(
+                Id::SyncApiBase,
+                "API 根地址",
+                &api_desc,
+                Kind::Text {
+                    placeholder: provider.default_api(),
+                    secret: false,
+                },
+                s,
                 true,
             ),
             row(
                 Id::SyncRepo,
                 "同步仓库",
-                "GitHub 上的 owner/repo，建议用私有仓库",
+                "仓库路径 owner/repo，建议用私有仓库",
                 Kind::Text {
                     placeholder: "owner/repo",
                     secret: false,
@@ -1883,9 +1959,9 @@ fn sync_group(s: &Settings, rt: &Runtime) -> Group {
             row(
                 Id::SyncToken,
                 "访问令牌",
-                "Fine-grained token，对目标仓库有 Contents 读写；只在本机用 DPAPI 加密保存",
+                token_desc,
                 Kind::Text {
-                    placeholder: "github_pat_… 或 ghp_…",
+                    placeholder: token_placeholder,
                     secret: true,
                 },
                 s,
@@ -1916,7 +1992,7 @@ fn sync_group(s: &Settings, rt: &Runtime) -> Group {
                 id: None,
                 gate: None,
                 title: "断开账号".into(),
-                desc: "删除本机保存的访问令牌；不会删除 GitHub 仓库里的数据".into(),
+                desc: format!("删除本机保存的访问令牌；不会删除 {provider_name} 仓库里的数据"),
                 kind: Kind::Button {
                     label: "断开",
                     action: Action::SyncLogout,
@@ -1954,6 +2030,40 @@ mod tests {
             set(&mut s, id, v.clone());
             assert_eq!(get(&s, id), v, "{id:?} 写进去读不回来");
         }
+    }
+
+    #[test]
+    fn sync_provider_rows_update_and_switching_clears_api_base() {
+        let mut s = Settings::default();
+        // 默认 GitHub；选择 Gitee 后 API 基址清空、发给 UI 的状态跟着变。
+        assert_eq!(get(&s, Id::SyncProvider), Value::Index(0));
+        assert_eq!(get(&s, Id::SyncApiBase), Value::Text(String::new()));
+        set(
+            &mut s,
+            Id::SyncApiBase,
+            Value::Text("https://gitee.example.com/api/v5/".into()),
+        );
+        assert_eq!(s.sync.api_base, "https://gitee.example.com/api/v5");
+        let before = get(&s, Id::SyncApiBase);
+        set(&mut s, Id::SyncProvider, Value::Index(1));
+        assert_eq!(s.sync.provider, srf_config::SyncProvider::Gitee);
+        assert_eq!(get(&s, Id::SyncApiBase), Value::Text(String::new()));
+        assert_ne!(get(&s, Id::SyncApiBase), before);
+        // 再点一次同一个服务商不会清掉已填的 API 基址。
+        set(
+            &mut s,
+            Id::SyncApiBase,
+            Value::Text("https://g.example/api/v5".into()),
+        );
+        set(&mut s, Id::SyncProvider, Value::Index(1));
+        assert_eq!(s.sync.api_base, "https://g.example/api/v5");
+        set(&mut s, Id::SyncProvider, Value::Index(2));
+        assert_eq!(s.sync.provider, srf_config::SyncProvider::GitLab);
+        set(&mut s, Id::SyncProvider, Value::Index(3));
+        assert_eq!(s.sync.provider, srf_config::SyncProvider::Gitea);
+        // 越界索引回落到 GitHub
+        set(&mut s, Id::SyncProvider, Value::Index(99));
+        assert_eq!(s.sync.provider, srf_config::SyncProvider::GitHub);
     }
 
     #[test]
@@ -2006,6 +2116,30 @@ mod tests {
             }
         ));
         assert!(matches!(group.rows[1].kind, Kind::Note { .. }));
+    }
+
+    #[test]
+    fn import_row_offers_single_file_and_folder_batch() {
+        let s = Settings::default();
+        let rt = Runtime::default();
+        let pane = &panes(&s, &rt)[2];
+        let row = pane
+            .groups
+            .iter()
+            .flat_map(|g| g.rows.iter())
+            .find(|r| r.title == "导入第三方词库")
+            .expect("词库页应有导入第三方词库行");
+        match &row.kind {
+            Kind::Buttons { buttons } => {
+                assert!(buttons.iter().any(|(label, action)| {
+                    *label == "选择文件…" && *action == Action::ImportDict
+                }));
+                assert!(buttons.iter().any(|(label, action)| {
+                    *label == "选择文件夹…" && *action == Action::ImportDictFolder
+                }));
+            }
+            _ => panic!("导入第三方词库应是动作按钮行"),
+        }
     }
 
     #[test]

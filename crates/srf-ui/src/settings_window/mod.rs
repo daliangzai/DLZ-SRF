@@ -770,7 +770,10 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
             WM_TEST_FOCUS => {
                 if let Some(st) = state_of(hwnd) {
                     if let Some(&id) = Id::ALL.get(wparam.0)
-                        && matches!(id, Id::SyncRepo | Id::SyncBranch | Id::SyncToken)
+                        && matches!(
+                            id,
+                            Id::SyncApiBase | Id::SyncRepo | Id::SyncBranch | Id::SyncToken
+                        )
                     {
                         st.text_edit = Some(TextField::Id(id));
                         let _ = InvalidateRect(Some(hwnd), None, false);
@@ -1318,6 +1321,7 @@ fn key_down(vk: i32) -> bool {
 fn text_limit(id: Id) -> usize {
     match id {
         Id::SyncToken => 300,
+        Id::SyncApiBase => 200,
         _ => 120,
     }
 }
@@ -1419,6 +1423,7 @@ fn run_action(st: &mut WindowState, action: Action) {
             spec::set(&mut st.settings, Id::Correction, Value::List(defaults));
         }
         Action::ImportDict => import_dict(st.hwnd, st),
+        Action::ImportDictFolder => import_dict_folder(st.hwnd, st),
         Action::UpdateRimeIce => update_rime_ice(st.hwnd, st),
         Action::SyncNow => sync_now(st.hwnd, st),
         Action::SyncLogout => sync_logout(st),
@@ -1682,12 +1687,17 @@ fn sync_now(hwnd: HWND, st: &mut WindowState) {
         st.toast(err.to_string());
         return;
     }
+    if let Err(err) = srf_sync::resolved_api_base(&st.settings.sync) {
+        st.toast(err.to_string());
+        return;
+    }
     if let Err(err) = st.settings.save(&st.path) {
         st.toast(format!("保存配置失败：{err}"));
         return;
     }
     st.saved = st.settings.clone();
-    st.toast("正在同步 GitHub 仓库…");
+    let provider_name = st.settings.sync.provider.label();
+    st.toast(format!("正在同步 {provider_name} 仓库…"));
     unsafe {
         let _ = InvalidateRect(Some(hwnd), None, false);
         let _ = windows::Win32::Graphics::Gdi::UpdateWindow(hwnd);
@@ -1730,8 +1740,11 @@ fn sync_logout(st: &mut WindowState) {
     match srf_sync::token::clear_token(&st.path) {
         Ok(()) => {
             st.settings.sync.token.clear();
+            let provider_name = st.settings.sync.provider.label();
             refresh_runtime(st);
-            st.toast("已删除本机保存的访问令牌；GitHub 仓库里的数据不受影响");
+            st.toast(format!(
+                "已删除本机保存的访问令牌；{provider_name} 仓库里的数据不受影响"
+            ));
         }
         Err(err) => st.toast(format!("删除访问令牌失败：{err}")),
     }
@@ -1786,6 +1799,66 @@ fn import_dict(hwnd: HWND, st: &mut WindowState) {
                 }
             ));
             let _ = report;
+            refresh_runtime(st);
+        }
+        Err(err) => st.toast(err),
+    }
+}
+
+/// 选文件夹 → 递归收集词库文件逐个导入 → 让引擎退出重读。
+///
+/// 单个文件失败不影响其余文件；结果用一条提示汇总，失败详情写进日志。
+fn import_dict_folder(hwnd: HWND, st: &mut WindowState) {
+    let Some(dir) = pick_folder(hwnd, "选择要批量导入的词库文件夹") else {
+        return;
+    };
+    let table = srf_engine::syllable::SyllableTable::with_correction(
+        &st.settings.engine.fuzzy_pairs(),
+        &st.settings.engine.correction_pairs(),
+    );
+    match srf_engine::libraries::import_folder(&st.runtime.user_dir, &table, &dir) {
+        Ok(batch) => {
+            let folder = dir.file_name().and_then(|n| n.to_str()).unwrap_or("文件夹");
+            if batch.imported.is_empty() {
+                let reason = batch
+                    .failed
+                    .first()
+                    .map(|(_, e)| e.as_str())
+                    .unwrap_or("没有可导入的词库");
+                st.toast(format!(
+                    "「{folder}」里 {} 个文件都没导入成功：{reason}",
+                    batch.failed.len()
+                ));
+                return;
+            }
+            let enabled = batch.imported.iter().any(|m| m.enabled);
+            if enabled {
+                srf_ipc::shm::request_shutdown();
+            }
+            let failed = if batch.failed.is_empty() {
+                String::new()
+            } else {
+                let (path, err) = &batch.failed[0];
+                let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("文件");
+                let reason: String = err.chars().take(36).collect();
+                format!("，{} 个文件失败（{name}：{reason}）", batch.failed.len())
+            };
+            let names: Vec<&str> = batch.imported.iter().map(|m| m.name.as_str()).collect();
+            let names = if names.len() <= 3 {
+                names.join("、")
+            } else {
+                format!("{} 等", names[..3].join("、"))
+            };
+            st.toast(format!(
+                "从「{folder}」导入 {} 本词库（{names}），共 {} 条{failed}；{}",
+                batch.imported.len(),
+                batch.total_entries,
+                if enabled {
+                    "引擎重启后生效"
+                } else {
+                    "可在列表里启用"
+                }
+            ));
             refresh_runtime(st);
         }
         Err(err) => st.toast(err),

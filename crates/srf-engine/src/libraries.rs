@@ -184,7 +184,8 @@ fn fnv1a(bytes: &[u8]) -> u32 {
 
 /// 给新导入的词库挑一个可用 id：同名同类型的目录已存在就沿用它（等同更新），
 /// 同名但不同类型的目录已存在就追加 `-2`、`-3`…，不覆盖别的词库。
-fn choose_id(user_dir: &Path, base: &str, kind: &str) -> String {
+fn choose_id(user_dir: &Path, base: &str, kind: &str, source: &Path) -> String {
+    let source = source.display().to_string();
     let mut candidate = base.to_string();
     if candidate == RIME_ICE_ID && kind != "rime-ice" {
         candidate.push_str("-lib");
@@ -196,7 +197,9 @@ fn choose_id(user_dir: &Path, base: &str, kind: &str) -> String {
             return candidate;
         }
         match read_meta(user_dir, &candidate) {
-            Ok(meta) if meta.kind == kind => return candidate,
+            // 同一个来源文件重复导入：更新原来那本，保留启用状态与权重缩放。
+            // 只是同名但来自别处的文件要新建一本，不能互相覆盖。
+            Ok(meta) if meta.kind == kind && meta.source == source => return candidate,
             _ if n == 1 => {
                 candidate = format!("{base}-2");
                 n = 2;
@@ -499,7 +502,7 @@ pub fn import_file(
             raw.to_string()
         }
     };
-    let id = choose_id(user_dir, &slug_id(&title), kind);
+    let id = choose_id(user_dir, &slug_id(&title), kind, path);
     let old = read_meta(user_dir, &id).ok();
 
     let dir = library_dir(user_dir, &id);
@@ -531,6 +534,90 @@ pub fn import_file(
     };
     save_meta(user_dir, &meta)?;
     Ok((meta, report))
+}
+
+/// 批量导入时认的词库文件扩展名。
+const IMPORTABLE_EXTS: &[&str] = &["scel", "txt", "dict", "kvd"];
+
+/// 收集文件夹（含子文件夹，最多下钻 8 层）里可批量导入的词库文件，按路径排序。
+///
+/// 只按扩展名筛：`.scel`、`.txt`、`.dict`、`.kvd`。读不出来的文件留给
+/// [`import_folder`] 记成失败项，不影响其他文件。
+pub fn collect_import_files(dir: &Path) -> Result<Vec<PathBuf>, String> {
+    if !dir.is_dir() {
+        return Err(format!("{} 不是文件夹", dir.display()));
+    }
+    fn walk(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) -> Result<(), String> {
+        let entries = std::fs::read_dir(dir)
+            .map_err(|e| format!("读取文件夹 {} 失败：{e}", dir.display()))?;
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if name.starts_with('.') {
+                continue;
+            }
+            if path.is_dir() {
+                if depth < 8 {
+                    walk(&path, depth + 1, out)?;
+                }
+            } else if path.is_file() {
+                let importable = path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(|e| e.to_ascii_lowercase())
+                    .is_some_and(|e| IMPORTABLE_EXTS.contains(&e.as_str()));
+                if importable {
+                    out.push(path);
+                }
+            }
+        }
+        Ok(())
+    }
+    let mut files = Vec::new();
+    walk(dir, 0, &mut files)?;
+    files.sort();
+    Ok(files)
+}
+
+/// 批量导入的结果：成功了哪些、失败了哪些。
+#[derive(Debug, Default, Clone)]
+pub struct BatchImport {
+    /// 成功导入/更新的词库。
+    pub imported: Vec<LibraryMeta>,
+    /// 失败的文件及原因。
+    pub failed: Vec<(PathBuf, String)>,
+    /// 成功导入的词条总数。
+    pub total_entries: usize,
+}
+
+/// 把文件夹里所有词库文件逐个导入成独立词库。
+///
+/// 单个文件失败只记进 `failed`，继续处理剩余文件；文件夹里一个词库文件
+/// 都没找到时返回错误。
+pub fn import_folder(
+    user_dir: &Path,
+    table: &SyllableTable,
+    dir: &Path,
+) -> Result<BatchImport, String> {
+    let files = collect_import_files(dir)?;
+    if files.is_empty() {
+        return Err(format!(
+            "{} 里没有找到词库文件（支持 .scel / .txt / .dict / .kvd）",
+            dir.display()
+        ));
+    }
+    let mut batch = BatchImport::default();
+    for path in files {
+        match import_file(user_dir, table, &path) {
+            Ok((meta, _)) => {
+                batch.total_entries += meta.entries;
+                batch.imported.push(meta);
+            }
+            Err(err) => batch.failed.push((path, err)),
+        }
+    }
+    Ok(batch)
 }
 
 fn strip_known_ext(name: &str) -> &str {
@@ -734,6 +821,43 @@ mod tests {
         std::fs::write(&b, "测试\tce shi\t1\n").unwrap();
         let (other, _) = import_file(&user, &t, &b).unwrap();
         assert_ne!(other.id, RIME_ICE_ID);
+        let _ = std::fs::remove_dir_all(&user);
+    }
+
+    #[test]
+    fn folder_import_collects_nested_files_and_isolates_failures() {
+        let user = temp_user("folder");
+        let pack = user.join("pack");
+        std::fs::create_dir_all(pack.join("子目录")).unwrap();
+        std::fs::write(pack.join("a.txt"), "算力\tsuan li\t500\n").unwrap();
+        std::fs::write(pack.join("子目录").join("b.txt"), "算例\tsuan li\t400\n").unwrap();
+        std::fs::write(pack.join("坏词库.txt"), "没有音节的行\n").unwrap();
+        std::fs::write(pack.join("说明.md"), "不是词库").unwrap();
+
+        let t = table();
+        let files = collect_import_files(&pack).unwrap();
+        assert_eq!(files.len(), 3, "只收可导入扩展名，含子目录：{files:?}");
+
+        let batch = import_folder(&user, &t, &pack).unwrap();
+        assert_eq!(batch.imported.len(), 2);
+        assert_eq!(batch.total_entries, 2);
+        assert_eq!(batch.failed.len(), 1);
+        assert!(batch.failed[0].0.ends_with("坏词库.txt"));
+        assert_eq!(list(&user).len(), 2);
+
+        // 同名但来自不同文件夹：新建一本，不覆盖已有词库
+        let other = user.join("其他");
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(other.join("a.txt"), "算力\tsuan li\t100\n").unwrap();
+        let (second, _) = import_file(&user, &t, &other.join("a.txt")).unwrap();
+        assert_ne!(second.id, "a");
+        assert_eq!(list(&user).len(), 3);
+
+        // 文件夹里一个词库文件都没有：报错
+        let empty = user.join("空文件夹");
+        std::fs::create_dir_all(&empty).unwrap();
+        let err = import_folder(&user, &t, &empty).unwrap_err();
+        assert!(err.contains("没有找到词库文件"), "{err}");
         let _ = std::fs::remove_dir_all(&user);
     }
 }

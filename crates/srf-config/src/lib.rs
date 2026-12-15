@@ -522,14 +522,118 @@ impl Default for App {
     }
 }
 
-/// GitHub 账号同步：把配置、用户词库与导入词库存到自己的一个仓库里。
+/// 同步服务商：GitHub、Gitee、GitLab、Gitea（含 Forgejo）。
 ///
+/// 配置里写成小写字符串（`provider = "github"`）；旧配置没有这个字段时取 GitHub。
+/// 读到无法识别的值时回落到 GitHub，避免一个拼写错误让整份配置加载失败。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SyncProvider {
+    #[default]
+    GitHub,
+    Gitee,
+    GitLab,
+    Gitea,
+}
+
+impl SyncProvider {
+    pub const ALL: [SyncProvider; 4] = [
+        SyncProvider::GitHub,
+        SyncProvider::Gitee,
+        SyncProvider::GitLab,
+        SyncProvider::Gitea,
+    ];
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "github" => Some(Self::GitHub),
+            "gitee" => Some(Self::Gitee),
+            "gitlab" => Some(Self::GitLab),
+            "gitea" | "forgejo" => Some(Self::Gitea),
+            _ => None,
+        }
+    }
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::GitHub => "github",
+            Self::Gitee => "gitee",
+            Self::GitLab => "gitlab",
+            Self::Gitea => "gitea",
+        }
+    }
+
+    /// 界面与错误提示里的名字。
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::GitHub => "GitHub",
+            Self::Gitee => "Gitee",
+            Self::GitLab => "GitLab",
+            Self::Gitea => "Gitea",
+        }
+    }
+
+    /// 默认 API 根地址（末尾不带斜杠）。
+    pub fn default_api(self) -> &'static str {
+        match self {
+            Self::GitHub => "https://api.github.com",
+            Self::Gitee => "https://gitee.com/api/v5",
+            Self::GitLab => "https://gitlab.com/api/v4",
+            Self::Gitea => "https://gitea.com/api/v1",
+        }
+    }
+
+    /// 命令行 `srf sync login` 没给 `--token` 时读取的环境变量名。
+    pub fn token_env(self) -> &'static str {
+        match self {
+            Self::GitHub => "GITHUB_TOKEN",
+            Self::Gitee => "GITEE_TOKEN",
+            Self::GitLab => "GITLAB_TOKEN",
+            Self::Gitea => "GITEA_TOKEN",
+        }
+    }
+
+    pub fn index(self) -> usize {
+        Self::ALL.iter().position(|p| *p == self).unwrap_or(0)
+    }
+
+    pub fn from_index(index: usize) -> Self {
+        Self::ALL.get(index).copied().unwrap_or_default()
+    }
+}
+
+impl Serialize for SyncProvider {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        serializer.serialize_str(self.id())
+    }
+}
+
+impl<'de> Deserialize<'de> for SyncProvider {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let value = String::deserialize(deserializer)?;
+        Ok(Self::parse(&value).unwrap_or_default())
+    }
+}
+
+/// 账号同步：把配置、用户词库与导入词库存到自己的一个 git 仓库里。
+///
+/// 支持 GitHub、Gitee、GitLab、Gitea（含 Forgejo）。`api_base` 留空时用服务商的
+/// 默认 API 根地址，自建实例可填完整地址（如 `https://git.example.com/api/v1`）。
 /// 令牌只在本机用 DPAPI 加密保存（`.srf-sync/token`），不进 `config.toml`；
 /// `token` 字段标了 `serde(skip)`，只给设置界面和内存里的 `Settings` 传递用。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Sync {
     pub enabled: bool,
+    /// 同步服务商，旧配置缺省为 GitHub。
+    pub provider: SyncProvider,
+    /// 自定义 API 根地址；留空用 `provider.default_api()`。
+    pub api_base: String,
     /// `owner/repo`。
     pub repo: String,
     pub branch: String,
@@ -545,6 +649,8 @@ impl Default for Sync {
     fn default() -> Self {
         Self {
             enabled: false,
+            provider: SyncProvider::GitHub,
+            api_base: String::new(),
             repo: String::new(),
             branch: "main".into(),
             auto: true,
@@ -830,12 +936,13 @@ impl Settings {
         if self.dict.user_dir.as_os_str().is_empty() {
             self.dict.user_dir = defaults.user_dir;
         }
-        // 同步配置：仓库名与分支去掉首尾空白，空分支回到 main；令牌不在配置文件里。
+        // 同步配置：仓库名与分支去掉首尾空白，空分支回到 main；去掉 API 地址尾部斜杠。
         self.sync.repo = self.sync.repo.trim().to_string();
         self.sync.branch = self.sync.branch.trim().to_string();
         if self.sync.branch.is_empty() {
             self.sync.branch = "main".into();
         }
+        self.sync.api_base = self.sync.api_base.trim().trim_end_matches('/').to_string();
         self.sync.device = self.sync.device.trim().to_string();
         if self.sync.device.is_empty() {
             self.sync.device = default_device_name();
@@ -932,6 +1039,37 @@ mod tests {
             s.cloud.timeout_ms, 50,
             "老配置的 0 要抬到滑块最小刻度，否则界面显示与存盘值不一致"
         );
+    }
+
+    #[test]
+    fn sync_provider_defaults_and_serde() {
+        // 旧配置没有 provider / api_base：按 GitHub 处理。
+        let s: Settings = toml::from_str("[sync]\nrepo = \"me/notes\"\n").unwrap();
+        assert_eq!(s.sync.provider, SyncProvider::GitHub);
+        assert_eq!(s.sync.api_base, "");
+        assert_eq!(s.sync.provider.default_api(), "https://api.github.com");
+
+        // 其他服务商与自建实例地址。
+        let raw =
+            "[sync]\nprovider = \"gitee\"\napi_base = \"https://gitee.example.com/api/v5/\"\n";
+        let mut s: Settings = toml::from_str(raw).unwrap();
+        assert_eq!(s.sync.provider, SyncProvider::Gitee);
+        s.sanitize();
+        assert_eq!(s.sync.api_base, "https://gitee.example.com/api/v5");
+
+        // 无法识别的值回落到 GitHub，不让整份配置读失败。
+        let s: Settings = toml::from_str("[sync]\nprovider = \"svn\"\n").unwrap();
+        assert_eq!(s.sync.provider, SyncProvider::GitHub);
+
+        // 枚举的索引与名字一一对应，供设置界面下拉使用。
+        for (i, p) in SyncProvider::ALL.iter().enumerate() {
+            assert_eq!(p.index(), i);
+            assert_eq!(SyncProvider::from_index(i), *p);
+            assert_eq!(SyncProvider::parse(p.id()), Some(*p));
+            assert_eq!(SyncProvider::parse(p.label()), Some(*p));
+        }
+        assert_eq!(SyncProvider::parse("forgejo"), Some(SyncProvider::Gitea));
+        assert_eq!(SyncProvider::parse("nope"), None);
     }
 
     #[test]
