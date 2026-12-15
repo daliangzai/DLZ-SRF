@@ -99,12 +99,35 @@ impl RemoteSnapshot {
     }
 }
 
+/// 访问远端的路由。系统代理下的大请求在部分代理节点上会被改成 401，
+/// 直连常常又快又稳；所以代理存在时按「直连 → DoH 直连（绕过被 hosts 指到
+/// 127.0.0.1 的域名）→ 系统代理」探测一次并记住可用的那条。
+#[derive(Debug, Clone, PartialEq)]
+enum Route {
+    /// 不走代理，走系统 DNS（含 hosts）。
+    Direct,
+    /// 不走代理，用 DoH 解析域名（curl `--doh-url`）。
+    DirectDoh(String),
+    /// 不走代理，把域名固定解析到探测到的 IP（`--resolve`），后续请求不再重复 DoH。
+    Resolve(String),
+    /// 走系统代理。
+    Proxy(String),
+}
+
+const DOH_URL: &str = "https://doh.pub/dns-query";
+
+enum RouteChoice {
+    Route(Route),
+    Response(u16, String),
+}
+
 pub struct Client {
     provider: SyncProvider,
     token: String,
     repo: String,
     api: String,
     work_dir: PathBuf,
+    route: std::sync::Mutex<Option<Route>>,
 }
 
 impl Client {
@@ -121,6 +144,7 @@ impl Client {
             repo,
             api,
             work_dir,
+            route: std::sync::Mutex::new(None),
         })
     }
 
@@ -143,6 +167,37 @@ impl Client {
         }
     }
 
+    fn is_loopback_api(&self) -> bool {
+        ["http://127.", "http://localhost", "http://[::1]"]
+            .iter()
+            .any(|prefix| self.api.starts_with(prefix))
+    }
+
+    /// 从 API 根地址取 host 与端口（给 `curl --resolve` 用）。
+    fn api_host_port(&self) -> (String, u16) {
+        let rest = self.api.split("://").nth(1).unwrap_or("");
+        let authority = rest.split('/').next().unwrap_or("");
+        match authority.rsplit_once(':') {
+            Some((host, port)) => (
+                host.to_string(),
+                port.parse::<u16>()
+                    .unwrap_or(if self.api.starts_with("https://") {
+                        443
+                    } else {
+                        80
+                    }),
+            ),
+            None => (
+                authority.to_string(),
+                if self.api.starts_with("https://") {
+                    443
+                } else {
+                    80
+                },
+            ),
+        }
+    }
+
     /// 发一次请求，返回 (HTTP 状态码, 响应文本)。curl 自身失败（网络错误）才返回 Err。
     /// 对网络抖动、401/429/5xx 做几次短暂重试，避免一次同步中途被代理掉线打断。
     fn raw(
@@ -151,22 +206,102 @@ impl Client {
         path: &str,
         body: Option<&[u8]>,
     ) -> Result<(u16, String), SyncError> {
+        let route = match self.resolve_route(method, path, body)? {
+            RouteChoice::Route(route) => route,
+            // 所有路由都给出可重试状态（多半是令牌无效/限流），交回上层统一报错。
+            RouteChoice::Response(status, text) => return Ok((status, text)),
+        };
+        let result = self.raw_with_retry(&route, method, path, body);
+        if result.is_err() && !self.is_loopback_api() {
+            // 缓存的路由彻底失效(比如代理节点挂了)：清掉，下次请求重新探测。
+            if let Ok(mut guard) = self.route.lock() {
+                *guard = None;
+            }
+        }
+        result
+    }
+
+    /// 首次请求时按可用性挑一条路由并记住；本机回环地址(测试 mock)始终直连。
+    fn resolve_route(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<&[u8]>,
+    ) -> Result<RouteChoice, SyncError> {
+        if self.is_loopback_api() {
+            return Ok(RouteChoice::Route(Route::Direct));
+        }
+        let mut guard = match self.route.lock() {
+            Ok(g) => g,
+            Err(e) => e.into_inner(),
+        };
+        if let Some(route) = guard.clone() {
+            return Ok(RouteChoice::Route(route));
+        }
+        let mut candidates = vec![Route::Direct, Route::DirectDoh(DOH_URL.to_string())];
+        if let Some(proxy) = system_proxy() {
+            candidates.push(Route::Proxy(proxy));
+        }
+        let mut last_response: Option<(u16, String)> = None;
+        let mut last_err: Option<SyncError> = None;
+        for route in candidates {
+            match self.raw_once(&route, method, path, body) {
+                Ok((status, text, remote_ip)) => {
+                    if !Self::is_retryable_status(status, &text) {
+                        let chosen = match &route {
+                            // 记住探测到的 IP，后续请求不再每次做 DoH 解析。
+                            Route::DirectDoh(_) if !remote_ip.is_empty() && remote_ip != "::1" => {
+                                Route::Resolve(remote_ip)
+                            }
+                            other => other.clone(),
+                        };
+                        *guard = Some(chosen.clone());
+                        return Ok(RouteChoice::Route(chosen));
+                    }
+                    last_response = Some((status, text));
+                }
+                Err(e) => last_err = Some(e),
+            }
+        }
+        if let Some((status, text)) = last_response {
+            return Ok(RouteChoice::Response(status, text));
+        }
+        Err(last_err.unwrap_or_else(|| SyncError::Message("网络请求失败".into())))
+    }
+
+    fn is_retryable_status(status: u16, text: &str) -> bool {
+        let limited = status == 403 && {
+            let lower = text.to_ascii_lowercase();
+            lower.contains("rate limit") || lower.contains("abuse")
+        };
+        matches!(status, 401 | 429 | 500 | 502 | 503 | 504) || limited
+    }
+
+    fn raw_with_retry(
+        &self,
+        route: &Route,
+        method: &str,
+        path: &str,
+        body: Option<&[u8]>,
+    ) -> Result<(u16, String), SyncError> {
         let mut last_err: Option<SyncError> = None;
         const ATTEMPTS: u32 = 5;
         for attempt in 0..ATTEMPTS {
             if attempt > 0 {
-                // 指数退避：代理/令牌服务偶发的 401、限流与断连通常过一两秒就恢复。
+                // 指数退避：偶发的 401、限流与断连通常过一两秒就恢复。
                 let backoff = 800u64 << attempt.min(4);
                 std::thread::sleep(std::time::Duration::from_millis(backoff));
             }
-            match self.raw_once(method, path, body) {
-                Ok((status, text)) => {
-                    let limited = status == 403 && {
-                        let lower = text.to_ascii_lowercase();
-                        lower.contains("rate limit") || lower.contains("abuse")
-                    };
-                    let retryable = matches!(status, 401 | 429 | 500 | 502 | 503 | 504) || limited;
-                    if retryable && attempt + 1 < ATTEMPTS {
+            match self.raw_once(route, method, path, body) {
+                Ok((status, text, _)) => {
+                    if Self::is_retryable_status(status, &text) && attempt + 1 < ATTEMPTS {
+                        // GitHub 次级速率限制要求「等几分钟」，普通抖动一两秒就够。
+                        let wait = if matches!(status, 403 | 429) {
+                            15_000u64 << attempt.min(2)
+                        } else {
+                            800u64 << attempt.min(4)
+                        };
+                        std::thread::sleep(std::time::Duration::from_millis(wait));
                         last_err = Some(SyncError::Message(format!("HTTP {status}")));
                         continue;
                     }
@@ -181,10 +316,11 @@ impl Client {
 
     fn raw_once(
         &self,
+        route: &Route,
         method: &str,
         path: &str,
         body: Option<&[u8]>,
-    ) -> Result<(u16, String), SyncError> {
+    ) -> Result<(u16, String, String), SyncError> {
         let url = format!("{}{}", self.api, path);
         let mut cmd = Command::new("curl.exe");
         cmd.arg("-sS")
@@ -194,11 +330,26 @@ impl Client {
             .arg(if body.is_some() { "600" } else { "120" });
         // 环境变量没设代理时沿用 Windows 当前用户的系统代理，从资源管理器/托盘启动的程序也能联网。
         // 本机回环地址（测试用的 mock 服务）不走代理。
-        let loopback = ["http://127.", "http://localhost", "http://[::1]"]
-            .iter()
-            .any(|prefix| self.api.starts_with(prefix));
-        if !loopback && let Some(proxy) = system_proxy() {
-            cmd.arg("--proxy").arg(proxy);
+        let loopback = self.is_loopback_api();
+        if !loopback {
+            match route {
+                Route::Direct => {
+                    cmd.arg("--noproxy").arg("*");
+                }
+                Route::DirectDoh(doh) => {
+                    cmd.arg("--noproxy").arg("*").arg("--doh-url").arg(doh);
+                }
+                Route::Resolve(ip) => {
+                    let (host, port) = self.api_host_port();
+                    cmd.arg("--noproxy")
+                        .arg("*")
+                        .arg("--resolve")
+                        .arg(format!("{host}:{port}:{ip}"));
+                }
+                Route::Proxy(proxy) => {
+                    cmd.arg("--proxy").arg(proxy);
+                }
+            }
         }
         cmd.arg("-X")
             .arg(method)
@@ -217,7 +368,7 @@ impl Client {
                 cmd.arg("Accept: application/json");
             }
         }
-        cmd.arg("-w").arg("\n%{http_code}");
+        cmd.arg("-w").arg("\n%{http_code}\n%{remote_ip}");
         let mut body_path: Option<PathBuf> = None;
         if let Some(data) = body {
             std::fs::create_dir_all(&self.work_dir)?;
@@ -259,6 +410,9 @@ impl Client {
             return Err(SyncError::Message(format!("curl 请求失败：{brief}")));
         }
         let text = String::from_utf8_lossy(&output.stdout).into_owned();
+        let (text, remote_ip) = text
+            .rsplit_once('\n')
+            .ok_or_else(|| SyncError::Message("curl 没有返回远端地址".into()))?;
         let (body_text, status) = text
             .rsplit_once('\n')
             .ok_or_else(|| SyncError::Message("curl 没有返回 HTTP 状态码".into()))?;
@@ -266,7 +420,7 @@ impl Client {
             .trim()
             .parse()
             .map_err(|_| SyncError::Message(format!("curl 返回了无法识别的状态码：{status}")))?;
-        Ok((status, body_text.to_string()))
+        Ok((status, body_text.to_string(), remote_ip.trim().to_string()))
     }
 
     fn json(
@@ -333,7 +487,7 @@ impl Client {
             hint
         };
         Err(SyncError::Message(format!(
-            "{hint}（HTTP {status}）：{msg}"
+            "{hint}（HTTP {status}，{method} {path}）：{msg}"
         )))
     }
 
@@ -502,13 +656,28 @@ impl Client {
         changes: &[Change],
     ) -> Result<String, SyncError> {
         let repo_path = format!("/repos/{}", self.repo);
-        // 先把所有要新建的 blob 并发上传（每批最多 6 个），减少代理下逐个等待的时间。
+        // 先把所有要新建的 blob 并发上传（每批最多 4 个），减少代理下逐个等待的时间。
+        // 创建 blob 属于 GitHub 的「内容生成」请求，短时间超过约 80 次/分钟会触发
+        // 次级速率限制（403），所以按 0.9 秒一个的节奏限速。
+        let pace = std::sync::Mutex::new(
+            std::time::Instant::now()
+                .checked_sub(std::time::Duration::from_secs(1))
+                .unwrap_or_else(std::time::Instant::now),
+        );
         let uploads: Vec<(usize, &[u8])> = changes
             .iter()
             .enumerate()
             .filter_map(|(i, c)| c.content.as_deref().map(|b| (i, b)))
             .collect();
-        let results = parallel_map(&uploads, 8, |(_, bytes)| {
+        let results = parallel_map(&uploads, 4, |(_, bytes)| {
+            {
+                let mut next = pace.lock().unwrap_or_else(|e| e.into_inner());
+                let now = std::time::Instant::now();
+                if *next > now {
+                    std::thread::sleep(*next - now);
+                }
+                *next = std::time::Instant::now() + std::time::Duration::from_millis(900);
+            }
             let body = json!({
                 "content": b64::encode(bytes),
                 "encoding": "base64",
@@ -526,7 +695,14 @@ impl Client {
         });
         let mut blob_shas: Vec<Option<String>> = vec![None; changes.len()];
         for (item, result) in uploads.iter().zip(results) {
-            blob_shas[item.0] = Some(result?);
+            let sha = result.map_err(|e| {
+                SyncError::Message(format!(
+                    "上传 {}（{} 字节）失败：{e}",
+                    changes[item.0].path,
+                    changes[item.0].content.as_ref().map(Vec::len).unwrap_or(0)
+                ))
+            })?;
+            blob_shas[item.0] = Some(sha);
         }
         let mut entries: Vec<Value> = Vec::new();
         for (i, change) in changes.iter().enumerate() {
