@@ -23,6 +23,11 @@
 | 时间感知排序（早上先出「早上」，深夜先出「晚安」）| 完成（可开关）|
 | 自造词（全拼选了词库外的词，下次它就成了候选）| 完成（读音要核得上才学）|
 | 中英混输开关（候选末尾附原样英文）| 完成 |
+| 自定义短语（任意编码前缀命中、置顶，可增删改）| 完成（`srf phrase`，`user\phrases.txt`）|
+| 日期 / 农历插件（`riqi`/`rq`/`nongli` 触发，固定第 3 位，可新增/修改/启停）| 完成（`srf plugin`，`user\date_plugins.toml`）|
+| 拆字 / 部件反查（`uu` + 部件拼音）| 完成（`uunvzi` → 好）|
+| 英文词库补全（英文前缀补常见单词，保留原样英文候选）| 完成 |
+| 以词定字（组字中 `[` 取首字、`]` 取末字）| 完成 |
 | 中文标点成对自动补全（`【】`、`（）`、`“”`）| 完成 |
 | 中文输入下的原样英文候选 | 完成 |
 | 命令行试打 `srf type` | 完成 |
@@ -94,6 +99,8 @@ data/
   fixtures/     搜狗 13.10.0.8469 安装目录与个人目录快照（不入库）
   lexicon-src/  rime-ice 词典原件（不入库，脚本拉取）
   lexicon.txt   生成的词库（不入库）
+  radicals.txt  拆字 / 部件反查表（`scripts/build-plugin-data.py` 从 rime-ice 生成，随引擎嵌入）
+  en_dict.txt   英文补全词表（同上）
   grammars/     词级语言模型（不入库，脚本拉取）
 scripts/
   check-env.ps1       工具链校验
@@ -170,10 +177,53 @@ srf dict rime-ice --ref <commit>     # 锁定版本；--from <目录> 可离线�
 下载按实测速度轮询镜像（fastly.jsdelivr → gcore → ghfast → GitHub raw），
 单次更新约十几秒。
 
+### 自定义短语、日期 / 农历插件、拆字与英文补全
+
+设置窗「短语与插件」页有全部开关与编辑器；四项功能也可以直接用命令行管理，改动后
+正在运行的引擎会自动退出重载。
+
+**自定义短语**（`<用户词库目录>\phrases.txt`，每行 `短语<Tab>编码[<Tab>权重]`）：输入编码
+或其前缀时候选置顶，选中即整条上屏。权重越大越靠前。
+
+**日期 / 农历插件**（`<用户词库目录>\date_plugins.toml`）：首次加载自动写入三条内置插件
+——「公历日期」`{year}年{month}月{day}日`、「公历短格式」`{year}-{month2}-{day2}`（均由
+`riqi` / `rq` / `date` 触发）、「农历日期」`农历{ganzhi}年{lunar_month}{lunar_day}`（`nongli` /
+`nl` / `lunar` 触发）。`riqi` 的前两个候选仍是「日期」「日企」，两个公历插件固定占第 3、4 位。
+模板支持 `{name}`、`${name}`、`$name` 三种写法，系统变量含
+
+```
+公历 {year} {year2} {month} {month2} {day} {day2} {hour} {hour2} {minute} {minute2} {second} {second2}
+星期 {week} {week_short} {week_num}    日期时间 {date} {time}    {Y} {m} {d} {H} {M} {S}
+农历 {lunar} {lunar_full} {lunar_year} {lunar_month} {lunar_day} {ganzhi} {zodiac} {shengxiao}
+```
+
+每条插件的 `vars` 可定义自定义变量，与系统变量同名时覆盖系统变量，最多递归展开 4 层。
+
+**拆字 / 部件反查**：输入 `uu`（TIP 统一小写，`uU` 等价）加部件拼音，如 `uunvzi` → 好；
+精确命中优先，否则按编码前缀补全，短编码优先。
+
+**英文补全**：英文前缀在候选末尾补全常见单词（`aban` → `abandon`、`appl` → `applaud` /
+`applause` / `apple`），末尾仍附原样英文候选；中文候选占满一页时为英文保留至多 3 个名额。
+
+**以词定字**：组字中按 `[` 把当前高亮候选的首字上屏、按 `]` 上屏末字；与 Shift 组合仍按
+标点处理。
+
+```powershell
+srf phrase list                                  # 看自定义短语
+srf phrase add "我的邮箱" mail 5                  # 短语 编码 权重
+srf phrase remove mail                            # 按文本或编码删除
+srf plugin list                                  # 看日期 / 农历插件
+srf plugin add --name 问候 --triggers hi --template "早上好，{year}"   # 新增
+srf plugin set date --enabled false              # 启用/禁用
+srf plugin test riqi --at "2026-12-15 09:00:00"  # 用指定时间试渲染
+srf phrase path / srf plugin path                # 打印文件所在路径
+```
+
 ### 同步到自己的 GitHub 仓库
 
 多台机器之间同步配置、用户词库 `user\words.txt`、学习记录 `user\learning.txt`、
-输入统计 `user\stats.tsv` 和自建导入词库（每本不超过 8 MB 的
+输入统计 `user\stats.tsv`、自定义短语 `user\phrases.txt`、日期插件
+`user\date_plugins.toml` 和自建导入词库（每本不超过 8 MB 的
 `dict.txt`、`meta.toml`、`original.*`）。雾凇拼音（rime-ice）约 26 MB，不参与同步，
 新机器上点「更新」重新下载即可。同步数据存在这个仓库里，所以建议用**私有仓库**。
 

@@ -82,6 +82,14 @@ pub struct TipState {
     /// 光标右侧字符，靠这条记账判断「再按一次闭符号是收尾，不是又打一个」。
     /// 中间按过任何别的键就作废。
     pub pending_pair: Option<(char, std::time::Instant)>,
+    /// 已经逐段选定、但还留在当前组字对象里的前缀文字。
+    ///
+    /// 段落候选（长句先选前一个词）以前是把组字结束掉再立刻开一个新的，
+    /// 微信这类宿主会在旧组字结束后的清理里把新组字一起终止，剩下的拼音
+    /// 就变成普通文字留在文档里。现在不结束组字，把选中的前缀并进同一个
+    /// 组字对象：用户看到「前缀 + 剩余拼音」，候选窗只按剩余拼音出候选。
+    /// 分窗显示时不写文档，前缀直接上屏，所以这里只记同窗显示用。
+    pub committed_prefix: String,
 }
 
 /// 记账的有效期。超过这个时间就不敢再假定光标还停在闭符号左边。
@@ -164,6 +172,7 @@ impl TipState {
             last_log_us: 0,
             display_table,
             pending_pair: None,
+            committed_prefix: String::new(),
         }
     }
 
@@ -296,14 +305,12 @@ impl TipState {
                         }
                     }
                     Outcome::Commit(text) => {
-                        self.end_composition(ctx, Some(&text));
+                        let full = self.take_commit_text(&text);
+                        self.end_composition(ctx, Some(&full));
                         true
                     }
                     Outcome::CommitPartial { text, rest } => {
-                        // 段落候选：先把这一段落进文档，剩下的拼音重开一个组字对象。
-                        // 会话里已经是 `rest`，`refresh` 走 `Start` 分支。
-                        self.end_composition(ctx, Some(&text));
-                        if !self.refresh(ctx) {
+                        if !self.handle_partial(ctx, &text) {
                             crate::log::log(format!(
                                 "段落上屏后无法继续组字，丢弃剩余拼音 {rest:?}"
                             ));
@@ -313,7 +320,7 @@ impl TipState {
                         true
                     }
                     Outcome::Cancelled => {
-                        self.end_composition(ctx, None);
+                        self.cancel_keeping_prefix(ctx);
                         true
                     }
                     Outcome::PassThrough => {
@@ -336,6 +343,15 @@ impl TipState {
         // Shift+Space 切全角/半角：必须提前声明「我要」，否则空格先被应用吃掉
         if vk == 0x20 && shift {
             return Plan::Width;
+        }
+
+        // 组字中 `[` / `]` 是以词定字，不按标点处理
+        if composing && !shift && matches!(vk, 0xDB | 0xDD) {
+            return Plan::Key(if vk == 0xDB {
+                Key::PickFirst
+            } else {
+                Key::PickLast
+            });
         }
 
         // 中文标点：搜狗 `punctures.ini` 那张表。组字中按标点先上屏首选，
@@ -524,10 +540,74 @@ impl TipState {
             return;
         };
         let mut src = self.engine.source();
-        match self.session.commit_candidate(page_index, &mut src) {
-            Outcome::Commit(text) => self.end_composition(&ctx, Some(&text)),
-            Outcome::Cancelled => self.end_composition(&ctx, None),
-            _ => {}
+        let outcome = self.session.commit_candidate(page_index, &mut src);
+        match outcome {
+            Outcome::Updated => {
+                let _ = self.refresh(&ctx);
+            }
+            Outcome::Commit(text) => {
+                let full = self.take_commit_text(&text);
+                self.end_composition(&ctx, Some(&full));
+            }
+            Outcome::CommitPartial { text, rest } => {
+                if !self.handle_partial(&ctx, &text) {
+                    crate::log::log(format!("点击段落候选后无法继续组字，丢弃剩余拼音 {rest:?}"));
+                    self.session.cancel();
+                    self.hide_window();
+                }
+            }
+            Outcome::Cancelled => self.cancel_keeping_prefix(&ctx),
+            Outcome::PassThrough => {}
+        }
+    }
+
+    /// 段落候选上屏了一段：把前缀并进当前组字对象并刷新候选。
+    ///
+    /// 同窗显示时组字对象一直活着（不 End + Start），避免宿主把刚开的新组字
+    /// 当成旧组字的清理对象一起终止。分窗显示时文档里本来就没有组字对象，
+    /// 前缀直接插进文档，再按光标新位置摆拼音条和候选窗。
+    fn handle_partial(&mut self, ctx: &ITfContext, text: &str) -> bool {
+        if self.composition.is_some() {
+            self.committed_prefix.push_str(text);
+            if self.refresh(ctx) {
+                return true;
+            }
+            // 写不回文档（只读区域等）：把组字撤掉，别留半截前缀
+            self.end_composition(ctx, None);
+            return false;
+        }
+        if self
+            .apply(ctx, EditOp::End(None, Some(text.to_string())))
+            .is_none()
+        {
+            return false;
+        }
+        // 光标跟着前缀往右挪了；重读一次，让拼音条和候选窗贴到新位置
+        let _ = self.probe_caret(ctx);
+        if self.refresh(ctx) {
+            return true;
+        }
+        self.hide_window();
+        false
+    }
+
+    /// 整段上屏时把「已经逐段选定的前缀」拼回最终文字。
+    fn take_commit_text(&mut self, tail: &str) -> String {
+        if self.committed_prefix.is_empty() {
+            return tail.to_string();
+        }
+        let mut full = std::mem::take(&mut self.committed_prefix);
+        full.push_str(tail);
+        full
+    }
+
+    /// Esc 取消时保留已经选定的前缀，只丢掉还没上屏的剩余拼音。
+    fn cancel_keeping_prefix(&mut self, ctx: &ITfContext) {
+        let prefix = std::mem::take(&mut self.committed_prefix);
+        if self.composition.is_some() && !prefix.is_empty() {
+            self.end_composition(ctx, Some(&prefix));
+        } else {
+            self.end_composition(ctx, None);
         }
     }
 
@@ -568,9 +648,20 @@ impl TipState {
             self.split_active = false;
         }
 
+        // 同窗显示时，已经逐段选定的前缀也在这个组字对象里：文档里写
+        // 「前缀 + 剩下的拼音」，插入点跟着往后挪前缀的长度（UTF-16 单位）。
+        let (doc_text, doc_caret) = if self.committed_prefix.is_empty() {
+            (display, display_caret)
+        } else {
+            let offset = self.committed_prefix.encode_utf16().count();
+            (
+                format!("{}{}", self.committed_prefix, display),
+                display_caret + offset,
+            )
+        };
         let op = match self.composition.clone() {
-            Some(comp) => EditOp::Update(comp, display, display_caret),
-            None => EditOp::Start(display, self.comp_sink.clone()),
+            Some(comp) => EditOp::Update(comp, doc_text, doc_caret),
+            None => EditOp::Start(doc_text, self.comp_sink.clone()),
         };
         let Some(outcome) = self.apply(ctx, op) else {
             return false;
@@ -609,6 +700,7 @@ impl TipState {
     fn end_composition(&mut self, ctx: &ITfContext, text: Option<&str>) {
         let comp = self.composition.take();
         let _ = self.apply(ctx, EditOp::End(comp, text.map(str::to_string)));
+        self.committed_prefix.clear();
         self.split_active = false;
         self.split_probed = false;
         self.record_stats(text);
@@ -636,11 +728,33 @@ impl TipState {
     }
 
     /// 上屏首选。组字中敲标点、按空格都走这里。
+    ///
+    /// 首选可能是只吃前几个音节的段落候选（例如整串没有词条时），这时
+    /// 继续把剩下的拼音整串选完，别让标点卡在还没上屏的拼音中间。
     fn commit_best(&mut self, ctx: &ITfContext) {
-        let mut src = self.engine.source();
-        // 光标停在中间时也要整串上屏：标点不能插进还没上屏的拼音中间
-        if let Outcome::Commit(text) = self.session.commit_whole(&mut src) {
-            self.end_composition(ctx, Some(&text));
+        loop {
+            let mut src = self.engine.source();
+            // 光标停在中间时也要整串上屏：标点不能插进还没上屏的拼音中间
+            match self.session.commit_whole(&mut src) {
+                Outcome::Commit(text) => {
+                    let full = self.take_commit_text(&text);
+                    self.end_composition(ctx, Some(&full));
+                    return;
+                }
+                Outcome::CommitPartial { text, rest } => {
+                    if !self.handle_partial(ctx, &text) {
+                        crate::log::log(format!("上屏首选时无法继续组字，丢弃剩余拼音 {rest:?}"));
+                        self.session.cancel();
+                        self.hide_window();
+                        return;
+                    }
+                }
+                Outcome::Cancelled => {
+                    self.cancel_keeping_prefix(ctx);
+                    return;
+                }
+                _ => return,
+            }
         }
     }
 
@@ -907,12 +1021,14 @@ impl TipState {
             // 搜狗就是这个行为——打一半拼音单击 Shift，拼音字母直接变成文本，
             // 不会凭空消失；要不想要它，切英文前后按 Esc 即可（Esc 仍是撤销）。
             let input = self.session.input().to_string();
+            let prefix = std::mem::take(&mut self.committed_prefix);
+            let full = format!("{prefix}{input}");
             if let Some(ctx) = self.context.clone() {
-                if input.is_empty() {
+                if full.is_empty() {
                     self.end_composition(&ctx, None);
                 } else {
-                    crate::log::log(format!("Shift 切英文 → 原样上屏 {input}"));
-                    self.end_composition(&ctx, Some(&input));
+                    crate::log::log(format!("Shift 切英文 → 原样上屏 {full}"));
+                    self.end_composition(&ctx, Some(&full));
                 }
             }
             self.session.cancel();
@@ -926,7 +1042,11 @@ impl TipState {
             return;
         }
         if let Some(ctx) = self.context.clone() {
-            self.end_composition(&ctx, None);
+            if self.committed_prefix.is_empty() {
+                self.end_composition(&ctx, None);
+            } else {
+                self.cancel_keeping_prefix(&ctx);
+            }
         }
         self.session.cancel();
         self.caret = None;
@@ -942,9 +1062,9 @@ impl TipState {
             return;
         };
         if self.open && !open {
-            // 切到英文：没上屏的拼音撤掉，别留在文档里
+            // 切到英文：没上屏的拼音撤掉，已逐段选定的前缀保留
             if let Some(ctx) = self.context.clone() {
-                self.end_composition(&ctx, None);
+                self.cancel_keeping_prefix(&ctx);
             }
             self.session.cancel();
             self.hide_window();
@@ -957,6 +1077,7 @@ impl TipState {
     /// 文档里已经没有组字（应用自己结束了它），把内存状态清掉。
     pub fn reset_composition(&mut self) {
         self.composition = None;
+        self.committed_prefix.clear();
         self.session.cancel();
         self.caret = None;
         self.hide_window();

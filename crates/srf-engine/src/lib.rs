@@ -10,10 +10,15 @@
 //! score = ln(词权重) + 二元模型加成 + 用户学习加成 + 用户搭配加成
 //! ```
 
+pub mod date;
+pub mod en_dict;
 pub mod import;
 pub mod learning;
 pub mod lexicon;
 pub mod libraries;
+mod lunar_data;
+pub mod phrase;
+pub mod radical;
 pub mod rime_ice;
 pub mod scel;
 pub mod session;
@@ -273,6 +278,12 @@ pub struct Engine {
     config: EngineConfig,
     /// 当前时段，由调用方按时钟更新。「时间感知排序」开关关着时它不被读取。
     time_slot: TimeSlot,
+    /// 自定义短语书（`phrases.txt`）。
+    phrases: phrase::PhraseBook,
+    /// 日期 / 农历插件（`date_plugins.toml`）。
+    date_plugins: Vec<date::DatePlugin>,
+    /// 测试/回放时可固定日期时间；正常运行时按系统时钟取。
+    fixed_now: Option<date::CivilTime>,
 }
 
 impl Engine {
@@ -291,7 +302,33 @@ impl Engine {
             learning,
             config,
             time_slot: TimeSlot::Unknown,
+            phrases: phrase::PhraseBook::default(),
+            date_plugins: date::default_plugins(),
+            fixed_now: None,
         }
+    }
+
+    /// 换入从用户目录加载的自定义短语与日期插件。
+    pub fn set_plugins(
+        &mut self,
+        phrases: phrase::PhraseBook,
+        date_plugins: Vec<date::DatePlugin>,
+    ) {
+        self.phrases = phrases;
+        self.date_plugins = date_plugins;
+    }
+
+    pub fn set_phrases(&mut self, phrases: phrase::PhraseBook) {
+        self.phrases = phrases;
+    }
+
+    pub fn set_date_plugins(&mut self, date_plugins: Vec<date::DatePlugin>) {
+        self.date_plugins = date_plugins;
+    }
+
+    /// 固定当前时间（测试用）。
+    pub fn set_now(&mut self, now: date::CivilTime) {
+        self.fixed_now = Some(now);
     }
 
     /// 告诉引擎现在是什么时段。调用方按时钟更新，同一个时段内重复调用是空操作。
@@ -538,14 +575,28 @@ impl Engine {
         }
         let normalized = input.to_ascii_lowercase();
         let n = normalized.len();
+        // 拆字/部件反查：`uu` + 部件拼音，不走普通音节网格
+        if self.config.enable_radical && normalized.starts_with("uu") && n > 2 {
+            let hits = radical::lookup(&normalized[2..], n, limit);
+            if !hits.is_empty() {
+                return hits;
+            }
+        }
         let lattice = self.table.split(&normalized);
         if lattice.is_empty() {
-            return vec![Candidate {
-                text: input.to_string(),
-                score: 0.0,
-                kind: CandidateKind::English,
-                consumed: n,
-            }];
+            let mut out = Vec::new();
+            self.apply_plugins(&normalized, &mut out, limit);
+            if out.is_empty()
+                || (self.config.enable_mixed_en && !out.iter().any(|c| c.text == input))
+            {
+                out.push(Candidate {
+                    text: input.to_string(),
+                    score: 0.0,
+                    kind: CandidateKind::English,
+                    consumed: n,
+                });
+            }
+            return out;
         }
         let mut out = self.search(&normalized, &lattice);
         for cand in &mut out {
@@ -654,6 +705,8 @@ impl Engine {
                 consumed: n,
             });
         }
+        // 插件候选：自定义短语置顶，日期固定第 3 位，英文词库补在尾部（都受 limit 约束）
+        self.apply_plugins(&normalized, &mut out, limit);
         out.truncate(limit);
         // 中文输入里也给一个英文候选：搜狗把原样字母挂在候选表末尾，想打出这串
         // 英文选它就行，不用切到英文再打回来。追加在 `limit` 之后，所以它永远
@@ -670,6 +723,71 @@ impl Engine {
             });
         }
         out
+    }
+
+    /// 把自定义短语、日期/农历、英文词库候选并入 `out`。
+    ///
+    /// 排列固定：自定义短语在最前；日期/农历从下标 2（第三个）开始插；
+    /// 英文词库补在普通候选之后，只占用剩余名额。
+    fn apply_plugins(&self, input: &str, out: &mut Vec<Candidate>, limit: usize) {
+        if limit == 0 {
+            return;
+        }
+        let consumed = input.len();
+        if self.config.enable_phrases {
+            let head = self.phrases.candidates(input, limit);
+            if !head.is_empty() {
+                let mut merged = head;
+                for c in out.drain(..) {
+                    if !merged
+                        .iter()
+                        .any(|h| h.text == c.text && h.consumed == c.consumed)
+                    {
+                        merged.push(c);
+                    }
+                }
+                *out = merged;
+            }
+        }
+        if self.config.enable_date_plugin {
+            let now = self.fixed_now.unwrap_or_else(date::local_now);
+            let texts = date::render_for(input, now, &self.date_plugins);
+            let mut insert_at = 2.min(out.len());
+            for text in texts {
+                if out.iter().any(|c| c.text == text && c.consumed == consumed) {
+                    continue;
+                }
+                let cand = Candidate {
+                    text,
+                    score: 5000.0,
+                    kind: CandidateKind::Plugin,
+                    consumed,
+                };
+                let at = insert_at.min(out.len());
+                out.insert(at, cand);
+                insert_at = at + 1;
+            }
+        }
+        if self.config.enable_en_dict {
+            // 英文词库留出末尾最多 3 个名额：中文候选常把整页填满，不预留的话
+            // 英文单词永远挤不进第一屏，这个开关就等于没开。
+            let words: Vec<String> = en_dict::prefix_candidates(input, 3)
+                .into_iter()
+                .filter(|w| !out.iter().any(|c| c.text.eq_ignore_ascii_case(w)))
+                .collect();
+            if !words.is_empty() {
+                let keep = limit.saturating_sub(words.len());
+                out.truncate(keep);
+                for word in words {
+                    out.push(Candidate {
+                        text: word,
+                        score: 0.0,
+                        kind: CandidateKind::English,
+                        consumed,
+                    });
+                }
+            }
+        }
     }
 
     /// 按音节切分的位置（字节下标，升序，不含 0 与末尾）。
@@ -1974,5 +2092,70 @@ mod tests {
         // 关掉语言模型后只剩词频：才 权重大于 菜，结果就是「做的才」
         let c = e.candidates("woxihuannizuodecai", 9);
         assert_eq!(c[0].text, "我喜欢你做的才", "{c:?}");
+    }
+
+    #[test]
+    fn date_plugin_sits_at_third_slot_and_custom_vars_override_system() {
+        let mut e = build();
+        e.set_now(date::CivilTime::new(2026, 12, 15, 9, 5, 7));
+        let mut plugin = date::DatePlugin {
+            id: "test".into(),
+            name: "测试日期".into(),
+            enabled: true,
+            triggers: vec!["nihao".into()],
+            template: "{year}-{month}-{day} {week} {greeting}".into(),
+            vars: std::collections::BTreeMap::from([
+                ("year".to_string(), "二〇二六".to_string()),
+                ("greeting".to_string(), "早上好".to_string()),
+            ]),
+        };
+        e.set_date_plugins(vec![plugin.clone()]);
+        let c = e.candidates("nihao", 9);
+        assert_eq!(
+            c[2].text,
+            "二〇二六-12-15 星期二 早上好",
+            "{:?}",
+            c.iter().map(|x| &x.text).collect::<Vec<_>>()
+        );
+        assert_eq!(c[2].kind, CandidateKind::Plugin);
+        assert_eq!(c[2].consumed, 5);
+        plugin.enabled = false;
+        e.set_date_plugins(vec![plugin]);
+        assert!(
+            e.candidates("nihao", 9)
+                .iter()
+                .all(|x| x.kind != CandidateKind::Plugin)
+        );
+    }
+
+    #[test]
+    fn custom_phrase_is_put_at_the_front() {
+        let mut e = build();
+        e.set_phrases(phrase::PhraseBook::parse(
+            "我的邮箱\tmail\t5\n你好呀\tnihao\t1\n",
+        ));
+        let c = e.candidates("mai", 9);
+        assert_eq!(c[0].text, "我的邮箱");
+        assert_eq!(c[0].kind, CandidateKind::Plugin);
+        assert_eq!(c[0].consumed, 3);
+        let c = e.candidates("nihao", 9);
+        assert_eq!(c[0].text, "你好呀");
+    }
+
+    #[test]
+    fn en_dict_words_are_visible_within_the_limit() {
+        let e = build();
+        let c = e.candidates("aban", 9);
+        assert!(
+            c.len() <= 9,
+            "{:?}",
+            c.iter().map(|x| &x.text).collect::<Vec<_>>()
+        );
+        assert!(
+            c.iter().any(|x| x.text == "abandon"),
+            "{:?}",
+            c.iter().map(|x| &x.text).collect::<Vec<_>>()
+        );
+        assert!(c.iter().any(|x| x.text == "aban"), "原样英文仍附在最后");
     }
 }

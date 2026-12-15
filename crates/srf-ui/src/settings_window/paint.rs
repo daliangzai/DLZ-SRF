@@ -19,7 +19,7 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
 
 use super::WindowState;
-use super::spec::{self, Action, Id, Kind, Row, Value};
+use super::spec::{self, Action, DraftField, Id, Kind, Row, Value};
 use super::theme::{ACCENT_SWATCHES, Fonts, Palette, Rgb};
 
 /// 标题栏高度（逻辑像素）。
@@ -38,10 +38,11 @@ const ROW_PAD: f32 = 18.0;
 pub const MIN_W: f32 = 900.0;
 pub const MIN_H: f32 = 600.0;
 
-pub const NAV_TITLES: [&str; 7] = [
+pub const NAV_TITLES: [&str; 8] = [
     "输入与引擎",
     "候选窗外观",
     "词库与同步",
+    "短语与插件",
     "云输入",
     "快捷键",
     "启动与统计",
@@ -77,6 +78,15 @@ pub enum Hit {
     LibUpdate(usize),
     LibExport(usize),
     LibRemove(usize),
+    /// 日期 / 农历插件列表：启用开关、编辑、删除。
+    PluginToggle(usize),
+    PluginEdit(usize),
+    PluginRemove(usize),
+    /// 自定义短语列表：编辑、删除。
+    PhraseEdit(usize),
+    PhraseRemove(usize),
+    /// 草稿编辑器里的单行文本框。
+    DraftText(DraftField),
     Action(Action),
     Save,
     Cancel,
@@ -289,7 +299,7 @@ impl Layout {
             let card_left = content.left + pad_x;
             let card_w = (content.right - content.left - pad_x * 2).max(p(320.0));
 
-            let all = spec::panes(&st.settings, &st.runtime);
+            let all = spec::panes_with_draft(&st.settings, &st.runtime, st.draft.as_ref());
             let query = st.query.trim().to_lowercase();
 
             // 视图：正常模式是当前页；搜索模式把所有页里命中的行汇成一页，
@@ -858,6 +868,80 @@ fn measure_row(
                 bottom: center + h / 2,
             };
             put!(Hit::Text(row.id.unwrap()), ctl);
+        }
+        Kind::DraftText { field, .. } => {
+            let w = p(320.0);
+            let h = p(30.0);
+            ctl = RECT {
+                left: right - w,
+                top: center - h / 2,
+                right,
+                bottom: center + h / 2,
+            };
+            put!(Hit::DraftText(*field), ctl);
+        }
+        Kind::Plugin { index } => {
+            height = p(64.0);
+            let row_right = card_left + card_w - p(ROW_PAD);
+            let h = p(30.0);
+            let mut x = row_right;
+            let buttons: [(&str, Hit); 2] = [
+                ("删除", Hit::PluginRemove(*index)),
+                ("编辑", Hit::PluginEdit(*index)),
+            ];
+            for (label, hit) in buttons {
+                let w = (measure(hdc, label, fonts.button) + p(26.0)).max(p(52.0));
+                let rect = RECT {
+                    left: x - w,
+                    top: center - h / 2,
+                    right: x,
+                    bottom: center + h / 2,
+                };
+                put!(hit, rect);
+                x -= w + p(6.0);
+            }
+            let (sw, sh) = (p(40.0), p(21.0));
+            let sw_right = x - p(8.0);
+            let sw_rect = RECT {
+                left: sw_right - sw,
+                top: center - sh / 2,
+                right: sw_right,
+                bottom: center + sh / 2,
+            };
+            put!(Hit::PluginToggle(*index), sw_rect);
+            ctl = RECT {
+                left: sw_rect.left,
+                top,
+                right: row_right,
+                bottom: top + height,
+            };
+        }
+        Kind::Phrase { index } => {
+            height = p(64.0);
+            let row_right = card_left + card_w - p(ROW_PAD);
+            let h = p(30.0);
+            let mut x = row_right;
+            let buttons: [(&str, Hit); 2] = [
+                ("删除", Hit::PhraseRemove(*index)),
+                ("编辑", Hit::PhraseEdit(*index)),
+            ];
+            for (label, hit) in buttons {
+                let w = (measure(hdc, label, fonts.button) + p(26.0)).max(p(52.0));
+                let rect = RECT {
+                    left: x - w,
+                    top: center - h / 2,
+                    right: x,
+                    bottom: center + h / 2,
+                };
+                put!(hit, rect);
+                x -= w + p(6.0);
+            }
+            ctl = RECT {
+                left: x + p(6.0),
+                top,
+                right: row_right,
+                bottom: top + height,
+            };
         }
         Kind::Hotkey { .. } => {
             let text = hotkey_text(row);
@@ -2005,7 +2089,7 @@ unsafe fn draw_control(pt: &Painter, st: &WindowState, row: &RowBox) {
             secret,
         } => unsafe {
             let id = row.row.id.unwrap();
-            let focused = st.text_edit == Some(id);
+            let focused = st.text_edit == Some(super::TextField::Id(id));
             pt.panel(
                 ctl,
                 pt.p(6.0),
@@ -2023,6 +2107,29 @@ unsafe fn draw_control(pt: &Painter, st: &WindowState, row: &RowBox) {
                 (masked, if disabled { pal.txt3 } else { pal.txt1 })
             } else {
                 (raw.to_string(), if disabled { pal.txt3 } else { pal.txt1 })
+            };
+            let mut text = shown;
+            if focused {
+                text.push('|');
+            }
+            pt.text_in(&text, ctl, pt.f.value, color, pt.p(10.0), Align::Left);
+        },
+        Kind::DraftText { field, placeholder } => unsafe {
+            let focused = st.text_edit == Some(super::TextField::Draft(*field));
+            pt.panel(
+                ctl,
+                pt.p(6.0),
+                if focused { pal.hover } else { pal.ctl },
+                if focused { pal.accent } else { pal.ctl_border },
+            );
+            let raw = match &row.row.value {
+                Value::Text(t) => t.as_str(),
+                _ => "",
+            };
+            let (shown, color) = if raw.is_empty() {
+                ((*placeholder).to_string(), pal.txt3)
+            } else {
+                (raw.to_string(), pal.txt1)
             };
             let mut text = shown;
             if focused {
@@ -2220,6 +2327,66 @@ unsafe fn draw_control(pt: &Painter, st: &WindowState, row: &RowBox) {
             if *updatable {
                 buttons.push(("更新", Hit::LibUpdate(*index), false));
             }
+            for (label, hit, danger) in buttons {
+                let Some(rect) = row.parts.iter().find(|(h, _)| *h == hit).map(|(_, r)| *r) else {
+                    continue;
+                };
+                let hovered = st.hover == Some(hit);
+                pt.panel(
+                    &rect,
+                    pt.p(6.0),
+                    if hovered { pal.hover } else { pal.ctl },
+                    pal.ctl_border,
+                );
+                pt.text_in(
+                    label,
+                    &rect,
+                    pt.f.button,
+                    if danger { pal.danger } else { pal.txt1 },
+                    0,
+                    Align::Center,
+                );
+            }
+        },
+        Kind::Plugin { index } => unsafe {
+            if let Some(rect) = row
+                .parts
+                .iter()
+                .find(|(h, _)| *h == Hit::PluginToggle(*index))
+                .map(|(_, r)| *r)
+            {
+                draw_switch(pt, &rect, matches!(row.row.value, Value::Bool(true)), false);
+            }
+            let buttons: [(&str, Hit, bool); 2] = [
+                ("删除", Hit::PluginRemove(*index), true),
+                ("编辑", Hit::PluginEdit(*index), false),
+            ];
+            for (label, hit, danger) in buttons {
+                let Some(rect) = row.parts.iter().find(|(h, _)| *h == hit).map(|(_, r)| *r) else {
+                    continue;
+                };
+                let hovered = st.hover == Some(hit);
+                pt.panel(
+                    &rect,
+                    pt.p(6.0),
+                    if hovered { pal.hover } else { pal.ctl },
+                    pal.ctl_border,
+                );
+                pt.text_in(
+                    label,
+                    &rect,
+                    pt.f.button,
+                    if danger { pal.danger } else { pal.txt1 },
+                    0,
+                    Align::Center,
+                );
+            }
+        },
+        Kind::Phrase { index } => unsafe {
+            let buttons: [(&str, Hit, bool); 2] = [
+                ("删除", Hit::PhraseRemove(*index), true),
+                ("编辑", Hit::PhraseEdit(*index), false),
+            ];
             for (label, hit, danger) in buttons {
                 let Some(rect) = row.parts.iter().find(|(h, _)| *h == hit).map(|(_, r)| *r) else {
                     continue;
@@ -3130,6 +3297,7 @@ mod tests {
             select: None,
             chip_edit: None,
             text_edit: None,
+            draft: None,
             ui_family,
         }
     }

@@ -58,10 +58,14 @@ pub enum Id {
     SyncBranch,
     SyncAuto,
     SyncToken,
+    EnableRadical,
+    EnableDatePlugin,
+    EnablePhrases,
+    EnableEnDict,
 }
 
 impl Id {
-    pub const ALL: [Id; 45] = [
+    pub const ALL: [Id; 49] = [
         Id::PageSize,
         Id::MixedEn,
         Id::FullWidth,
@@ -107,6 +111,10 @@ impl Id {
         Id::SyncBranch,
         Id::SyncAuto,
         Id::SyncToken,
+        Id::EnableRadical,
+        Id::EnableDatePlugin,
+        Id::EnablePhrases,
+        Id::EnableEnDict,
     ];
 }
 
@@ -131,6 +139,171 @@ pub enum Value {
     List(Vec<String>),
     Hotkey(Hotkey),
     None,
+}
+
+/// 草稿编辑器里的字段。草稿不直接写配置，点「保存」才落盘。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum DraftField {
+    PluginName,
+    PluginTriggers,
+    PluginTemplate,
+    PluginVars,
+    PhraseText,
+    PhraseCode,
+    PhraseWeight,
+}
+
+impl DraftField {
+    /// 文本框长度上限（按字符数）。
+    pub fn limit(self) -> usize {
+        match self {
+            DraftField::PluginName => 40,
+            DraftField::PluginTriggers => 120,
+            DraftField::PluginTemplate => 300,
+            DraftField::PluginVars => 600,
+            DraftField::PhraseText => 120,
+            DraftField::PhraseCode => 80,
+            DraftField::PhraseWeight => 12,
+        }
+    }
+
+    /// 只收 ASCII 的字段（编码、权重）。
+    pub fn ascii_only(self) -> bool {
+        matches!(self, DraftField::PhraseCode | DraftField::PhraseWeight)
+    }
+}
+
+/// 正在编辑的一条日期 / 农历插件。
+#[derive(Clone, Debug)]
+pub struct PluginDraft {
+    /// `None` = 新增，`Some(id)` = 修改已有插件。
+    pub original_id: Option<String>,
+    pub name: String,
+    pub enabled: bool,
+    pub triggers: String,
+    pub template: String,
+    /// 自定义变量，`名=值` 用分号分隔。
+    pub vars: String,
+}
+
+impl PluginDraft {
+    pub fn from_plugin(p: &srf_engine::date::DatePlugin) -> Self {
+        let vars: Vec<String> = p.vars.iter().map(|(k, v)| format!("{k}={v}")).collect();
+        Self {
+            original_id: Some(p.id.clone()),
+            name: p.name.clone(),
+            enabled: p.enabled,
+            triggers: p.triggers.join(", "),
+            template: p.template.clone(),
+            vars: vars.join("; "),
+        }
+    }
+
+    pub fn new_custom() -> Self {
+        Self {
+            original_id: None,
+            name: "自定义插件".into(),
+            enabled: true,
+            triggers: "riqi, rq".into(),
+            template: "{year}年{month}月{day}日".into(),
+            vars: String::new(),
+        }
+    }
+
+    pub fn split_triggers(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for part in self.triggers.split([',', '，', ' ', '\t', ';', '；']) {
+            let t = part.trim().to_ascii_lowercase();
+            if !t.is_empty() && !out.contains(&t) {
+                out.push(t);
+            }
+        }
+        out
+    }
+
+    pub fn parse_vars(&self) -> Result<std::collections::BTreeMap<String, String>, String> {
+        let mut out = std::collections::BTreeMap::new();
+        for part in self.vars.split([';', '；', '\n']) {
+            let part = part.trim();
+            if part.is_empty() {
+                continue;
+            }
+            let Some((k, v)) = part.split_once('=') else {
+                return Err(format!("自定义变量要写成 名=值：{part}"));
+            };
+            let k = k.trim();
+            if k.is_empty() {
+                return Err(format!("自定义变量名不能为空：{part}"));
+            }
+            out.insert(k.to_string(), v.trim().to_string());
+        }
+        Ok(out)
+    }
+}
+
+/// 正在编辑的一条自定义短语。
+#[derive(Clone, Debug)]
+pub struct PhraseDraft {
+    /// 修改已有短语时的旧「文本 + 编码」，新增时为 `None`。
+    pub original: Option<(String, String)>,
+    pub text: String,
+    pub code: String,
+    pub weight: String,
+}
+
+impl PhraseDraft {
+    pub fn from_phrase(p: &srf_engine::phrase::Phrase) -> Self {
+        Self {
+            original: Some((p.text.clone(), p.code.clone())),
+            text: p.text.clone(),
+            code: p.code.clone(),
+            weight: p.weight.to_string(),
+        }
+    }
+
+    pub fn new_custom() -> Self {
+        Self {
+            original: None,
+            text: String::new(),
+            code: String::new(),
+            weight: "1".into(),
+        }
+    }
+}
+
+/// 设置窗里的草稿编辑器内容。
+#[derive(Clone, Debug)]
+pub enum Draft {
+    Plugin(PluginDraft),
+    Phrase(PhraseDraft),
+}
+
+impl Draft {
+    pub fn value(&self, field: DraftField) -> String {
+        match (self, field) {
+            (Draft::Plugin(p), DraftField::PluginName) => p.name.clone(),
+            (Draft::Plugin(p), DraftField::PluginTriggers) => p.triggers.clone(),
+            (Draft::Plugin(p), DraftField::PluginTemplate) => p.template.clone(),
+            (Draft::Plugin(p), DraftField::PluginVars) => p.vars.clone(),
+            (Draft::Phrase(p), DraftField::PhraseText) => p.text.clone(),
+            (Draft::Phrase(p), DraftField::PhraseCode) => p.code.clone(),
+            (Draft::Phrase(p), DraftField::PhraseWeight) => p.weight.clone(),
+            _ => String::new(),
+        }
+    }
+
+    pub fn set_value(&mut self, field: DraftField, value: String) {
+        match (self, field) {
+            (Draft::Plugin(p), DraftField::PluginName) => p.name = value,
+            (Draft::Plugin(p), DraftField::PluginTriggers) => p.triggers = value,
+            (Draft::Plugin(p), DraftField::PluginTemplate) => p.template = value,
+            (Draft::Plugin(p), DraftField::PluginVars) => p.vars = value,
+            (Draft::Phrase(p), DraftField::PhraseText) => p.text = value,
+            (Draft::Phrase(p), DraftField::PhraseCode) => p.code = value,
+            (Draft::Phrase(p), DraftField::PhraseWeight) => p.weight = value,
+            _ => {}
+        }
+    }
 }
 
 /// 控件。布局和绘制按这个分支走。
@@ -187,6 +360,19 @@ pub enum Kind {
         placeholder: &'static str,
         secret: bool,
     },
+    /// 草稿编辑器里的单行文本输入：值存在 `Row.value` 里，由窗口状态里的草稿接住输入。
+    DraftText {
+        field: DraftField,
+        placeholder: &'static str,
+    },
+    /// 日期 / 农历插件列表里的一行：右侧是启用开关、编辑与删除。
+    Plugin {
+        index: usize,
+    },
+    /// 自定义短语列表里的一行：右侧是编辑与删除。
+    Phrase {
+        index: usize,
+    },
     Preview,
     About,
     Stats(Vec<(String, String)>),
@@ -216,6 +402,18 @@ pub enum Action {
     SyncNow,
     /// 删除本机保存的 GitHub 访问令牌。
     SyncLogout,
+    /// 打开日期插件新增草稿。
+    AddPlugin,
+    /// 直接打开 date_plugins.toml。
+    EditPluginFile,
+    /// 打开短语新增草稿。
+    AddPhrase,
+    /// 直接打开 phrases.txt。
+    EditPhrasesFile,
+    /// 保存当前草稿并重启引擎。
+    SaveDraft,
+    /// 放弃当前草稿。
+    CancelDraft,
 }
 
 /// 一行。
@@ -260,6 +458,10 @@ pub struct Runtime {
     pub libraries: Vec<srf_engine::libraries::LibraryMeta>,
     /// GitHub 账号同步的本机状态（不联网）。
     pub sync: srf_sync::LocalStatus,
+    /// 日期 / 农历插件（从 `<user_dir>\date_plugins.toml` 读）。
+    pub date_plugins: Vec<srf_engine::date::DatePlugin>,
+    /// 自定义短语（从 `<user_dir>\phrases.txt` 读）。
+    pub phrases: Vec<srf_engine::phrase::Phrase>,
 }
 
 impl Runtime {
@@ -291,6 +493,10 @@ impl Runtime {
             sync: srf_sync::local_status(&config_path, &s.sync),
             config_path,
             libraries: srf_engine::libraries::list(&s.dict.user_dir),
+            date_plugins: srf_engine::date::load(&s.dict.user_dir),
+            phrases: srf_engine::phrase::PhraseBook::load(&s.dict.user_dir)
+                .entries()
+                .to_vec(),
             user_dir: s.dict.user_dir.clone(),
             stats_path,
         }
@@ -458,6 +664,10 @@ pub fn get(s: &Settings, id: Id) -> Value {
         Id::SyncBranch => Text(s.sync.branch.clone()),
         Id::SyncAuto => Bool(s.sync.auto),
         Id::SyncToken => Text(s.sync.token.clone()),
+        Id::EnableRadical => Bool(s.engine.enable_radical),
+        Id::EnableDatePlugin => Bool(s.engine.enable_date_plugin),
+        Id::EnablePhrases => Bool(s.engine.enable_phrases),
+        Id::EnableEnDict => Bool(s.engine.enable_en_dict),
     }
 }
 
@@ -554,6 +764,10 @@ pub fn set(s: &mut Settings, id: Id, value: Value) {
         (Id::SyncBranch, Text(v)) => s.sync.branch = v.trim().to_string(),
         (Id::SyncAuto, Bool(v)) => s.sync.auto = v,
         (Id::SyncToken, Text(v)) => s.sync.token = v.trim().to_string(),
+        (Id::EnableRadical, Bool(v)) => s.engine.enable_radical = v,
+        (Id::EnableDatePlugin, Bool(v)) => s.engine.enable_date_plugin = v,
+        (Id::EnablePhrases, Bool(v)) => s.engine.enable_phrases = v,
+        (Id::EnableEnDict, Bool(v)) => s.engine.enable_en_dict = v,
         _ => {}
     }
 }
@@ -623,8 +837,13 @@ fn hotkey_row(
     r
 }
 
-/// 按当前配置与运行信息构造七个页面。
+/// 按当前配置与运行信息构造页面。
 pub fn panes(s: &Settings, rt: &Runtime) -> Vec<Pane> {
+    panes_with_draft(s, rt, None)
+}
+
+/// 与 [`panes`] 相同，但带上设置窗里正在编辑的草稿，在对应组顶部显示编辑表单。
+pub fn panes_with_draft(s: &Settings, rt: &Runtime, draft: Option<&Draft>) -> Vec<Pane> {
     let cloud_on = s.cloud.provider != CloudProvider::None;
     let cell_on = s.dict.cell_subscribe;
     let follow = s.appearance.follow_system_theme;
@@ -1037,6 +1256,7 @@ pub fn panes(s: &Settings, rt: &Runtime) -> Vec<Pane> {
                 },
             ],
         },
+        extensions_pane(s, rt, draft),
         Pane {
             title: "云输入".into(),
             desc: "默认完全离线。开启后仅在你敲键的那一刻请求云端候选。".into(),
@@ -1265,6 +1485,275 @@ pub fn panes(s: &Settings, rt: &Runtime) -> Vec<Pane> {
             }],
         },
     ]
+}
+
+/// 「短语与插件」页：扩展功能开关、日期/农历插件列表与编辑器、自定义短语列表与编辑器。
+fn extensions_pane(s: &Settings, rt: &Runtime, draft: Option<&Draft>) -> Pane {
+    Pane {
+        title: "短语与插件".into(),
+        desc: "自定义短语、日期/农历、拆字反查和英文词库，都能单独开关。".into(),
+        groups: vec![
+            Group {
+                title: "扩展功能".into(),
+                note: "开关改动保存后生效".into(),
+                rows: vec![
+                    toggle(
+                        s,
+                        Id::EnablePhrases,
+                        "自定义短语",
+                        "phrases.txt 里的短语在输入编码或其前缀时置顶出现",
+                        true,
+                    ),
+                    toggle(
+                        s,
+                        Id::EnableDatePlugin,
+                        "日期 / 农历插件",
+                        "riqi / rq 等触发串生成日期与农历，候选固定排在第 3 位",
+                        true,
+                    ),
+                    toggle(
+                        s,
+                        Id::EnableRadical,
+                        "拆字 / 部件反查",
+                        "输入 uu + 部件拼音查字，例如 uunvzi → 好",
+                        true,
+                    ),
+                    toggle(
+                        s,
+                        Id::EnableEnDict,
+                        "英文词库",
+                        "英文前缀在候选末尾补全常见单词，例如 aban → abandon",
+                        true,
+                    ),
+                ],
+            },
+            plugin_group(rt, draft),
+            phrase_group(rt, draft),
+        ],
+    }
+}
+
+fn note_row(text: &str) -> Row {
+    Row {
+        id: None,
+        gate: None,
+        title: String::new(),
+        desc: String::new(),
+        kind: Kind::Note {
+            text: text.to_string(),
+        },
+        enabled: true,
+        value: Value::None,
+        gate_value: Value::None,
+    }
+}
+
+fn button_row(title: &str, desc: &str, label: &'static str, action: Action) -> Row {
+    Row {
+        id: None,
+        gate: None,
+        title: title.to_string(),
+        desc: desc.to_string(),
+        kind: Kind::Button { label, action },
+        enabled: true,
+        value: Value::None,
+        gate_value: Value::None,
+    }
+}
+
+fn draft_text_row(
+    field: DraftField,
+    title: &str,
+    desc: &str,
+    placeholder: &'static str,
+    draft: &Draft,
+) -> Row {
+    Row {
+        id: None,
+        gate: None,
+        title: title.to_string(),
+        desc: desc.to_string(),
+        kind: Kind::DraftText { field, placeholder },
+        enabled: true,
+        value: Value::Text(draft.value(field)),
+        gate_value: Value::None,
+    }
+}
+
+fn plugin_group(rt: &Runtime, draft: Option<&Draft>) -> Group {
+    let mut rows = Vec::new();
+    if let Some(Draft::Plugin(_)) = draft {
+        let d = draft.unwrap();
+        rows.push(note_row(
+            "正在编辑日期 / 农历插件。模板里可直接写系统变量，自定义变量同名时覆盖系统变量；\
+             保存后立即写入 date_plugins.toml 并重启引擎。",
+        ));
+        rows.push(draft_text_row(
+            DraftField::PluginName,
+            "名称",
+            "显示在列表里，也方便在插件文件里认出这一条",
+            "公历日期",
+            d,
+        ));
+        rows.push(draft_text_row(
+            DraftField::PluginTriggers,
+            "触发串",
+            "输入的拼音完全等于其中任意一个时生成候选；多个用逗号或空格分隔",
+            "riqi, rq",
+            d,
+        ));
+        rows.push(draft_text_row(
+            DraftField::PluginTemplate,
+            "模板",
+            "系统变量：{year} {month} {month2} {day} {day2} {week} {week_short} {date} {time} {hour2} {minute2} {second2} {lunar} {lunar_full} {ganzhi} {zodiac}",
+            "{year}年{month}月{day}日",
+            d,
+        ));
+        rows.push(draft_text_row(
+            DraftField::PluginVars,
+            "自定义变量",
+            "名=值，用分号分隔，例如 问候=早上好; 农历月=冬月；模板里用 {问候} 或 $问候 引用",
+            "问候=早上好; 另一项=值",
+            d,
+        ));
+        rows.push(button_row(
+            "保存插件",
+            "校验并写入 date_plugins.toml，然后重启引擎立即生效",
+            "保存插件",
+            Action::SaveDraft,
+        ));
+        rows.push(button_row(
+            "取消编辑",
+            "放弃这次改动，返回插件列表",
+            "取消",
+            Action::CancelDraft,
+        ));
+    } else {
+        rows.push(button_row(
+            "新增日期 / 农历插件",
+            "自己指定触发串、模板与自定义变量；可新增、修改、启停任意条",
+            "新增插件",
+            Action::AddPlugin,
+        ));
+        rows.push(button_row(
+            "直接编辑插件文件",
+            "用系统默认程序打开用户词库目录下的 date_plugins.toml",
+            "打开文件",
+            Action::EditPluginFile,
+        ));
+        if rt.date_plugins.is_empty() {
+            rows.push(note_row(
+                "还没有日期插件。点「新增插件」创建一条，或打开 date_plugins.toml 手工编辑。",
+            ));
+        }
+        for (index, p) in rt.date_plugins.iter().enumerate() {
+            let mut desc = format!("触发：{} · 模板：{}", p.triggers.join(", "), p.template);
+            if !p.vars.is_empty() {
+                let vars: Vec<String> = p.vars.iter().map(|(k, v)| format!("{k}={v}")).collect();
+                desc.push_str(&format!(" · 变量：{}", vars.join("; ")));
+            }
+            rows.push(Row {
+                id: None,
+                gate: None,
+                title: p.name.clone(),
+                desc,
+                kind: Kind::Plugin { index },
+                enabled: true,
+                value: Value::Bool(p.enabled),
+                gate_value: Value::None,
+            });
+        }
+        rows.push(note_row(
+            "默认的「公历日期」和「公历短格式」由 riqi / rq 触发，结果固定插在候选第 3 位；\
+             农历插件由 nongli / nl / lunar 触发。插件可逐条启用、编辑、删除，也能新增触发串。",
+        ));
+    }
+    Group {
+        title: "日期 / 农历插件".into(),
+        note: "保存在用户词库目录的 date_plugins.toml".into(),
+        rows,
+    }
+}
+
+fn phrase_group(rt: &Runtime, draft: Option<&Draft>) -> Group {
+    let mut rows = Vec::new();
+    if let Some(Draft::Phrase(_)) = draft {
+        let d = draft.unwrap();
+        rows.push(note_row(
+            "正在编辑自定义短语。文本与编码都不能为空；权重越大越靠前，同编码下完整命中优先。",
+        ));
+        rows.push(draft_text_row(
+            DraftField::PhraseText,
+            "短语文本",
+            "选中后整条上屏的内容，例如 我的邮箱 someone@example.com",
+            "上屏文本",
+            d,
+        ));
+        rows.push(draft_text_row(
+            DraftField::PhraseCode,
+            "编码",
+            "输入这个编码或其前缀时出现；可以不是合法拼音，例如 mail、u",
+            "mail",
+            d,
+        ));
+        rows.push(draft_text_row(
+            DraftField::PhraseWeight,
+            "权重",
+            "数字，越大越靠前；默认 1",
+            "1",
+            d,
+        ));
+        rows.push(button_row(
+            "保存短语",
+            "写入 phrases.txt 并重启引擎，立即生效",
+            "保存短语",
+            Action::SaveDraft,
+        ));
+        rows.push(button_row(
+            "取消编辑",
+            "放弃这次改动，返回短语列表",
+            "取消",
+            Action::CancelDraft,
+        ));
+    } else {
+        rows.push(button_row(
+            "新增自定义短语",
+            "支持任意编码前缀匹配；选中即整条上屏，候选置顶",
+            "新增短语",
+            Action::AddPhrase,
+        ));
+        rows.push(button_row(
+            "直接编辑短语文件",
+            "用系统默认程序打开用户词库目录下的 phrases.txt（制表符分隔：短语、编码、权重）",
+            "打开文件",
+            Action::EditPhrasesFile,
+        ));
+        if rt.phrases.is_empty() {
+            rows.push(note_row(
+                "还没有自定义短语。点「新增短语」创建一条，或打开 phrases.txt 手工编辑。",
+            ));
+        }
+        for (index, p) in rt.phrases.iter().enumerate() {
+            rows.push(Row {
+                id: None,
+                gate: None,
+                title: p.text.clone(),
+                desc: format!("编码 {} · 权重 {}", p.code, p.weight),
+                kind: Kind::Phrase { index },
+                enabled: true,
+                value: Value::None,
+                gate_value: Value::None,
+            });
+        }
+        rows.push(note_row(
+            "短语命中后排在普通候选最前面；与中文词同码时短语优先。修改会直接写入用户词库目录并自动重启引擎。",
+        ));
+    }
+    Group {
+        title: "自定义短语".into(),
+        note: "保存在用户词库目录的 phrases.txt".into(),
+        rows,
+    }
 }
 
 /// 「词库与同步」页的「已接入词库」组：rime-ice 接入入口 + 每本已导入词库一行。
@@ -1592,6 +2081,98 @@ mod tests {
         set(&mut s, Id::SyncSogou, Value::Bool(!on));
         assert_eq!(get(&s, Id::SyncSogou), Value::Bool(!on));
         assert_eq!(s.dict.sync_from_sogou, !on);
+    }
+
+    #[test]
+    fn extensions_pane_lists_plugins_phrases_and_shows_draft_editor() {
+        use srf_engine::date::DatePlugin;
+        use srf_engine::phrase::Phrase;
+        let s = Settings::default();
+        let mut rt = Runtime::default();
+        rt.date_plugins = vec![DatePlugin {
+            id: "date".into(),
+            name: "公历日期".into(),
+            enabled: true,
+            triggers: vec!["riqi".into()],
+            template: "{year}年{month}月{day}日".into(),
+            vars: Default::default(),
+        }];
+        rt.phrases = vec![Phrase {
+            text: "我的邮箱".into(),
+            code: "mail".into(),
+            weight: 5.0,
+        }];
+        let pane = &panes(&s, &rt)[3];
+        assert_eq!(pane.title, "短语与插件");
+        for id in [
+            Id::EnablePhrases,
+            Id::EnableDatePlugin,
+            Id::EnableRadical,
+            Id::EnableEnDict,
+        ] {
+            assert!(pane.groups[0].rows.iter().any(|r| r.id == Some(id)));
+        }
+        let plugins = &pane.groups[1];
+        assert!(
+            plugins
+                .rows
+                .iter()
+                .any(|r| matches!(r.kind, Kind::Plugin { index: 0 }))
+        );
+        assert!(plugins.rows.iter().any(|r| matches!(
+            r.kind,
+            Kind::Button {
+                action: Action::AddPlugin,
+                ..
+            }
+        )));
+        let phrases = &pane.groups[2];
+        assert!(
+            phrases
+                .rows
+                .iter()
+                .any(|r| matches!(r.kind, Kind::Phrase { index: 0 }))
+        );
+        assert!(phrases.rows.iter().any(|r| matches!(
+            r.kind,
+            Kind::Button {
+                action: Action::AddPhrase,
+                ..
+            }
+        )));
+
+        // 打开插件草稿：列表让位给编辑表单，字段以 DraftText 出现
+        let draft = Draft::Plugin(PluginDraft::from_plugin(&rt.date_plugins[0]));
+        let pane = &panes_with_draft(&s, &rt, Some(&draft))[3];
+        let rows = &pane.groups[1].rows;
+        for field in [
+            DraftField::PluginName,
+            DraftField::PluginTriggers,
+            DraftField::PluginTemplate,
+            DraftField::PluginVars,
+        ] {
+            assert!(
+                rows.iter()
+                    .any(|r| matches!(r.kind, Kind::DraftText { field: f, .. } if f == field))
+            );
+        }
+        assert!(rows.iter().any(|r| matches!(
+            r.kind,
+            Kind::Button {
+                action: Action::SaveDraft,
+                ..
+            }
+        )));
+        assert!(!rows.iter().any(|r| matches!(r.kind, Kind::Plugin { .. })));
+
+        // 草稿字段读写往返
+        let mut d = Draft::Plugin(PluginDraft::new_custom());
+        d.set_value(DraftField::PluginTriggers, "a, b".into());
+        assert_eq!(d.value(DraftField::PluginTriggers), "a, b");
+        let mut d = Draft::Phrase(PhraseDraft::new_custom());
+        d.set_value(DraftField::PhraseCode, "mail".into());
+        assert_eq!(d.value(DraftField::PhraseCode), "mail");
+        assert_eq!(d.value(DraftField::PluginName), "");
     }
 
     #[test]

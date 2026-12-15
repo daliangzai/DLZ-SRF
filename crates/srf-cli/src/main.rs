@@ -152,6 +152,95 @@ enum Command {
         #[command(subcommand)]
         action: SyncAction,
     },
+    /// 自定义短语：`<用户词库目录>\phrases.txt`
+    Phrase {
+        #[command(subcommand)]
+        action: PhraseAction,
+    },
+    /// 日期 / 农历插件：`<用户词库目录>\date_plugins.toml`
+    Plugin {
+        #[command(subcommand)]
+        action: PluginAction,
+    },
+}
+
+#[derive(Subcommand)]
+enum PhraseAction {
+    /// 列出全部自定义短语
+    List,
+    /// 新增或更新一条短语
+    Add {
+        /// 上屏的文本
+        text: String,
+        /// 编码（可以不是拼音）
+        code: String,
+        /// 权重，越大越靠前
+        #[arg(long, default_value_t = 1.0)]
+        weight: f32,
+    },
+    /// 删除短语：匹配文本或编码
+    Remove {
+        /// 短语文本或编码
+        pattern: String,
+    },
+    /// 打印短语文件路径
+    Path,
+}
+
+#[derive(Subcommand)]
+enum PluginAction {
+    /// 列出日期 / 农历插件
+    List,
+    /// 新增一条日期插件
+    Add {
+        /// 名称
+        name: String,
+        /// 触发输入的拼音串，逗号或空格分隔（如 riqi,rq）
+        triggers: String,
+        /// 模板，如 `{year}年{month}月{day}日`
+        template: String,
+        /// 指定插件 id（默认自动生成）
+        #[arg(long)]
+        id: Option<String>,
+        /// 自定义变量 `名=值`，可多次给出
+        #[arg(long = "var")]
+        vars: Vec<String>,
+        /// 新增后先禁用
+        #[arg(long)]
+        disabled: bool,
+    },
+    /// 修改一条日期插件（只改给出的字段）
+    Set {
+        /// 插件 id
+        id: String,
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long)]
+        triggers: Option<String>,
+        #[arg(long)]
+        template: Option<String>,
+        /// 覆盖自定义变量 `名=值`，可多次给出
+        #[arg(long = "var")]
+        vars: Vec<String>,
+        /// 启用或禁用：--enabled true / --enabled false
+        #[arg(long, action = clap::ArgAction::Set)]
+        enabled: Option<bool>,
+    },
+    /// 删除一条日期插件
+    Remove {
+        /// 插件 id
+        id: String,
+    },
+    /// 渲染某个触发串在指定时间的结果（调试用）
+    Test {
+        /// 触发串，如 riqi / rq / nongli
+        input: String,
+        /// 假定的本地时间 `YYYY-MM-DD HH:MM:SS`（省略时用当前时间）
+        #[arg(long)]
+        at: Option<String>,
+    },
+    /// 打印插件文件路径
+    Path,
 }
 
 #[derive(Subcommand)]
@@ -384,7 +473,192 @@ fn main() -> Result<()> {
         Command::Tray => tray(),
         Command::Panel { dir } => panel(dir),
         Command::Sync { action } => sync_command(action),
+        Command::Phrase { action } => phrase_command(action),
+        Command::Plugin { action } => plugin_command(action),
     }
+}
+
+fn phrase_command(action: PhraseAction) -> Result<()> {
+    let settings = load_settings();
+    let dir = &settings.dict.user_dir;
+    match action {
+        PhraseAction::List => {
+            let book = srf_engine::phrase::PhraseBook::load(dir);
+            if book.is_empty() {
+                emit!(
+                    "还没有自定义短语（{}）",
+                    srf_engine::phrase::path_in(dir).display()
+                );
+            }
+            for p in book.entries() {
+                emit!("{}\t{}\t{}", p.text, p.code, p.weight);
+            }
+        }
+        PhraseAction::Add { text, code, weight } => {
+            srf_engine::phrase::add(dir, &text, &code, weight).map_err(anyhow::Error::msg)?;
+            emit!("已保存短语「{text}」编码 {code}（重启引擎后生效）");
+            srf_ipc::shm::request_shutdown();
+        }
+        PhraseAction::Remove { pattern } => {
+            let n = srf_engine::phrase::remove(dir, &pattern).map_err(anyhow::Error::msg)?;
+            emit!("已删除 {n} 条短语（重启引擎后生效）");
+            srf_ipc::shm::request_shutdown();
+        }
+        PhraseAction::Path => emit!("{}", srf_engine::phrase::path_in(dir).display()),
+    }
+    Ok(())
+}
+
+fn parse_vars(items: &[String]) -> Result<std::collections::BTreeMap<String, String>> {
+    let mut vars = std::collections::BTreeMap::new();
+    for item in items {
+        let Some((k, v)) = item.split_once('=') else {
+            anyhow::bail!("自定义变量格式应为 名=值：{item}");
+        };
+        let k = k.trim();
+        if k.is_empty() {
+            anyhow::bail!("自定义变量名不能为空：{item}");
+        }
+        vars.insert(k.to_string(), v.to_string());
+    }
+    Ok(vars)
+}
+
+fn split_triggers(text: &str) -> Vec<String> {
+    text.split([',', '，', ' ', '\t'])
+        .map(|t| t.trim().to_ascii_lowercase())
+        .filter(|t| !t.is_empty())
+        .collect()
+}
+
+fn parse_at(at: &str) -> Result<srf_engine::date::CivilTime> {
+    let text = at.trim().replace(['T', '/'], " ");
+    let parts: Vec<&str> = text.split_whitespace().collect();
+    let date: Vec<u32> = parts
+        .first()
+        .map(|d| d.split('-').filter_map(|x| x.parse().ok()).collect())
+        .unwrap_or_default();
+    if date.len() != 3 {
+        anyhow::bail!("时间格式应为 YYYY-MM-DD HH:MM:SS：{at}");
+    }
+    let time: Vec<u32> = parts
+        .get(1)
+        .map(|t| t.split(':').filter_map(|x| x.parse().ok()).collect())
+        .unwrap_or_default();
+    let (h, m, sec) = (
+        time.first().copied().unwrap_or(0),
+        time.get(1).copied().unwrap_or(0),
+        time.get(2).copied().unwrap_or(0),
+    );
+    Ok(srf_engine::date::CivilTime::new(
+        date[0] as i32,
+        date[1],
+        date[2],
+        h,
+        m,
+        sec,
+    ))
+}
+
+fn plugin_command(action: PluginAction) -> Result<()> {
+    let settings = load_settings();
+    let dir = &settings.dict.user_dir;
+    match action {
+        PluginAction::List => {
+            let plugins = srf_engine::date::load(dir);
+            for p in &plugins {
+                emit!(
+                    "{} {} [{}] 触发：{}  模板：{}",
+                    p.id,
+                    p.name,
+                    if p.enabled { "启用" } else { "禁用" },
+                    p.triggers.join(","),
+                    p.template
+                );
+                if !p.vars.is_empty() {
+                    let vars: Vec<String> =
+                        p.vars.iter().map(|(k, v)| format!("{k}={v}")).collect();
+                    emit!("    变量：{}", vars.join(" "));
+                }
+            }
+            emit!("插件文件：{}", srf_engine::date::path_in(dir).display());
+        }
+        PluginAction::Add {
+            name,
+            triggers,
+            template,
+            id,
+            vars,
+            disabled,
+        } => {
+            let plugin = srf_engine::date::DatePlugin {
+                id: id.unwrap_or_default(),
+                name,
+                enabled: !disabled,
+                triggers: split_triggers(&triggers),
+                template,
+                vars: parse_vars(&vars)?,
+            };
+            let id = srf_engine::date::add(dir, plugin).map_err(anyhow::Error::msg)?;
+            emit!("已新增日期插件 {id}（重启引擎后生效）");
+            srf_ipc::shm::request_shutdown();
+        }
+        PluginAction::Set {
+            id,
+            name,
+            triggers,
+            template,
+            vars,
+            enabled,
+        } => {
+            let mut list = srf_engine::date::load(dir);
+            let Some(plugin) = list.iter_mut().find(|p| p.id == id) else {
+                anyhow::bail!("找不到插件「{id}」");
+            };
+            if let Some(v) = name {
+                plugin.name = v;
+            }
+            if let Some(v) = triggers {
+                plugin.triggers = split_triggers(&v);
+            }
+            if let Some(v) = template {
+                plugin.template = v;
+            }
+            if !vars.is_empty() {
+                for (k, v) in parse_vars(&vars)? {
+                    plugin.vars.insert(k, v);
+                }
+            }
+            if let Some(v) = enabled {
+                plugin.enabled = v;
+            }
+            let updated = plugin.clone();
+            srf_engine::date::update(dir, &id, updated).map_err(anyhow::Error::msg)?;
+            emit!("已更新日期插件 {id}（重启引擎后生效）");
+            srf_ipc::shm::request_shutdown();
+        }
+        PluginAction::Remove { id } => {
+            srf_engine::date::remove(dir, &id).map_err(anyhow::Error::msg)?;
+            emit!("已删除日期插件 {id}（重启引擎后生效）");
+            srf_ipc::shm::request_shutdown();
+        }
+        PluginAction::Test { input, at } => {
+            let now = match at {
+                Some(at) => parse_at(&at)?,
+                None => srf_engine::date::local_now(),
+            };
+            let plugins = srf_engine::date::load(dir);
+            let texts = srf_engine::date::render_for(&input, now, &plugins);
+            if texts.is_empty() {
+                emit!("没有启用的插件匹配「{input}」");
+            }
+            for (i, text) in texts.iter().enumerate() {
+                emit!("{} . {}", i + 1, text);
+            }
+        }
+        PluginAction::Path => emit!("{}", srf_engine::date::path_in(dir).display()),
+    }
+    Ok(())
 }
 
 /// GitHub 仓库同步的命令行入口。网络请求走 `srf-sync`，这里只管读写配置与打印。
@@ -682,7 +956,13 @@ fn install(
     let old_user = settings.dict.user_dir.clone();
     if old_user != user_dir {
         let _ = std::fs::create_dir_all(&user_dir);
-        for name in ["words.txt", "learning.txt", "stats.tsv"] {
+        for name in [
+            "words.txt",
+            "learning.txt",
+            "stats.tsv",
+            "phrases.txt",
+            "date_plugins.toml",
+        ] {
             let src = old_user.join(name);
             let dst = user_dir.join(name);
             if src.is_file() && !dst.exists() {
@@ -1228,6 +1508,14 @@ fn dict_rime_ice(git_ref: &str, from: Option<&Path>, cache: Option<&Path>) -> Re
     Ok(())
 }
 
+/// 把用户目录里的自定义短语与日期插件装进引擎。引擎进程和 `srf type` 共用。
+fn load_engine_plugins(engine: &mut Engine, settings: &Settings) {
+    let user_dir = &settings.dict.user_dir;
+    let phrases = srf_engine::phrase::PhraseBook::load(user_dir);
+    let dates = srf_engine::date::load(user_dir);
+    engine.set_plugins(phrases, dates);
+}
+
 fn type_input(
     input: &str,
     dict: &Path,
@@ -1275,8 +1563,9 @@ fn type_input(
         lex,
         Bigram::new(),
         Learning::new(),
-        Settings::default().engine,
+        settings.engine.clone(),
     );
+    load_engine_plugins(&mut engine, &settings);
     if let Some(weight) = grammar_weight {
         engine.config_mut().grammar_weight = weight;
     }
@@ -1485,6 +1774,7 @@ fn serve(dict_arg: Option<&Path>, idle_exit: u64, max_requests: u64) -> Result<(
     };
     let learned_words = learning.word_count();
     let mut engine = Engine::new(table, lex, Bigram::new(), learning, settings.engine.clone());
+    load_engine_plugins(&mut engine, &settings);
     // 自造词：上次学到的词按文本重新插回词库。换过词表也照样认，
     // 只有「词表本来就有这个词」时才跳过。
     let restored = engine.restore_phrases();

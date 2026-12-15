@@ -223,6 +223,7 @@ impl TextService {
         st.composition = None;
         st.caret = None;
         st.pending_pair = None;
+        st.committed_prefix.clear();
         drop(st);
         CURRENT.with(|slot| *slot.borrow_mut() = None);
         srf_ui::set_pick_handler(None);

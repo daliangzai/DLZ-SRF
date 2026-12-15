@@ -32,6 +32,9 @@ pub enum Key {
     Right,
     Up,
     Down,
+    /// 以词定字：取当前高亮候选的首字（`[`）或末字（`]`）。
+    PickFirst,
+    PickLast,
 }
 
 /// 候选来源。会话只依赖这个接口，引擎本体和跨进程客户端都能接上。
@@ -205,6 +208,8 @@ impl Session {
     pub fn handle(&mut self, key: Key, source: &mut dyn CandidateSource) -> Outcome {
         match key {
             Key::Char(c) => self.insert_char(c, source),
+            Key::PickFirst => self.pick_word_char(true, source),
+            Key::PickLast => self.pick_word_char(false, source),
             Key::Backspace => self.backspace(source),
             Key::Delete => self.delete_forward(source),
             Key::Space => self.select_index(self.highlight, source),
@@ -350,6 +355,30 @@ impl Session {
         }
         self.record(text, source);
         Outcome::Commit(text.to_string())
+    }
+
+    /// 以词定字：把当前高亮词的首字或末字单独上屏。
+    ///
+    /// 打 `nihao` 后按 `[` 出「你」，按 `]` 出「好」。候选只有一个字时两者等价。
+    fn pick_word_char(&mut self, first: bool, source: &mut dyn CandidateSource) -> Outcome {
+        if self.input.is_empty() {
+            return Outcome::PassThrough;
+        }
+        let Some(cand) = self.page_candidates().get(self.highlight).cloned() else {
+            return Outcome::Updated;
+        };
+        let picked = if first {
+            cand.text.chars().next()
+        } else {
+            cand.text.chars().last()
+        };
+        let Some(ch) = picked else {
+            return Outcome::Updated;
+        };
+        let text = ch.to_string();
+        self.reset();
+        self.record(&text, source);
+        Outcome::Commit(text)
     }
 
     fn insert_char(&mut self, c: char, source: &mut dyn CandidateSource) -> Outcome {
@@ -965,6 +994,73 @@ mod tests {
     }
 
     #[test]
+    fn after_picking_a_prefix_the_rest_still_gets_candidates_and_commits_only_the_tail() {
+        let table = SyllableTable::new(&[]);
+        let mut lex = Lexicon::new();
+        lex.insert("这", &["zhe"], 500.0, &table);
+        lex.insert("个", &["ge"], 500.0, &table);
+        lex.insert("次", &["ci"], 500.0, &table);
+        lex.insert("这个", &["zhe", "ge"], 900.0, &table);
+        let mut eng = Engine::new(
+            table,
+            lex,
+            Bigram::new(),
+            Learning::new(),
+            EngineConfig::default(),
+        );
+        let mut sess = Session::new(9);
+        type_str("zhegeci", &mut sess, &mut eng);
+        let idx = sess
+            .page_candidates()
+            .iter()
+            .position(|c| c.text == "这")
+            .expect("三字输入要给单字段落候选");
+        assert_eq!(
+            sess.handle(Key::Digit((idx + 1) as u8), &mut eng),
+            Outcome::CommitPartial {
+                text: "这".into(),
+                rest: "geci".into()
+            }
+        );
+        // 剩下的拼音必须马上有一整页候选，而且首选要覆盖剩下的全部音节
+        let first = sess
+            .page_candidates()
+            .first()
+            .cloned()
+            .expect("剩下的拼音要有候选");
+        assert_eq!(first.consumed, 4);
+        assert!(!sess.page_candidates().iter().any(|c| c.text.is_empty()));
+        let second = sess
+            .page_candidates()
+            .iter()
+            .position(|c| c.text == "个")
+            .expect("剩下的拼音要给「个」这个段落候选");
+        assert_eq!(
+            sess.handle(Key::Digit((second + 1) as u8), &mut eng),
+            Outcome::CommitPartial {
+                text: "个".into(),
+                rest: "ci".into()
+            }
+        );
+        assert_eq!(sess.input(), "ci");
+        let third = sess
+            .page_candidates()
+            .iter()
+            .position(|c| c.text == "次")
+            .expect("最后一段要有「次」");
+        // 最后一段只上屏这一段，前面两段已经由宿主写进文档了
+        assert_eq!(
+            sess.handle(Key::Digit((third + 1) as u8), &mut eng),
+            Outcome::Commit("次".into())
+        );
+        assert!(!sess.is_active());
+        assert!(
+            eng.learning().boost("这个次") > 0.5,
+            "逐段拼完仍要整串学成词组"
+        );
+    }
+
+    #[test]
     fn highlight_resets_when_input_changes() {
         let mut eng = engine();
         let mut sess = Session::new(9);
@@ -1032,5 +1128,23 @@ mod tests {
         let mut sess = Session::new(9);
         type_str("NI", &mut sess, &mut eng);
         assert_eq!(sess.input(), "ni");
+    }
+
+    #[test]
+    fn word_to_char_picks_first_and_last_char() {
+        let mut eng = engine();
+        let mut sess = Session::new(9);
+        type_str("nihao", &mut sess, &mut eng);
+        assert_eq!(sess.page_candidates()[0].text, "你好");
+        assert_eq!(
+            sess.handle(Key::PickFirst, &mut eng),
+            Outcome::Commit("你".into())
+        );
+        assert!(!sess.is_active());
+        type_str("nihao", &mut sess, &mut eng);
+        assert_eq!(
+            sess.handle(Key::PickLast, &mut eng),
+            Outcome::Commit("好".into())
+        );
     }
 }

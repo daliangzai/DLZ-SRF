@@ -102,6 +102,14 @@ pub const WM_TEST_CHIP: u32 = 0x8000 + 0x58;
 #[cfg(debug_assertions)]
 pub const WM_TEST_FOCUS: u32 = 0x8000 + 0x59;
 
+/// 自检：直接触发一个扩展页的动作（`wparam` = 0 新增插件 / 1 新增短语 / 2 保存草稿 / 3 放弃草稿）。
+#[cfg(debug_assertions)]
+pub const WM_TEST_DRAFT_ACTION: u32 = 0x8000 + 0x5A;
+
+/// 自检：把输入焦点放到草稿编辑器的某个字段上（`wparam` = 0..6）。
+#[cfg(debug_assertions)]
+pub const WM_TEST_FOCUS_DRAFT: u32 = 0x8000 + 0x5B;
+
 /// 自检：下拉列表是不是开着。
 #[cfg(debug_assertions)]
 pub fn is_select_open(hwnd: HWND) -> bool {
@@ -118,6 +126,13 @@ pub fn debug_select_item(hwnd: HWND, n: usize) -> Option<RECT> {
 }
 /// WM_MOUSELEAVE 只有 Win32_UI_Controls 里有常量，这里省一个 feature。
 const MSG_MOUSELEAVE: u32 = 0x02A3;
+
+/// 当前正在输入的单行文本框：同步设置里的字段，或草稿编辑器里的字段。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum TextField {
+    Id(Id),
+    Draft(spec::DraftField),
+}
 
 /// 窗口的全部可变状态。窗口过程里拿到指针后直接改，绘制时整份读。
 pub struct WindowState {
@@ -148,8 +163,10 @@ pub struct WindowState {
     pub select: Option<paint::SelectState>,
     /// 正在录规则条的输入框（模糊音「＋ 添加规则」）。`None` 表示没在输入。
     pub chip_edit: Option<ChipEdit>,
-    /// 正在编辑的单行文本框（同步仓库、分支、令牌）。
-    pub text_edit: Option<Id>,
+    /// 正在编辑的单行文本框（同步仓库、分支、令牌；或短语/插件草稿字段）。
+    pub text_edit: Option<TextField>,
+    /// 日期 / 农历插件或自定义短语的编辑草稿。
+    pub draft: Option<spec::Draft>,
     /// 上一帧用的界面字族名。改「全局字体」时据此判断要不要重建 `fonts`。
     pub ui_family: String,
 }
@@ -334,6 +351,7 @@ pub fn show() -> Result<()> {
             select: None,
             chip_edit: None,
             text_edit: None,
+            draft: None,
             ui_family,
         };
         state.recompute_dark();
@@ -599,14 +617,17 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
             WM_CHAR => {
                 if let Some(st) = state_of(hwnd) {
                     let code = wparam.0 as u32;
-                    if let Some(id) = st.text_edit {
+                    if let Some(field) = st.text_edit {
                         if code >= 0x20
                             && code != 0x7F
                             && let Some(ch) = char::from_u32(code)
                         {
                             let mut one = String::new();
                             one.push(ch);
-                            append_text(st, id, &one);
+                            match field {
+                                TextField::Id(id) => append_text(st, id, &one),
+                                TextField::Draft(f) => append_draft_text(st, f, &one),
+                            }
                             let _ = InvalidateRect(Some(hwnd), None, false);
                         }
                     } else if let Some(edit) = st.chip_edit.as_mut() {
@@ -751,7 +772,44 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                     if let Some(&id) = Id::ALL.get(wparam.0)
                         && matches!(id, Id::SyncRepo | Id::SyncBranch | Id::SyncToken)
                     {
-                        st.text_edit = Some(id);
+                        st.text_edit = Some(TextField::Id(id));
+                        let _ = InvalidateRect(Some(hwnd), None, false);
+                    }
+                }
+                LRESULT(0)
+            }
+            #[cfg(debug_assertions)]
+            WM_TEST_DRAFT_ACTION => {
+                if let Some(st) = state_of(hwnd) {
+                    let action = match wparam.0 {
+                        0 => Some(Action::AddPlugin),
+                        1 => Some(Action::AddPhrase),
+                        2 => Some(Action::SaveDraft),
+                        3 => Some(Action::CancelDraft),
+                        _ => None,
+                    };
+                    if let Some(action) = action {
+                        run_action(st, action);
+                        let _ = InvalidateRect(Some(hwnd), None, false);
+                    }
+                }
+                LRESULT(0)
+            }
+            #[cfg(debug_assertions)]
+            WM_TEST_FOCUS_DRAFT => {
+                if let Some(st) = state_of(hwnd) {
+                    let field = match wparam.0 {
+                        0 => Some(spec::DraftField::PluginName),
+                        1 => Some(spec::DraftField::PluginTriggers),
+                        2 => Some(spec::DraftField::PluginTemplate),
+                        3 => Some(spec::DraftField::PluginVars),
+                        4 => Some(spec::DraftField::PhraseText),
+                        5 => Some(spec::DraftField::PhraseCode),
+                        6 => Some(spec::DraftField::PhraseWeight),
+                        _ => None,
+                    };
+                    if let Some(f) = field {
+                        st.text_edit = Some(TextField::Draft(f));
                         let _ = InvalidateRect(Some(hwnd), None, false);
                     }
                 }
@@ -825,8 +883,11 @@ unsafe fn on_click(hwnd: HWND, pt: POINT) {
         if hit != Some(paint::Hit::Search) {
             st.search_focus = false;
         }
-        // 文本框失去焦点时不用额外保存：每次输入都已经写进 st.settings。
-        if !matches!(hit, Some(paint::Hit::Text(_))) {
+        // 文本框失去焦点时不用额外保存：每次输入都已经写进 st.settings 或草稿。
+        if !matches!(
+            hit,
+            Some(paint::Hit::Text(_)) | Some(paint::Hit::DraftText(_))
+        ) {
             st.text_edit = None;
         }
         // 规则输入框开着时点了别处：能解析就顺手收下，解析不了就当放弃。
@@ -891,9 +952,19 @@ unsafe fn on_click(hwnd: HWND, pt: POINT) {
                 }
             }
             paint::Hit::Text(id) => {
-                st.text_edit = Some(id);
+                st.text_edit = Some(TextField::Id(id));
                 st.chip_edit = None;
             }
+            paint::Hit::DraftText(field) => {
+                st.text_edit = Some(TextField::Draft(field));
+                st.chip_edit = None;
+                st.search_focus = false;
+            }
+            paint::Hit::PluginToggle(index) => toggle_plugin(st, index),
+            paint::Hit::PluginEdit(index) => edit_plugin(st, index),
+            paint::Hit::PluginRemove(index) => remove_plugin(hwnd, st, index),
+            paint::Hit::PhraseEdit(index) => edit_phrase(st, index),
+            paint::Hit::PhraseRemove(index) => remove_phrase(hwnd, st, index),
             paint::Hit::SelectItem(..) => {}
             paint::Hit::Hotkey(id) => {
                 let global = spec::row_of(&st.settings, &st.runtime, id)
@@ -1061,18 +1132,24 @@ unsafe fn on_keydown(hwnd: HWND, vk: usize) {
         let vk = vk as u16 & 0xFF;
 
         // 文本框编辑：回车/Esc/失焦前只收可打印 ASCII，退格删字，Ctrl+V 粘贴。
-        if let Some(id) = st.text_edit {
+        if let Some(field) = st.text_edit {
             match vk {
                 0x1B | 0x0D | 0x09 => st.text_edit = None,
-                0x08 => {
-                    if let Value::Text(mut t) = spec::get(&st.settings, id) {
-                        t.pop();
-                        spec::set(&mut st.settings, id, Value::Text(t));
+                0x08 => match field {
+                    TextField::Id(id) => {
+                        if let Value::Text(mut t) = spec::get(&st.settings, id) {
+                            t.pop();
+                            spec::set(&mut st.settings, id, Value::Text(t));
+                        }
                     }
-                }
+                    TextField::Draft(f) => pop_draft_char(st, f),
+                },
                 0x56 if key_down(0x11) => {
                     if let Some(text) = clipboard_text() {
-                        append_text(st, id, text.trim());
+                        match field {
+                            TextField::Id(id) => append_text(st, id, text.trim()),
+                            TextField::Draft(f) => append_draft_text(st, f, text.trim()),
+                        }
                     }
                 }
                 _ => {}
@@ -1258,6 +1335,38 @@ fn append_text(st: &mut WindowState, id: Id, s: &str) {
     spec::set(&mut st.settings, id, Value::Text(cur));
 }
 
+/// 往草稿字段末尾追加字符。编码/权重只收可见 ASCII，其余字段允许中文与空格。
+fn append_draft_text(st: &mut WindowState, field: spec::DraftField, s: &str) {
+    let Some(draft) = st.draft.as_mut() else {
+        return;
+    };
+    let mut cur = draft.value(field);
+    let limit = field.limit();
+    for ch in s.chars() {
+        if ch < ' ' || ch == '\x7f' {
+            continue;
+        }
+        if field.ascii_only() && !ch.is_ascii_graphic() {
+            continue;
+        }
+        if cur.chars().count() >= limit {
+            break;
+        }
+        cur.push(ch);
+    }
+    draft.set_value(field, cur);
+}
+
+/// 草稿字段退格删一个字。
+fn pop_draft_char(st: &mut WindowState, field: spec::DraftField) {
+    let Some(draft) = st.draft.as_mut() else {
+        return;
+    };
+    let mut cur = draft.value(field);
+    cur.pop();
+    draft.set_value(field, cur);
+}
+
 unsafe fn clipboard_text() -> Option<String> {
     unsafe {
         const GMEM_LOCK: u32 = 0x0002;
@@ -1313,6 +1422,233 @@ fn run_action(st: &mut WindowState, action: Action) {
         Action::UpdateRimeIce => update_rime_ice(st.hwnd, st),
         Action::SyncNow => sync_now(st.hwnd, st),
         Action::SyncLogout => sync_logout(st),
+        Action::AddPlugin => open_draft(st, spec::Draft::Plugin(spec::PluginDraft::new_custom())),
+        Action::AddPhrase => open_draft(st, spec::Draft::Phrase(spec::PhraseDraft::new_custom())),
+        Action::SaveDraft => save_draft(st),
+        Action::CancelDraft => {
+            st.draft = None;
+            st.text_edit = None;
+            st.toast("已放弃这次编辑");
+        }
+        Action::EditPluginFile => {
+            let _ = srf_engine::date::load(&st.runtime.user_dir);
+            open_path(&srf_engine::date::path_in(&st.runtime.user_dir));
+        }
+        Action::EditPhrasesFile => match srf_engine::phrase::ensure_file(&st.runtime.user_dir) {
+            Ok(path) => open_path(&path),
+            Err(err) => st.toast(format!("创建短语文件失败：{err}")),
+        },
+    }
+}
+
+fn open_draft(st: &mut WindowState, draft: spec::Draft) {
+    st.draft = Some(draft);
+    st.text_edit = None;
+    st.chip_edit = None;
+    st.search_focus = false;
+    st.scroll = 0;
+}
+
+fn toggle_plugin(st: &mut WindowState, index: usize) {
+    let Some(p) = st.runtime.date_plugins.get(index).cloned() else {
+        return;
+    };
+    match srf_engine::date::set_enabled(&st.runtime.user_dir, &p.id, !p.enabled) {
+        Ok(()) => {
+            let restarted = srf_ipc::shm::request_shutdown();
+            refresh_runtime(st);
+            st.toast(format!(
+                "{}插件「{}」，{}",
+                if p.enabled { "已禁用" } else { "已启用" },
+                p.name,
+                if restarted {
+                    "引擎正在重启"
+                } else {
+                    "下一次按键生效"
+                }
+            ));
+        }
+        Err(err) => st.toast(err),
+    }
+}
+
+fn edit_plugin(st: &mut WindowState, index: usize) {
+    let Some(p) = st.runtime.date_plugins.get(index).cloned() else {
+        return;
+    };
+    open_draft(st, spec::Draft::Plugin(spec::PluginDraft::from_plugin(&p)));
+}
+
+fn remove_plugin(hwnd: HWND, st: &mut WindowState, index: usize) {
+    let Some(p) = st.runtime.date_plugins.get(index).cloned() else {
+        return;
+    };
+    let text: Vec<u16> = format!(
+        "确定删除日期插件「{}」？\n触发：{}",
+        p.name,
+        p.triggers.join(", ")
+    )
+    .encode_utf16()
+    .chain(std::iter::once(0))
+    .collect();
+    let answer = unsafe { MessageBoxW(Some(hwnd), PCWSTR(text.as_ptr()), w!("DLZ-SRF"), MB_YESNO) };
+    if answer != windows::Win32::UI::WindowsAndMessaging::IDYES {
+        return;
+    }
+    match srf_engine::date::remove(&st.runtime.user_dir, &p.id) {
+        Ok(removed) => {
+            let restarted = srf_ipc::shm::request_shutdown();
+            if st
+                .draft
+                .as_ref()
+                .is_some_and(|d| matches!(d, spec::Draft::Plugin(pd) if pd.original_id.as_deref() == Some(removed.id.as_str())))
+            {
+                st.draft = None;
+                st.text_edit = None;
+            }
+            refresh_runtime(st);
+            st.toast(format!(
+                "已删除插件「{}」，{}",
+                removed.name,
+                if restarted {
+                    "引擎正在重启"
+                } else {
+                    "下一次按键生效"
+                }
+            ));
+        }
+        Err(err) => st.toast(err),
+    }
+}
+
+fn edit_phrase(st: &mut WindowState, index: usize) {
+    let Some(p) = st.runtime.phrases.get(index).cloned() else {
+        return;
+    };
+    open_draft(st, spec::Draft::Phrase(spec::PhraseDraft::from_phrase(&p)));
+}
+
+fn remove_phrase(hwnd: HWND, st: &mut WindowState, index: usize) {
+    let Some(p) = st.runtime.phrases.get(index).cloned() else {
+        return;
+    };
+    let text: Vec<u16> = format!("确定删除自定义短语？\n{}（编码 {}）", p.text, p.code)
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let answer = unsafe { MessageBoxW(Some(hwnd), PCWSTR(text.as_ptr()), w!("DLZ-SRF"), MB_YESNO) };
+    if answer != windows::Win32::UI::WindowsAndMessaging::IDYES {
+        return;
+    }
+    match srf_engine::phrase::remove_exact(&st.runtime.user_dir, &p.text, &p.code) {
+        Ok(()) => {
+            let restarted = srf_ipc::shm::request_shutdown();
+            if st.draft.as_ref().is_some_and(|d| matches!(d, spec::Draft::Phrase(pd) if pd.original.as_ref() == Some(&(p.text.clone(), p.code.clone()))))
+            {
+                st.draft = None;
+                st.text_edit = None;
+            }
+            refresh_runtime(st);
+            st.toast(format!(
+                "已删除短语「{}」，{}",
+                p.text,
+                if restarted {
+                    "引擎正在重启"
+                } else {
+                    "下一次按键生效"
+                }
+            ));
+        }
+        Err(err) => st.toast(err),
+    }
+}
+
+fn save_draft(st: &mut WindowState) {
+    st.text_edit = None;
+    let Some(draft) = st.draft.clone() else {
+        return;
+    };
+    let user_dir = st.runtime.user_dir.clone();
+    let result: std::result::Result<String, String> = match draft {
+        spec::Draft::Plugin(p) => {
+            let triggers = p.split_triggers();
+            let template = p.template.trim().to_string();
+            if template.is_empty() {
+                Err("插件模板不能为空".into())
+            } else if triggers.is_empty() {
+                Err("至少填一个触发串，例如 riqi".into())
+            } else {
+                let name = p.name.trim();
+                let plugin = srf_engine::date::DatePlugin {
+                    id: p.original_id.clone().unwrap_or_default(),
+                    name: if name.is_empty() {
+                        "自定义插件".into()
+                    } else {
+                        name.to_string()
+                    },
+                    enabled: p.enabled,
+                    triggers,
+                    template,
+                    vars: match p.parse_vars() {
+                        Ok(v) => v,
+                        Err(err) => {
+                            st.toast(err);
+                            return;
+                        }
+                    },
+                };
+                match &p.original_id {
+                    Some(id) => srf_engine::date::update(&user_dir, id, plugin)
+                        .map(|()| format!("已更新插件「{id}」")),
+                    None => srf_engine::date::add(&user_dir, plugin)
+                        .map(|id| format!("已新增插件「{id}」")),
+                }
+            }
+        }
+        spec::Draft::Phrase(p) => {
+            let text = p.text.trim();
+            let code = p.code.trim();
+            if text.is_empty() || code.is_empty() {
+                Err("短语文本与编码都不能为空".into())
+            } else {
+                let weight = if p.weight.trim().is_empty() {
+                    Ok(1.0)
+                } else {
+                    p.weight
+                        .trim()
+                        .parse::<f32>()
+                        .map_err(|_| "权重要填数字".to_string())
+                };
+                match weight {
+                    Ok(weight) if weight.is_finite() => match &p.original {
+                        Some((old_text, old_code)) => srf_engine::phrase::replace(
+                            &user_dir, old_text, old_code, text, code, weight,
+                        )
+                        .map(|()| format!("已更新短语「{text}」")),
+                        None => srf_engine::phrase::add(&user_dir, text, code, weight)
+                            .map(|()| format!("已新增短语「{text}」")),
+                    },
+                    Ok(_) => Err("权重要填有限数字".into()),
+                    Err(err) => Err(err),
+                }
+            }
+        }
+    };
+    match result {
+        Ok(msg) => {
+            let restarted = srf_ipc::shm::request_shutdown();
+            st.draft = None;
+            refresh_runtime(st);
+            st.toast(format!(
+                "{msg}，{}",
+                if restarted {
+                    "引擎正在重启"
+                } else {
+                    "下一次按键生效"
+                }
+            ));
+        }
+        Err(err) => st.toast(err),
     }
 }
 
@@ -1628,7 +1964,13 @@ fn pick_folder(hwnd: HWND, title: &str) -> Option<PathBuf> {
 }
 
 /// 目录里的用户数据文件（自造词、学习记录、统计）。
-const USER_DATA_FILES: [&str; 3] = ["words.txt", "learning.txt", "stats.tsv"];
+const USER_DATA_FILES: [&str; 5] = [
+    "words.txt",
+    "learning.txt",
+    "stats.tsv",
+    "phrases.txt",
+    "date_plugins.toml",
+];
 
 /// 把旧目录里的文件复制到新目录（新目录已有同名文件就不动，不删旧文件）。
 fn copy_missing(from: &PathBuf, to: &PathBuf, names: &[&str]) -> usize {

@@ -5,6 +5,7 @@
 //! - `words.txt`：按「词 + 音节」合并，权重冲突取大；
 //! - `learning.txt`：学习计数在 base 之上累加两边的增量，自造词/调权冲突保留本机；
 //! - `stats.tsv`：按日期累加两边新增的字数、次数与用时；
+//! - `phrases.txt`、`date_plugins.toml`：与导入词库一样能快进就快进，两边都改了保留本机；
 //! - 其余（导入词库文件）：能快进就快进，两边都改了就保留本机。
 
 use std::collections::{BTreeSet, HashMap, HashSet};

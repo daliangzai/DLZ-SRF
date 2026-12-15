@@ -249,6 +249,14 @@ pub struct Engine {
     /// 增量语义是「命中搭配比不命中好多少」，一个强搭配大约 10~14，常见搭配 3~8。
     /// 取 0 关闭，取 1 时语言模型与词频平起平坐。
     pub grammar_weight: f32,
+    /// 拆字/部件反查：输入 `uu` + 部件拼音查字。
+    pub enable_radical: bool,
+    /// 日期/农历插件：按 `date_plugins.toml` 的模板生成候选，固定在第 3 位。
+    pub enable_date_plugin: bool,
+    /// 自定义短语：`phrases.txt` 里的短语置顶候选。
+    pub enable_phrases: bool,
+    /// 英文词库：给英文前缀补全常见单词。
+    pub enable_en_dict: bool,
 }
 
 impl Default for Engine {
@@ -278,6 +286,10 @@ impl Default for Engine {
             chinese_punct: true,
             full_width: false,
             grammar_weight: 1.0,
+            enable_radical: true,
+            enable_date_plugin: true,
+            enable_phrases: true,
+            enable_en_dict: true,
         }
     }
 }

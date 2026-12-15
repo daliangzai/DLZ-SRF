@@ -210,7 +210,11 @@ pub fn is_tracked_rel(rel: &str) -> bool {
     }
     if matches!(
         rel,
-        "user/words.txt" | "user/learning.txt" | "user/stats.tsv"
+        "user/words.txt"
+            | "user/learning.txt"
+            | "user/stats.tsv"
+            | "user/phrases.txt"
+            | "user/date_plugins.toml"
     ) {
         return true;
     }
@@ -356,6 +360,8 @@ fn collect_local(
         ("words.txt", "user/words.txt"),
         ("learning.txt", "user/learning.txt"),
         ("stats.tsv", "user/stats.tsv"),
+        ("phrases.txt", "user/phrases.txt"),
+        ("date_plugins.toml", "user/date_plugins.toml"),
     ] {
         if let Some(bytes) = read_optional(&user_dir.join(name))? {
             out.insert(rel.to_string(), bytes);
@@ -1079,6 +1085,8 @@ mod tests {
         assert!(is_tracked_rel("user/words.txt"));
         assert!(is_tracked_rel("user/learning.txt"));
         assert!(is_tracked_rel("user/stats.tsv"));
+        assert!(is_tracked_rel("user/phrases.txt"));
+        assert!(is_tracked_rel("user/date_plugins.toml"));
         assert!(is_tracked_rel("user/dicts/医学/meta.toml"));
         assert!(is_tracked_rel("user/dicts/demo/original.scel"));
         assert!(is_tracked_rel("user/dicts/demo-2/dict.txt"));
