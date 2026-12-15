@@ -147,6 +147,51 @@ enum Command {
         #[arg(long)]
         dir: Option<PathBuf>,
     },
+    /// 同步到自己的 GitHub 仓库：配置、用户词库、学习记录、统计与导入词库
+    Sync {
+        #[command(subcommand)]
+        action: SyncAction,
+    },
+}
+
+#[derive(Subcommand)]
+enum SyncAction {
+    /// 查看同步配置、本机令牌与上次同步结果（会联网校验令牌）
+    Status,
+    /// 保存 GitHub 访问令牌（DPAPI 加密存本机），可同时设置仓库
+    Login {
+        /// Personal Access Token（也可用环境变量 GITHUB_TOKEN）
+        #[arg(long)]
+        token: Option<String>,
+        /// 仓库 owner/repo
+        #[arg(long)]
+        repo: Option<String>,
+        /// 分支（默认 main）
+        #[arg(long)]
+        branch: Option<String>,
+        /// 保存后同时打开自动同步
+        #[arg(long)]
+        enable: bool,
+    },
+    /// 删除本机保存的访问令牌
+    Logout,
+    /// 修改同步仓库、分支、设备名或启停
+    Set {
+        /// 仓库 owner/repo
+        #[arg(long)]
+        repo: Option<String>,
+        /// 分支
+        #[arg(long)]
+        branch: Option<String>,
+        /// 提交记录里标注的设备名
+        #[arg(long)]
+        device: Option<String>,
+        /// 启用或停用同步：--enabled true / --enabled false
+        #[arg(long, action = clap::ArgAction::Set)]
+        enabled: Option<bool>,
+    },
+    /// 立即同步一次：拉取远端合并到本机，再把变化推回去
+    Now,
 }
 
 #[derive(Subcommand)]
@@ -338,7 +383,171 @@ fn main() -> Result<()> {
         Command::Stats { days } => show_stats(days),
         Command::Tray => tray(),
         Command::Panel { dir } => panel(dir),
+        Command::Sync { action } => sync_command(action),
     }
+}
+
+/// GitHub 仓库同步的命令行入口。网络请求走 `srf-sync`，这里只管读写配置与打印。
+fn sync_command(action: SyncAction) -> Result<()> {
+    let path = Settings::default_path();
+    let mut settings = Settings::load_or_create(&path).unwrap_or_default();
+    match action {
+        SyncAction::Status => {
+            settings.sanitize();
+            let status = srf_sync::local_status(&path, &settings.sync);
+            emit!("配置文件：{}", path.display());
+            emit!(
+                "同步开关：{}（自动同步：{}）",
+                if settings.sync.enabled { "开" } else { "关" },
+                if settings.sync.auto { "开" } else { "关" }
+            );
+            emit!(
+                "仓库：{}",
+                if status.repo.is_empty() {
+                    "（未设置）"
+                } else {
+                    status.repo.as_str()
+                }
+            );
+            emit!("分支：{}", status.branch);
+            emit!("设备：{}", settings.sync.device);
+            emit!(
+                "访问令牌：{}",
+                if status.token_saved {
+                    "已保存（DPAPI 加密）"
+                } else {
+                    "未保存"
+                }
+            );
+            match srf_sync::token::load_token(&path) {
+                Ok(Some(token)) => match srf_sync::verify_token(&token) {
+                    Ok(login) => emit!("GitHub 账号：{login}"),
+                    Err(err) => emit!("GitHub 账号：校验失败（{err}）"),
+                },
+                Ok(None) => {}
+                Err(err) => emit!("读取令牌失败：{err}"),
+            }
+            match &status.last_sync {
+                Some(t) => emit!(
+                    "上次同步：{}（{}）",
+                    t,
+                    status.last_commit.as_deref().unwrap_or("无提交")
+                ),
+                None => emit!("上次同步：还没有同步过"),
+            }
+            if let Ok(snapshot) = srf_sync::snapshot_local(&path, &settings.dict.user_dir) {
+                let mut total = 0u64;
+                for (rel, bytes) in &snapshot {
+                    total += bytes.len() as u64;
+                    emit!("  {rel:<40} {:>9} 字节", bytes.len());
+                }
+                emit!("本机待同步文件：{} 个，共 {total} 字节", snapshot.len());
+            }
+        }
+        SyncAction::Login {
+            token,
+            repo,
+            branch,
+            enable,
+        } => {
+            let token = token
+                .or_else(|| std::env::var("GITHUB_TOKEN").ok())
+                .map(|t| t.trim().to_string())
+                .filter(|t| !t.is_empty())
+                .ok_or_else(|| {
+                    anyhow::anyhow!("缺少访问令牌：加 --token，或设置 GITHUB_TOKEN 环境变量")
+                })?;
+            if let Some(r) = &repo {
+                settings.sync.repo = srf_sync::validate_repo(r)?;
+            }
+            if let Some(b) = &branch {
+                settings.sync.branch = srf_sync::validate_branch(b)?;
+            }
+            let login = srf_sync::verify_token(&token)?;
+            srf_sync::token::save_token(&path, &token)?;
+            if enable {
+                settings.sync.enabled = true;
+            }
+            settings.sanitize();
+            settings.save(&path)?;
+            emit!("已保存访问令牌：GitHub 账号 {login}（DPAPI 加密，仅本机当前用户可解密）");
+            if settings.sync.repo.is_empty() {
+                emit!("还没有设置仓库，继续运行：srf sync set --repo owner/repo");
+            } else {
+                emit!(
+                    "仓库：{}（分支 {}）",
+                    settings.sync.repo,
+                    settings.sync.branch
+                );
+            }
+        }
+        SyncAction::Logout => {
+            srf_sync::token::clear_token(&path)?;
+            emit!("已删除本机保存的访问令牌");
+        }
+        SyncAction::Set {
+            repo,
+            branch,
+            device,
+            enabled,
+        } => {
+            if let Some(r) = repo {
+                settings.sync.repo = srf_sync::validate_repo(&r)?;
+            }
+            if let Some(b) = branch {
+                settings.sync.branch = srf_sync::validate_branch(&b)?;
+            }
+            if let Some(d) = device {
+                if !d.trim().is_empty() {
+                    settings.sync.device = d.trim().to_string();
+                }
+            }
+            if let Some(on) = enabled {
+                settings.sync.enabled = on;
+            }
+            settings.sanitize();
+            settings.save(&path)?;
+            emit!(
+                "已保存：仓库 {} · 分支 {} · 设备 {} · 同步{}",
+                if settings.sync.repo.is_empty() {
+                    "（未设置）"
+                } else {
+                    settings.sync.repo.as_str()
+                },
+                settings.sync.branch,
+                settings.sync.device,
+                if settings.sync.enabled { "开" } else { "关" }
+            );
+        }
+        SyncAction::Now => {
+            settings.sanitize();
+            // 先停引擎：它退出时会把内存里的学习/统计写回磁盘，之后再同步，
+            // 合并结果才不会被旧进程退出时盖掉。下一次按键 TIP 会拉起新引擎。
+            let stopped =
+                srf_ipc::shm::request_shutdown_and_wait(std::time::Duration::from_secs(8));
+            if stopped {
+                emit!("已停止正在运行的引擎（已保存它的学习记录与统计）");
+            }
+            let report = srf_sync::sync(&path, &settings.dict.user_dir, &settings.sync)?;
+            emit!("同步完成：{}", report.summary());
+            for rel in &report.pulled {
+                emit!("  拉取：{rel}");
+            }
+            for rel in &report.pushed {
+                emit!("  推送：{rel}");
+            }
+            for note in &report.notes {
+                emit!("  合并：{note}");
+            }
+            if let Some(backup) = &report.backup {
+                emit!("  本机旧文件已备份到：{}", backup.display());
+            }
+            if report.config_changed || report.user_data_changed {
+                emit!("已合并远端改动；下一次打字会用新配置与新数据重新加载引擎");
+            }
+        }
+    }
+    Ok(())
 }
 
 /// 常驻托盘。单实例锁由托盘进程自己拿：第二个进程直接退出，
@@ -1300,6 +1509,31 @@ fn serve(dict_arg: Option<&Path>, idle_exit: u64, max_requests: u64) -> Result<(
 
     emit!("引擎就绪，等 TIP 请求（Ctrl+C 退出）");
 
+    // 自动同步：启动 3 秒后在主循环里跑一次（空着或者已经闲下来时）。
+    // 先让引擎把脏的学习记录/统计落盘，再同步；同步拉到变化就直接退出，
+    // 下一次按键 TIP 会用新数据重新拉起引擎。这样不会出现旧进程退出时
+    // 把刚拉下来的 learning.txt / stats.tsv 盖回去的问题。
+    let auto_sync: Option<(Instant, PathBuf, PathBuf, srf_config::Sync)> = {
+        let config_path = Settings::default_path();
+        let token_ready = srf_sync::token::token_path(&config_path).is_file();
+        if settings.sync.enabled
+            && settings.sync.auto
+            && !settings.sync.repo.trim().is_empty()
+            && token_ready
+        {
+            Some((
+                Instant::now() + std::time::Duration::from_secs(3),
+                config_path,
+                settings.dict.user_dir.clone(),
+                settings.sync.clone(),
+            ))
+        } else {
+            None
+        }
+    };
+    let mut auto_sync_tried = false;
+    let mut skip_final_save = false;
+
     // 一次请求最多给这么多候选。共享区现在放得下 64 个，够翻七页；
     // 再往后的翻页由 TIP 带 `page_start` 续拉，不必一次全给。
     const SERVE_LIMIT: usize = srf_ipc::MAX_CANDIDATES;
@@ -1318,6 +1552,32 @@ fn serve(dict_arg: Option<&Path>, idle_exit: u64, max_requests: u64) -> Result<(
         {
             emit!("收到重启请求，退出");
             break;
+        }
+        // 自动同步：到点后挑一个没人在打字的时机跑一次。
+        if !auto_sync_tried
+            && let Some((due, config_path, user_dir, cfg)) = &auto_sync
+            && Instant::now() >= *due
+            && (handled == 0 || idle_ms >= 1500)
+        {
+            auto_sync_tried = true;
+            if engine.learning().is_dirty() {
+                let _ = engine.learning_mut().save(&learn_path);
+            }
+            if stats.is_dirty() {
+                let _ = stats.save(&stats_path);
+            }
+            match srf_sync::sync(config_path, user_dir, cfg) {
+                Ok(report) => {
+                    emit!("自动同步：{}", report.summary());
+                    if report.config_changed || report.user_data_changed {
+                        // 合并结果已经写到磁盘，内存里的旧数据不能留到退出时落盘。
+                        skip_final_save = true;
+                        emit!("同步拉到变化，退出让新数据生效");
+                        break;
+                    }
+                }
+                Err(err) => emit!("自动同步失败（不影响打字）：{err}"),
+            }
         }
         // 时间感知排序：过了一个时段才更新一次。引擎是长驻进程，
         // 早上开着，到中午同一个进程还得知道现在是中午。
@@ -1442,20 +1702,23 @@ fn serve(dict_arg: Option<&Path>, idle_exit: u64, max_requests: u64) -> Result<(
         }
     }
 
-    // 退出前一定落盘：这些是用户敲出来的词频，丢了要重新「教」一遍
-    if let Err(err) = engine.learning_mut().save(&learn_path) {
-        emit!("学习记录保存失败：{err}");
-    } else {
-        emit!(
-            "学习记录已保存（{} 词）→ {}",
-            engine.learning().word_count(),
-            learn_path.display()
-        );
-    }
-    if stats.is_dirty() {
-        match stats.save(&stats_path) {
-            Ok(()) => emit!("输入统计已更新 → {}", stats_path.display()),
-            Err(err) => emit!("输入统计保存失败：{err}"),
+    // 退出前一定落盘：这些是用户敲出来的词频，丢了要重新「教」一遍。
+    // 自动同步拉到新数据后退出的那一轮跳过，免得用旧内存盖掉刚合并的文件。
+    if !skip_final_save {
+        if let Err(err) = engine.learning_mut().save(&learn_path) {
+            emit!("学习记录保存失败：{err}");
+        } else {
+            emit!(
+                "学习记录已保存（{} 词）→ {}",
+                engine.learning().word_count(),
+                learn_path.display()
+            );
+        }
+        if stats.is_dirty() {
+            match stats.save(&stats_path) {
+                Ok(()) => emit!("输入统计已更新 → {}", stats_path.display()),
+                Err(err) => emit!("输入统计保存失败：{err}"),
+            }
         }
     }
     // 退出信号是手动重置事件，不清掉的话下一个引擎一启动就会被立刻打死

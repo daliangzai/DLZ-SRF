@@ -510,6 +510,46 @@ impl Default for App {
     }
 }
 
+/// GitHub 账号同步：把配置、用户词库与导入词库存到自己的一个仓库里。
+///
+/// 令牌只在本机用 DPAPI 加密保存（`.srf-sync/token`），不进 `config.toml`；
+/// `token` 字段标了 `serde(skip)`，只给设置界面和内存里的 `Settings` 传递用。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Sync {
+    pub enabled: bool,
+    /// `owner/repo`。
+    pub repo: String,
+    pub branch: String,
+    /// 引擎启动时自动同步一次。
+    pub auto: bool,
+    /// 提交信息里标注是哪台设备改的（不同步到其他设备）。
+    pub device: String,
+    #[serde(skip)]
+    pub token: String,
+}
+
+impl Default for Sync {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            repo: String::new(),
+            branch: "main".into(),
+            auto: true,
+            device: default_device_name(),
+            token: String::new(),
+        }
+    }
+}
+
+fn default_device_name() -> String {
+    std::env::var("COMPUTERNAME")
+        .or_else(|_| std::env::var("HOSTNAME"))
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "windows".into())
+}
+
 /// 根配置。
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct Settings {
@@ -531,6 +571,8 @@ pub struct Settings {
     pub stats: Stats,
     #[serde(default)]
     pub hotkeys: Hotkeys,
+    #[serde(default)]
+    pub sync: Sync,
 }
 
 /// 配置读取错误。
@@ -776,6 +818,17 @@ impl Settings {
         if self.dict.user_dir.as_os_str().is_empty() {
             self.dict.user_dir = defaults.user_dir;
         }
+        // 同步配置：仓库名与分支去掉首尾空白，空分支回到 main；令牌不在配置文件里。
+        self.sync.repo = self.sync.repo.trim().to_string();
+        self.sync.branch = self.sync.branch.trim().to_string();
+        if self.sync.branch.is_empty() {
+            self.sync.branch = "main".into();
+        }
+        self.sync.device = self.sync.device.trim().to_string();
+        if self.sync.device.is_empty() {
+            self.sync.device = default_device_name();
+        }
+        self.sync.token = self.sync.token.trim().to_string();
         if !self.appearance.enable_blur && self.appearance.mode != BackdropMode::Solid {
             tracing::info!("模糊已关闭，渲染模式降级为 solid");
             self.appearance.mode = BackdropMode::Solid;

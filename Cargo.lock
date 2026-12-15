@@ -531,6 +531,7 @@ dependencies = [
  "srf-engine",
  "srf-ipc",
  "srf-stats",
+ "srf-sync",
  "srf-tip",
  "srf-ui",
  "tracing",
@@ -602,6 +603,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "srf-sync"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "srf-config",
+ "thiserror",
+ "toml",
+ "tracing",
+ "windows",
+]
+
+[[package]]
 name = "srf-tip"
 version = "0.1.0"
 dependencies = [
@@ -626,6 +640,7 @@ dependencies = [
  "srf-engine",
  "srf-ipc",
  "srf-stats",
+ "srf-sync",
  "toml",
  "tracing",
  "windows",

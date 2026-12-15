@@ -97,6 +97,11 @@ pub const WM_TEST_HOVER: u32 = 0x8000 + 0x57;
 #[cfg(debug_assertions)]
 pub const WM_TEST_CHIP: u32 = 0x8000 + 0x58;
 
+/// 自检：把输入焦点放到某个单行文本框上（`wparam` = `Id` 序号），
+/// 之后可以用 `WM_CHAR` / `WM_KEYDOWN` 模拟键入。
+#[cfg(debug_assertions)]
+pub const WM_TEST_FOCUS: u32 = 0x8000 + 0x59;
+
 /// 自检：下拉列表是不是开着。
 #[cfg(debug_assertions)]
 pub fn is_select_open(hwnd: HWND) -> bool {
@@ -143,6 +148,8 @@ pub struct WindowState {
     pub select: Option<paint::SelectState>,
     /// 正在录规则条的输入框（模糊音「＋ 添加规则」）。`None` 表示没在输入。
     pub chip_edit: Option<ChipEdit>,
+    /// 正在编辑的单行文本框（同步仓库、分支、令牌）。
+    pub text_edit: Option<Id>,
     /// 上一帧用的界面字族名。改「全局字体」时据此判断要不要重建 `fonts`。
     pub ui_family: String,
 }
@@ -326,6 +333,7 @@ pub fn show() -> Result<()> {
             dragging: None,
             select: None,
             chip_edit: None,
+            text_edit: None,
             ui_family,
         };
         state.recompute_dark();
@@ -591,7 +599,17 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
             WM_CHAR => {
                 if let Some(st) = state_of(hwnd) {
                     let code = wparam.0 as u32;
-                    if let Some(edit) = st.chip_edit.as_mut() {
+                    if let Some(id) = st.text_edit {
+                        if code >= 0x20
+                            && code != 0x7F
+                            && let Some(ch) = char::from_u32(code)
+                        {
+                            let mut one = String::new();
+                            one.push(ch);
+                            append_text(st, id, &one);
+                            let _ = InvalidateRect(Some(hwnd), None, false);
+                        }
+                    } else if let Some(edit) = st.chip_edit.as_mut() {
                         // 规则只收小写字母与等号，敲大写按小写算，省得来回切输入法。
                         if code >= 0x20
                             && code != 0x7F
@@ -728,6 +746,18 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                 LRESULT(0)
             }
             #[cfg(debug_assertions)]
+            WM_TEST_FOCUS => {
+                if let Some(st) = state_of(hwnd) {
+                    if let Some(&id) = Id::ALL.get(wparam.0)
+                        && matches!(id, Id::SyncRepo | Id::SyncBranch | Id::SyncToken)
+                    {
+                        st.text_edit = Some(id);
+                        let _ = InvalidateRect(Some(hwnd), None, false);
+                    }
+                }
+                LRESULT(0)
+            }
+            #[cfg(debug_assertions)]
             WM_TEST_SEARCH => {
                 if let Some(st) = state_of(hwnd) {
                     // 指针在调用方栈上活着：消息是同步的，用完就丢
@@ -795,6 +825,10 @@ unsafe fn on_click(hwnd: HWND, pt: POINT) {
         if hit != Some(paint::Hit::Search) {
             st.search_focus = false;
         }
+        // 文本框失去焦点时不用额外保存：每次输入都已经写进 st.settings。
+        if !matches!(hit, Some(paint::Hit::Text(_))) {
+            st.text_edit = None;
+        }
         // 规则输入框开着时点了别处：能解析就顺手收下，解析不了就当放弃。
         if let Some(editing) = st.chip_edit.as_ref().map(|e| e.id) {
             if hit != Some(paint::Hit::ChipAdd(editing)) {
@@ -855,6 +889,10 @@ unsafe fn on_click(hwnd: HWND, pt: POINT) {
                 if let Some(rect) = layout.part(hit) {
                     toggle_select(hwnd, st, id, rect);
                 }
+            }
+            paint::Hit::Text(id) => {
+                st.text_edit = Some(id);
+                st.chip_edit = None;
             }
             paint::Hit::SelectItem(..) => {}
             paint::Hit::Hotkey(id) => {
@@ -1022,6 +1060,27 @@ unsafe fn on_keydown(hwnd: HWND, vk: usize) {
         };
         let vk = vk as u16 & 0xFF;
 
+        // 文本框编辑：回车/Esc/失焦前只收可打印 ASCII，退格删字，Ctrl+V 粘贴。
+        if let Some(id) = st.text_edit {
+            match vk {
+                0x1B | 0x0D | 0x09 => st.text_edit = None,
+                0x08 => {
+                    if let Value::Text(mut t) = spec::get(&st.settings, id) {
+                        t.pop();
+                        spec::set(&mut st.settings, id, Value::Text(t));
+                    }
+                }
+                0x56 if key_down(0x11) => {
+                    if let Some(text) = clipboard_text() {
+                        append_text(st, id, text.trim());
+                    }
+                }
+                _ => {}
+            }
+            let _ = InvalidateRect(Some(hwnd), None, false);
+            return;
+        }
+
         // 规则输入框开着时先归它：回车收下，Esc 放弃，退格删字。
         // 其余按键吞掉，别让搜索、热键录制在背后跟着动。
         if st.chip_edit.is_some() {
@@ -1178,6 +1237,27 @@ fn key_down(vk: i32) -> bool {
     unsafe { (GetKeyState(vk) as u16 & 0x8000) != 0 }
 }
 
+/// 单行文本框的长度上限：令牌比仓库名/分支名长。
+fn text_limit(id: Id) -> usize {
+    match id {
+        Id::SyncToken => 300,
+        _ => 120,
+    }
+}
+
+/// 往文本框末尾追加字符：只收可见 ASCII（仓库名、分支名、令牌都只用 ASCII）。
+fn append_text(st: &mut WindowState, id: Id, s: &str) {
+    let Value::Text(mut cur) = spec::get(&st.settings, id) else {
+        return;
+    };
+    for ch in s.chars() {
+        if ch.is_ascii_graphic() && cur.chars().count() < text_limit(id) {
+            cur.push(ch);
+        }
+    }
+    spec::set(&mut st.settings, id, Value::Text(cur));
+}
+
 unsafe fn clipboard_text() -> Option<String> {
     unsafe {
         const GMEM_LOCK: u32 = 0x0002;
@@ -1231,6 +1311,93 @@ fn run_action(st: &mut WindowState, action: Action) {
         }
         Action::ImportDict => import_dict(st.hwnd, st),
         Action::UpdateRimeIce => update_rime_ice(st.hwnd, st),
+        Action::SyncNow => sync_now(st.hwnd, st),
+        Action::SyncLogout => sync_logout(st),
+    }
+}
+
+/// 把输入框里新填的令牌加密存到本机，然后清空内存字段。
+/// 返回 `Err` 时还没有改动配置，调用方直接提示并中止。
+fn consume_pending_token(st: &mut WindowState) -> std::result::Result<(), String> {
+    let pending = st.settings.sync.token.trim().to_string();
+    if pending.is_empty() {
+        return Ok(());
+    }
+    srf_sync::token::save_token(&st.path, &pending).map_err(|e| e.to_string())?;
+    st.settings.sync.token.clear();
+    Ok(())
+}
+
+/// 设置窗「立即同步」：先保存当前表单与令牌，再跑一次同步；拉取到变化时
+/// 重读配置文件并让引擎退出重载。
+fn sync_now(hwnd: HWND, st: &mut WindowState) {
+    st.text_edit = None;
+    commit_chip(st, true);
+    st.settings.sanitize();
+    if let Err(err) = consume_pending_token(st) {
+        st.toast(format!("保存访问令牌失败：{err}"));
+        return;
+    }
+    if let Err(err) = srf_sync::validate_repo(&st.settings.sync.repo) {
+        st.toast(err.to_string());
+        return;
+    }
+    if let Err(err) = srf_sync::validate_branch(&st.settings.sync.branch) {
+        st.toast(err.to_string());
+        return;
+    }
+    if let Err(err) = st.settings.save(&st.path) {
+        st.toast(format!("保存配置失败：{err}"));
+        return;
+    }
+    st.saved = st.settings.clone();
+    st.toast("正在同步 GitHub 仓库…");
+    unsafe {
+        let _ = InvalidateRect(Some(hwnd), None, false);
+        let _ = windows::Win32::Graphics::Gdi::UpdateWindow(hwnd);
+    }
+    // 先停引擎并等它退出（退出前会保存学习记录与统计），再同步，
+    // 这样合并后的文件不会被旧引擎退出时盖回去；下一次打字 TIP 会拉起新引擎。
+    let _stopped = srf_ipc::shm::request_shutdown_and_wait(std::time::Duration::from_secs(8));
+    match srf_sync::sync(&st.path, &st.runtime.user_dir, &st.settings.sync) {
+        Ok(report) => {
+            if report.config_changed
+                && let Ok(loaded) = Settings::load_or_create(&st.path)
+            {
+                st.settings = loaded;
+                st.settings.sanitize();
+                st.saved = st.settings.clone();
+                st.recompute_dark();
+                st.sync_ui_font();
+            }
+            refresh_runtime(st);
+            let note = if report.notes.is_empty() {
+                String::new()
+            } else {
+                format!("；{}", report.notes.join("；"))
+            };
+            let reload = if report.config_changed || report.user_data_changed {
+                "（下一次打字自动用新数据重新加载引擎）"
+            } else {
+                ""
+            };
+            st.toast(format!("同步完成：{}{}{reload}", report.summary(), note));
+        }
+        Err(err) => st.toast(format!("同步失败：{err}")),
+    }
+    unsafe {
+        let _ = InvalidateRect(Some(hwnd), None, false);
+    }
+}
+
+fn sync_logout(st: &mut WindowState) {
+    match srf_sync::token::clear_token(&st.path) {
+        Ok(()) => {
+            st.settings.sync.token.clear();
+            refresh_runtime(st);
+            st.toast("已删除本机保存的访问令牌；GitHub 仓库里的数据不受影响");
+        }
+        Err(err) => st.toast(format!("删除访问令牌失败：{err}")),
     }
 }
 
@@ -1724,11 +1891,19 @@ unsafe fn request_close(hwnd: HWND) {
 fn save(hwnd: HWND, st: &mut WindowState) {
     // 规则输入框里可能还留着没按回车的规则，保存前先收下。
     commit_chip(st, true);
+    st.text_edit = None;
     st.settings.sanitize();
     if st.settings.appearance.enable_blur
         && st.settings.appearance.mode == srf_config::BackdropMode::Solid
     {
         st.settings.appearance.mode = srf_config::BackdropMode::Blur;
+    }
+    if let Err(err) = consume_pending_token(st) {
+        st.toast(format!("保存访问令牌失败：{err}"));
+        unsafe {
+            let _ = InvalidateRect(Some(hwnd), None, false);
+        }
+        return;
     }
     match st.settings.save(&st.path) {
         Ok(()) => {

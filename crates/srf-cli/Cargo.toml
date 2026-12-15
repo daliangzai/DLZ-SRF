@@ -17,6 +17,7 @@ srf-ipc.workspace = true
 srf-ui.workspace = true
 srf-tip.workspace = true
 srf-stats.workspace = true
+srf-sync.workspace = true
 anyhow.workspace = true
 clap.workspace = true
 tracing.workspace = true

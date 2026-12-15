@@ -65,6 +65,8 @@ pub enum Hit {
     Select(Id),
     /// 下拉列表里的一项。
     SelectItem(Id, usize),
+    /// 单行文本输入框（仓库、分支、令牌）。
+    Text(Id),
     Hotkey(Id),
     Revert(Id),
     Chip(Id, usize),
@@ -845,6 +847,17 @@ fn measure_row(
                 bottom: center + h / 2,
             };
             put!(Hit::Select(row.id.unwrap()), ctl);
+        }
+        Kind::Text { .. } => {
+            let w = p(320.0);
+            let h = p(30.0);
+            ctl = RECT {
+                left: right - w,
+                top: center - h / 2,
+                right,
+                bottom: center + h / 2,
+            };
+            put!(Hit::Text(row.id.unwrap()), ctl);
         }
         Kind::Hotkey { .. } => {
             let text = hotkey_text(row);
@@ -1987,6 +2000,36 @@ unsafe fn draw_control(pt: &Painter, st: &WindowState, row: &RowBox) {
                 pt.p(1.4),
             );
         },
+        Kind::Text {
+            placeholder,
+            secret,
+        } => unsafe {
+            let id = row.row.id.unwrap();
+            let focused = st.text_edit == Some(id);
+            pt.panel(
+                ctl,
+                pt.p(6.0),
+                if focused { pal.hover } else { pal.ctl },
+                if focused { pal.accent } else { pal.ctl_border },
+            );
+            let raw = match &row.row.value {
+                Value::Text(t) => t.as_str(),
+                _ => "",
+            };
+            let masked: String = "•".repeat(raw.chars().count().min(24));
+            let (shown, color) = if raw.is_empty() {
+                ((*placeholder).to_string(), pal.txt3)
+            } else if *secret {
+                (masked, if disabled { pal.txt3 } else { pal.txt1 })
+            } else {
+                (raw.to_string(), if disabled { pal.txt3 } else { pal.txt1 })
+            };
+            let mut text = shown;
+            if focused {
+                text.push('|');
+            }
+            pt.text_in(&text, ctl, pt.f.value, color, pt.p(10.0), Align::Left);
+        },
         Kind::Hotkey { .. } => unsafe {
             if let Some(gate) = row.row.gate {
                 if let Some(rect) = row
@@ -3086,6 +3129,7 @@ mod tests {
             dragging: None,
             select: None,
             chip_edit: None,
+            text_edit: None,
             ui_family,
         }
     }

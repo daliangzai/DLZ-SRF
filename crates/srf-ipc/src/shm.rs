@@ -500,6 +500,40 @@ pub fn clear_shutdown(event: HANDLE) {
     unsafe { ResetEvent(event) };
 }
 
+/// 请正在运行的引擎退出并等它真正结束（最多 `timeout`），返回是否停掉了一个引擎。
+///
+/// 同步词库/学习记录/统计之前必须先停引擎：它退出时会把内存里的学习计数与
+/// 统计落盘，晚一步就会盖掉刚同步回来的文件。引擎退出前自己也会先保存一次。
+pub fn request_shutdown_and_wait(timeout: std::time::Duration) -> bool {
+    let shm = match Channel::connect() {
+        Ok(shm) => shm,
+        Err(_) => return false,
+    };
+    if !shm.engine_alive() {
+        return false;
+    }
+    let pid = shm.engine_pid();
+    drop(shm);
+    if !request_shutdown() {
+        return false;
+    }
+    if pid == 0 {
+        // 旧版引擎不登记 PID，等一小会儿当作已退。
+        std::thread::sleep(timeout.min(std::time::Duration::from_millis(500)));
+        return true;
+    }
+    unsafe {
+        let handle = OpenProcess(PROCESS_SYNCHRONIZE, 0, pid);
+        if handle.is_null() {
+            return false;
+        }
+        let ms = timeout.as_millis().min(u32::MAX as u128) as u32;
+        let r = WaitForSingleObject(handle, ms);
+        CloseHandle(handle);
+        r == WAIT_OBJECT_0
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

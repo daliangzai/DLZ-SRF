@@ -53,10 +53,15 @@ pub enum Id {
     LogLevel,
     Stats,
     SyncSogou,
+    SyncEnabled,
+    SyncRepo,
+    SyncBranch,
+    SyncAuto,
+    SyncToken,
 }
 
 impl Id {
-    pub const ALL: [Id; 40] = [
+    pub const ALL: [Id; 45] = [
         Id::PageSize,
         Id::MixedEn,
         Id::FullWidth,
@@ -97,6 +102,11 @@ impl Id {
         Id::LogLevel,
         Id::Stats,
         Id::SyncSogou,
+        Id::SyncEnabled,
+        Id::SyncRepo,
+        Id::SyncBranch,
+        Id::SyncAuto,
+        Id::SyncToken,
     ];
 }
 
@@ -172,6 +182,11 @@ pub enum Kind {
     Note {
         text: String,
     },
+    /// 单行文本输入，定宽 320 逻辑像素；`secret` 为真时用圆点遮蔽内容。
+    Text {
+        placeholder: &'static str,
+        secret: bool,
+    },
     Preview,
     About,
     Stats(Vec<(String, String)>),
@@ -197,6 +212,10 @@ pub enum Action {
     ImportDict,
     /// 接入或更新雾凇拼音（rime-ice）词库（联网下载 cn_dicts 并转换）。
     UpdateRimeIce,
+    /// 立即同步一次 GitHub 仓库。
+    SyncNow,
+    /// 删除本机保存的 GitHub 访问令牌。
+    SyncLogout,
 }
 
 /// 一行。
@@ -239,6 +258,8 @@ pub struct Runtime {
     pub stats_path: PathBuf,
     /// 已导入词库的清单（从 `<user_dir>\dicts\` 读）。
     pub libraries: Vec<srf_engine::libraries::LibraryMeta>,
+    /// GitHub 账号同步的本机状态（不联网）。
+    pub sync: srf_sync::LocalStatus,
 }
 
 impl Runtime {
@@ -259,6 +280,7 @@ impl Runtime {
             .parent()
             .map(std::path::Path::to_path_buf)
             .unwrap_or_else(|| s.dict.dir.clone());
+        let config_path = srf_config::Settings::default_path();
         Self {
             system_dark: crate::settings_window::theme::system_dark(),
             stats_today: today.chars,
@@ -266,7 +288,8 @@ impl Runtime {
             stats_speed: today.speed(),
             dict_size,
             dict_dir,
-            config_path: srf_config::Settings::default_path(),
+            sync: srf_sync::local_status(&config_path, &s.sync),
+            config_path,
             libraries: srf_engine::libraries::list(&s.dict.user_dir),
             user_dir: s.dict.user_dir.clone(),
             stats_path,
@@ -430,6 +453,11 @@ pub fn get(s: &Settings, id: Id) -> Value {
         ),
         Id::Stats => Bool(s.stats.enabled),
         Id::SyncSogou => Bool(s.dict.sync_from_sogou),
+        Id::SyncEnabled => Bool(s.sync.enabled),
+        Id::SyncRepo => Text(s.sync.repo.clone()),
+        Id::SyncBranch => Text(s.sync.branch.clone()),
+        Id::SyncAuto => Bool(s.sync.auto),
+        Id::SyncToken => Text(s.sync.token.clone()),
     }
 }
 
@@ -521,6 +549,11 @@ pub fn set(s: &mut Settings, id: Id, value: Value) {
         }
         (Id::Stats, Bool(v)) => s.stats.enabled = v,
         (Id::SyncSogou, Bool(v)) => s.dict.sync_from_sogou = v,
+        (Id::SyncEnabled, Bool(v)) => s.sync.enabled = v,
+        (Id::SyncRepo, Text(v)) => s.sync.repo = v.trim().to_string(),
+        (Id::SyncBranch, Text(v)) => s.sync.branch = v.trim().to_string(),
+        (Id::SyncAuto, Bool(v)) => s.sync.auto = v,
+        (Id::SyncToken, Text(v)) => s.sync.token = v.trim().to_string(),
         _ => {}
     }
 }
@@ -990,6 +1023,7 @@ pub fn panes(s: &Settings, rt: &Runtime) -> Vec<Pane> {
                     ],
                 },
                 library_group(rt),
+                sync_group(s, rt),
                 Group {
                     title: "搜狗词库".into(),
                     note: "只读本机数据，不上传".into(),
@@ -1287,6 +1321,132 @@ fn library_group(rt: &Runtime) -> Group {
         title: "已接入词库".into(),
         note: "独立存放于用户词库目录的 dicts\\ 下".into(),
         rows,
+    }
+}
+
+/// 「词库与同步」页的「GitHub 账号同步」组。
+fn sync_group(s: &Settings, rt: &Runtime) -> Group {
+    let token_text = if rt.sync.token_saved {
+        "令牌已保存"
+    } else {
+        "令牌未保存"
+    };
+    let last = match &rt.sync.last_sync {
+        Some(t) => {
+            let commit: String = rt
+                .sync
+                .last_commit
+                .as_deref()
+                .unwrap_or("")
+                .chars()
+                .take(8)
+                .collect();
+            if commit.is_empty() {
+                format!("上次同步 {t}")
+            } else {
+                format!("上次同步 {t} · 提交 {commit}")
+            }
+        }
+        None => "还没有同步过".to_string(),
+    };
+    let repo_line = if s.sync.repo.trim().is_empty() {
+        "仓库未设置".to_string()
+    } else {
+        format!("仓库 {}", s.sync.repo.trim())
+    };
+    let note = format!(
+        "{token_text} · {last} · {repo_line}。配置、用户词库、学习记录、统计与自建词库双向合并；\
+         雾凇拼音（rime-ice）26 MB 不随同步上传，新设备上点「更新」重新下载。"
+    );
+    Group {
+        title: "GitHub 账号同步".into(),
+        note: "存到自己的仓库，多台设备双向合并".into(),
+        rows: vec![
+            toggle(
+                s,
+                Id::SyncEnabled,
+                "启用账号同步",
+                "把配置、用户词库、学习记录、统计与自建导入词库存到自己的 GitHub 仓库",
+                true,
+            ),
+            row(
+                Id::SyncRepo,
+                "同步仓库",
+                "GitHub 上的 owner/repo，建议用私有仓库",
+                Kind::Text {
+                    placeholder: "owner/repo",
+                    secret: false,
+                },
+                s,
+                true,
+            ),
+            row(
+                Id::SyncBranch,
+                "分支",
+                "默认 main；空仓库首次同步会自动创建",
+                Kind::Text {
+                    placeholder: "main",
+                    secret: false,
+                },
+                s,
+                true,
+            ),
+            row(
+                Id::SyncToken,
+                "访问令牌",
+                "Fine-grained token，对目标仓库有 Contents 读写；只在本机用 DPAPI 加密保存",
+                Kind::Text {
+                    placeholder: "github_pat_… 或 ghp_…",
+                    secret: true,
+                },
+                s,
+                true,
+            ),
+            toggle(
+                s,
+                Id::SyncAuto,
+                "启动时自动同步",
+                "引擎启动后在后台同步一次，拉到变化会自动重载",
+                true,
+            ),
+            Row {
+                id: None,
+                gate: None,
+                title: "立即同步".into(),
+                desc: "拉取远端合并到本机，再把本机变化推送上去；合并前会把本机旧文件备份到 sync-backup"
+                    .into(),
+                kind: Kind::Button {
+                    label: "立即同步",
+                    action: Action::SyncNow,
+                },
+                enabled: true,
+                value: Value::None,
+                gate_value: Value::None,
+            },
+            Row {
+                id: None,
+                gate: None,
+                title: "断开账号".into(),
+                desc: "删除本机保存的访问令牌；不会删除 GitHub 仓库里的数据".into(),
+                kind: Kind::Button {
+                    label: "断开",
+                    action: Action::SyncLogout,
+                },
+                enabled: true,
+                value: Value::None,
+                gate_value: Value::None,
+            },
+            Row {
+                id: None,
+                gate: None,
+                title: String::new(),
+                desc: String::new(),
+                kind: Kind::Note { text: note },
+                enabled: true,
+                value: Value::None,
+                gate_value: Value::None,
+            },
+        ],
     }
 }
 

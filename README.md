@@ -1,7 +1,8 @@
 # DLZ-SRF
 
 自用的 Windows 中文输入法，Rust 重写。目标是复刻本机搜狗拼音 13.10 的**打字手感**，
-砍掉一切与打字无关的东西：没有账号、没有云同步、没有皮肤商城、没有弹窗、没有遥测。
+砍掉一切与打字无关的东西：没有输入法账号体系、没有官方云同步、没有皮肤商城、没有弹窗、没有遥测。
+配置、用户词库、学习记录和统计可以选装同步到你**自己的 GitHub 仓库**。
 
 ## 现在能做什么
 
@@ -17,6 +18,7 @@
 | 逐字组词：段落候选 + 拼音内光标 + 音节分隔显示 | 完成 |
 | 拼音与候选分窗显示（拼音走独立小窗）| 完成（可开关）|
 | 输入统计（每日字数、上屏次数、打字速度）| 完成（`srf stats`，只存本地）|
+| GitHub 仓库账号同步（配置、用户词库、学习、统计、自建词库双向合并）| 完成（`srf sync`，令牌 DPAPI 加密）|
 | 候选横排 / 竖排 | 完成（竖排一行一词）|
 | 时间感知排序（早上先出「早上」，深夜先出「晚安」）| 完成（可开关）|
 | 自造词（全拼选了词库外的词，下次它就成了候选）| 完成（读音要核得上才学）|
@@ -84,6 +86,7 @@ crates/
   srf-ipc/      TIP ↔ 引擎的定长共享内存结构与命名事件通道
   srf-client/   引擎客户端：连接、自动重连、拉起进程，TIP 与面板共用
   srf-stats/    本地输入统计（每日字数/上屏次数/速度，纯文本落盘）
+  srf-sync/     GitHub 仓库同步：DPAPI 令牌、三方合并、Git Data API（走 curl.exe）
   srf-ui/       候选窗、拼音条、托盘图标、设置窗、粘贴板面板（GDI）
   srf-tip/      TSF TIP：按键、组字编辑会话、中英文隔间、注册
   srf-cli/      srf 命令行：导入词库、试打、引擎 serve/probe、安装
@@ -166,6 +169,39 @@ srf dict rime-ice --ref <commit>     # 锁定版本；--from <目录> 可离线�
 `dicts\rime-ice\dict.txt`；设置窗列表里 rime-ice 额外有「更新」按钮。
 下载按实测速度轮询镜像（fastly.jsdelivr → gcore → ghfast → GitHub raw），
 单次更新约十几秒。
+
+### 同步到自己的 GitHub 仓库
+
+多台机器之间同步配置、用户词库 `user\words.txt`、学习记录 `user\learning.txt`、
+输入统计 `user\stats.tsv` 和自建导入词库（每本不超过 8 MB 的
+`dict.txt`、`meta.toml`、`original.*`）。雾凇拼音（rime-ice）约 26 MB，不参与同步，
+新机器上点「更新」重新下载即可。同步数据存在这个仓库里，所以建议用**私有仓库**。
+
+1. 在 GitHub 建一个空仓库或带 README 的私有仓库（例如 `daliangzai/srf-sync`）。
+2. 建一个 Fine-grained Personal Access Token，只授权这个仓库的 **Contents: Read and write**。
+3. 保存令牌并同步：
+
+```powershell
+srf sync login --token <PAT> --repo owner/repo --enable   # 校验令牌后用 DPAPI 加密存本机（也可设 GITHUB_TOKEN 环境变量）
+srf sync status                                          # 看仓库、分支、账号、上次同步与待同步文件
+srf sync now                                             # 立即同步一次
+srf sync set --branch main --device 公司电脑 --enabled true
+srf sync logout                                          # 只删本机令牌，不动仓库
+```
+
+也可以在设置窗「词库与同步」页 →「GitHub 账号同步」里填仓库、分支和令牌，点「立即同步」。
+勾上「启动时自动同步」后，引擎启动约 3 秒后、手上没有正在打的字时同步一次。
+同步前会先停掉正在运行的引擎并等它把学习记录与统计落盘，合并结果写出后再由下一次按键
+拉起新引擎，避免旧进程退出时把刚同步回来的 `learning.txt` / `stats.tsv` 盖回去。
+
+合并按上次同步的快照做三方合并：配置逐字段合并（`dict.dir`、`dict.user_dir`、`sync.device`
+保留本机），词库按「词 + 音节」合并、权重取大，学习计数和统计按两边新增量累加，词库文件冲突
+保留本机。合并前把本机将被覆盖的文件备份到 `<用户词库目录>\sync-backup\<时间>\`。每次同步
+最多产生一个提交；仓库里与输入法无关的文件保持不动。
+
+令牌不出现在命令行参数和日志里（`curl` 从 stdin 读配置），本机保存在
+`<配置目录>\.srf-sync\token`，用 Windows DPAPI 当前用户作用域加密；`config.toml` 里没有令牌。
+同步基线和上次提交记录在同目录的 `state.json` 与 `base\` 下。
 
 搜狗那边提供的是**手感校准**而不是词表：个人词库、个人 bigram、模糊音/纠错/标点表。
 规则文件已经能解析。个人词库和二元模型的容器头都已识别，但载荷是私有熵编码
