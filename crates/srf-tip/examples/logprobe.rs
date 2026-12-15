@@ -6,15 +6,12 @@ fn main() {
     println!("LOCALAPPDATA = {:?}", std::env::var("LOCALAPPDATA"));
     println!("配置默认路径 = {:?}", srf_config::Settings::default_path());
     srf_tip::log::log("logprobe：这条应该出现在 tip.log 里");
-    let log = srf_config::Settings::default_path()
-        .parent()
-        .map(|d| d.join("logs").join("tip.log"));
-    match log {
-        Some(p) => println!(
-            "日志文件 {p:?} 存在={} 大小={:?}",
-            p.is_file(),
-            std::fs::metadata(&p).map(|m| m.len()).ok()
-        ),
-        None => println!("算不出日志路径"),
-    }
+    let log = srf_config::Settings::root_dir()
+        .join("logs")
+        .join("tip.log");
+    println!(
+        "日志文件 {log:?} 存在={} 大小={:?}",
+        log.is_file(),
+        std::fs::metadata(&log).map(|m| m.len()).ok()
+    );
 }

@@ -159,8 +159,8 @@ pub enum Kind {
     },
     Path {
         text: String,
-        /// 右侧紧跟的动作按钮（「打开」这类）。没有就不画。
-        button: Option<(&'static str, Action)>,
+        /// 右侧紧跟的动作按钮（「打开」「更改…」这类），从右向左排。没有就不画。
+        buttons: Vec<(&'static str, Action)>,
     },
     Note {
         text: String,
@@ -177,6 +177,12 @@ pub enum Action {
     OpenUserDir,
     OpenConfig,
     OpenStats,
+    /// 选目录：把配置文件搬过去（写指针，所有进程跟随）。
+    PickConfigDir,
+    /// 选目录：主词库目录（lexicon.txt / grammar.gram 一并复制过去）。
+    PickDictDir,
+    /// 选目录：用户词库目录（words.txt / learning.txt / stats.tsv 一并复制过去）。
+    PickUserDir,
     RestartEngine,
     ResetFuzzy,
     ResetCorrection,
@@ -234,14 +240,9 @@ impl Runtime {
         let store = srf_stats::Store::load(&stats_path);
         let today = store.on(&srf_stats::today());
         let total = store.total();
-        // 真正的词库文件未必在 `dict.dir`：安装版放在 `DLZ-SRF\data`，开发时在仓库
-        // `data\`。界面上要显示引擎实际加载的那份，不然「15.4 MB」和路径对不上。
-        let dict_file = srf_client::dict_for(
-            &srf_config::Settings::default_path()
-                .parent()
-                .map(std::path::Path::to_path_buf)
-                .unwrap_or_default(),
-        );
+        // 真正的词库文件：配置的主词库目录优先，安装根目录与开发目录兜底。
+        // 界面上要显示引擎实际加载的那份，不然大小和路径对不上。
+        let dict_file = s.dict_file();
         let dict_size = std::fs::metadata(&dict_file).map(|m| m.len()).unwrap_or(0);
         let dict_dir = dict_file
             .parent()
@@ -895,7 +896,10 @@ pub fn panes(s: &Settings, rt: &Runtime) -> Vec<Pane> {
                             desc: "lexicon.txt 与语法模型，改动后需重启引擎".into(),
                             kind: Kind::Path {
                                 text: rt.dict_dir.display().to_string(),
-                                button: Some(("打开", Action::OpenDictDir)),
+                                buttons: vec![
+                                    ("打开", Action::OpenDictDir),
+                                    ("更改…", Action::PickDictDir),
+                                ],
                             },
                             enabled: true,
                             value: Value::None,
@@ -908,7 +912,10 @@ pub fn panes(s: &Settings, rt: &Runtime) -> Vec<Pane> {
                             desc: "自造词与词频记录，建议纳入备份".into(),
                             kind: Kind::Path {
                                 text: rt.user_dir.display().to_string(),
-                                button: Some(("打开", Action::OpenUserDir)),
+                                buttons: vec![
+                                    ("打开", Action::OpenUserDir),
+                                    ("更改…", Action::PickUserDir),
+                                ],
                             },
                             enabled: true,
                             value: Value::None,
@@ -1168,7 +1175,10 @@ pub fn panes(s: &Settings, rt: &Runtime) -> Vec<Pane> {
                         desc: String::new(),
                         kind: Kind::Path {
                             text: rt.config_path.display().to_string(),
-                            button: Some(("打开", Action::OpenConfig)),
+                            buttons: vec![
+                                ("打开", Action::OpenConfig),
+                                ("更改…", Action::PickConfigDir),
+                            ],
                         },
                         enabled: true,
                         value: Value::None,

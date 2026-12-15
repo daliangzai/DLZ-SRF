@@ -10,6 +10,7 @@
 //! w	你好	42          # 词 你好 被选过 42 次
 //! p	你好	世界	7      # 你好 之后选 世界 7 次
 //! u	张三丰	zhang san feng   # 自造词：张三丰 的拼音是 zhang san feng
+//! o	你好	+1.50           # 右键手动调权：候选 你好 的权重偏移
 //! ```
 
 use std::collections::HashMap;
@@ -28,11 +29,16 @@ pub struct Learning {
     /// 之后的排序交给 `words` 里的次数。词库重建（换公开词表、重新解析搜狗数据）
     /// 之后这些词照样能插回去——和 `words` 一样按文本存而不是按词条 id。
     phrases: HashMap<String, String>,
+    /// 右键手动调权：词文本 → 权重偏移（正数提升，负数降低）。
+    weights: HashMap<String, f32>,
     dirty: bool,
 }
 
 /// 单个词的学习分上限。超过之后不再增加，避免用了五年的词永远压在第一。
 const MAX_BOOST: f32 = 8.0;
+/// 右键每点一次「提升/降低权重」的偏移量，以及手动调权的总幅度上限。
+pub const WEIGHT_STEP: f32 = 1.5;
+pub const MAX_OVERRIDE: f32 = 9.0;
 
 impl Learning {
     pub fn new() -> Self {
@@ -62,13 +68,38 @@ impl Learning {
         self.dirty = true;
     }
 
-    /// 词的加分。对数曲线：第 1 次和第 2 次的差距大，第 100 次和第 101 次几乎没差别。
+    /// 词的加分 = 学习次数（对数曲线）+ 右键手动调权。
+    /// 第 1 次和第 2 次的差距大，第 100 次和第 101 次几乎没差别。
     pub fn boost(&self, word: &str) -> f32 {
         let n = self.words.get(word).copied().unwrap_or(0);
-        if n == 0 {
-            return 0.0;
+        let learned = if n == 0 {
+            0.0
+        } else {
+            (1.0 + n as f32).ln().min(MAX_BOOST)
+        };
+        learned + self.weight_override(word)
+    }
+
+    /// 右键手动调权偏移；没调过返回 0。
+    pub fn weight_override(&self, word: &str) -> f32 {
+        self.weights.get(word).copied().unwrap_or(0.0)
+    }
+
+    /// 调整一个候选的权重：`delta` 为正提升，为负降低。返回调整后的偏移量。
+    /// 幅度夹在 `[-MAX_OVERRIDE, MAX_OVERRIDE]`；回到 0 时删掉记录。
+    pub fn adjust_weight(&mut self, word: &str, delta: f32) -> f32 {
+        if word.is_empty() || delta == 0.0 {
+            return self.weight_override(word);
         }
-        (1.0 + n as f32).ln().min(MAX_BOOST)
+        let next = (self.weight_override(word) + delta).clamp(-MAX_OVERRIDE, MAX_OVERRIDE);
+        if next.abs() < 0.005 {
+            self.weights.remove(word);
+            0.0
+        } else {
+            self.weights.insert(word.to_string(), next);
+            self.dirty = true;
+            next
+        }
     }
 
     /// 搭配加分：`prev` 之后出现过 `cur`。
@@ -124,6 +155,7 @@ impl Learning {
         self.words.clear();
         self.pairs.clear();
         self.phrases.clear();
+        self.weights.clear();
         self.dirty = true;
     }
 
@@ -133,6 +165,9 @@ impl Learning {
             self.dirty = true;
         }
         if self.phrases.remove(word).is_some() {
+            self.dirty = true;
+        }
+        if self.weights.remove(word).is_some() {
             self.dirty = true;
         }
         let before = self.pairs.len();
@@ -177,6 +212,16 @@ impl Learning {
                             .insert((*word).to_string(), syllables.to_string());
                     }
                 }
+                ["o", word, delta] => {
+                    if !word.is_empty() {
+                        if let Ok(v) = delta.trim().parse::<f32>() {
+                            let v = v.clamp(-MAX_OVERRIDE, MAX_OVERRIDE);
+                            if v.abs() >= 0.005 {
+                                out.weights.insert((*word).to_string(), v);
+                            }
+                        }
+                    }
+                }
                 _ => {}
             }
         }
@@ -200,6 +245,11 @@ impl Learning {
         phrases.sort_by(|a, b| a.0.cmp(b.0));
         for (word, syllables) in phrases {
             s.push_str(&format!("u\t{word}\t{syllables}\n"));
+        }
+        let mut weights: Vec<_> = self.weights.iter().collect();
+        weights.sort_by(|a, b| a.0.cmp(b.0));
+        for (word, delta) in weights {
+            s.push_str(&format!("o\t{word}\t{delta:+.2}\n"));
         }
         s
     }
@@ -317,6 +367,29 @@ mod tests {
         l.remember_phrase("张三丰", "zhang san feng");
         l.forget("张三丰");
         assert_eq!(l.phrase_count(), 0, "删词要连自造词一起删，否则还会冒出来");
+    }
+
+    #[test]
+    fn weight_adjustment_changes_boost_and_roundtrips() {
+        let mut l = Learning::new();
+        assert_eq!(l.weight_override("你好"), 0.0);
+        let up = l.adjust_weight("你好", WEIGHT_STEP);
+        assert!(up > 0.0);
+        assert!(l.boost("你好") > 0.0);
+        let back = Learning::parse(&l.to_text());
+        assert!((back.weight_override("你好") - up).abs() < 0.01);
+        // 降低到负值，且总幅度有上限
+        for _ in 0..100 {
+            l.adjust_weight("你好", -WEIGHT_STEP);
+        }
+        assert_eq!(l.weight_override("你好"), -MAX_OVERRIDE);
+        // 回到 0 时不再保留记录
+        l.adjust_weight("你好", MAX_OVERRIDE);
+        assert_eq!(l.weight_override("你好"), 0.0);
+        // 删词也删调权
+        l.adjust_weight("坏词", WEIGHT_STEP);
+        l.forget("坏词");
+        assert_eq!(l.weight_override("坏词"), 0.0);
     }
 
     #[test]

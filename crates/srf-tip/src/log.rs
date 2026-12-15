@@ -17,8 +17,8 @@ use windows::Win32::System::SystemInformation::GetLocalTime;
 
 /// 日志文件：`<安装目录>\logs\tip.log`。
 fn log_path() -> Option<PathBuf> {
-    let dir = srf_config::Settings::default_path().parent()?.to_path_buf();
-    let logs = dir.join("logs");
+    // 日志跟着安装根目录走，配置搬到别处也不影响
+    let logs = srf_config::Settings::root_dir().join("logs");
     std::fs::create_dir_all(&logs).ok()?;
     Some(logs.join("tip.log"))
 }

@@ -259,11 +259,9 @@ pub fn open() {
 
 /// `srf.exe` 的位置：安装目录优先，开发时退回当前进程。
 fn srf_exe() -> PathBuf {
-    if let Some(dir) = Settings::default_path().parent() {
-        let installed = dir.join("bin").join("srf.exe");
-        if installed.is_file() {
-            return installed;
-        }
+    let installed = Settings::root_dir().join("bin").join("srf.exe");
+    if installed.is_file() {
+        return installed;
     }
     std::env::current_exe().unwrap_or_else(|_| PathBuf::from("srf.exe"))
 }
@@ -277,11 +275,13 @@ pub fn show() -> Result<()> {
 
         let instance = GetModuleHandleW(None)?;
         let cursor = LoadCursorW(None, IDC_ARROW)?;
+        let big_icon = crate::icon::class_icon();
         let wc = WNDCLASSW {
             style: CS_HREDRAW | CS_VREDRAW,
             lpfnWndProc: Some(wndproc),
             hInstance: instance.into(),
             hCursor: cursor,
+            hIcon: big_icon,
             lpszClassName: CLASS_NAME,
             ..Default::default()
         };
@@ -351,6 +351,8 @@ pub fn show() -> Result<()> {
             let _ = Box::from_raw(state);
             return Err(windows::core::Error::from_thread());
         }
+        // 类图标管任务栏大图标；再补一次小图标（标题栏 / Alt-Tab）
+        crate::icon::apply_window_icon(hwnd);
 
         center(hwnd);
         let _ = ShowWindow(hwnd, SW_SHOW);
@@ -1204,6 +1206,9 @@ fn run_action(st: &mut WindowState, action: Action) {
         Action::OpenUserDir => open_path(&st.runtime.user_dir),
         Action::OpenConfig => open_path(&st.path),
         Action::OpenStats => open_path(&st.runtime.stats_path),
+        Action::PickConfigDir => pick_config_dir(st),
+        Action::PickDictDir => pick_dict_dir(st),
+        Action::PickUserDir => pick_user_dir(st),
         Action::RestartEngine => {
             let ok = srf_ipc::shm::request_shutdown();
             st.toast(if ok {
@@ -1257,6 +1262,178 @@ fn import_dict(hwnd: HWND, st: &mut WindowState) {
             };
         }
         Err(err) => st.toast(err),
+    }
+}
+
+/// 系统目录选择框。用户取消时返回 `None`。
+fn pick_folder(hwnd: HWND, title: &str) -> Option<PathBuf> {
+    use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoTaskMemFree};
+    use windows::Win32::UI::Shell::{
+        BIF_NEWDIALOGSTYLE, BIF_RETURNONLYFSDIRS, BROWSEINFOW, SHBrowseForFolderW,
+        SHGetPathFromIDListW,
+    };
+    let title_w: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut display = [0u16; 260];
+    unsafe {
+        // 可能已经初始化过：返回值忽略（RPC_E_CHANGED_MODE 也不影响对话框）
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let bi = BROWSEINFOW {
+            hwndOwner: hwnd,
+            pszDisplayName: windows::core::PWSTR(display.as_mut_ptr()),
+            lpszTitle: windows::core::PCWSTR(title_w.as_ptr()),
+            ulFlags: BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE,
+            ..Default::default()
+        };
+        let pidl = SHBrowseForFolderW(&bi);
+        if pidl.is_null() {
+            return None;
+        }
+        let ok = SHGetPathFromIDListW(pidl, &mut display).as_bool();
+        CoTaskMemFree(Some(pidl as *const core::ffi::c_void));
+        if !ok {
+            return None;
+        }
+        let len = display.iter().position(|&c| c == 0).unwrap_or(0);
+        Some(PathBuf::from(String::from_utf16_lossy(&display[..len])))
+    }
+}
+
+/// 目录里的用户数据文件（自造词、学习记录、统计）。
+const USER_DATA_FILES: [&str; 3] = ["words.txt", "learning.txt", "stats.tsv"];
+
+/// 把旧目录里的文件复制到新目录（新目录已有同名文件就不动，不删旧文件）。
+fn copy_missing(from: &PathBuf, to: &PathBuf, names: &[&str]) -> usize {
+    if from == to {
+        return 0;
+    }
+    let mut copied = 0;
+    for name in names {
+        let src = from.join(name);
+        let dst = to.join(name);
+        if src.is_file() && !dst.exists() {
+            if let Some(parent) = dst.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            if std::fs::copy(&src, &dst).is_ok() {
+                copied += 1;
+            }
+        }
+    }
+    copied
+}
+
+fn pick_config_dir(st: &mut WindowState) {
+    let Some(dir) = pick_folder(st.hwnd, "选择配置文件存放目录") else {
+        return;
+    };
+    if dir
+        == st
+            .runtime
+            .config_path
+            .parent()
+            .map(PathBuf::from)
+            .unwrap_or_default()
+    {
+        return;
+    }
+    // 只落盘已保存的那份配置，未保存的界面改动继续留在内存里等用户点「保存」
+    let saved = st.saved.clone();
+    match saved.save_config_in(&dir) {
+        Ok(new_path) => {
+            st.path = new_path.clone();
+            st.runtime = spec::Runtime {
+                system_dark: st.runtime.system_dark,
+                ..spec::Runtime::load(&st.settings)
+            };
+            st.toast(format!("配置文件已移到 {}", new_path.display()));
+        }
+        Err(err) => st.toast(format!("迁移配置失败：{err}")),
+    }
+}
+
+fn pick_dict_dir(st: &mut WindowState) {
+    let Some(dir) = pick_folder(st.hwnd, "选择主词库目录") else {
+        return;
+    };
+    if dir == st.settings.dict.dir {
+        return;
+    }
+    // 新位置没有词库就把当前生效的 lexicon.txt 与 grammar.gram 搬一份过去，
+    // 否则引擎会退回旧目录，界面显示的路径和实际加载的对不上。
+    let old_file = st.settings.dict_file();
+    let _ = std::fs::create_dir_all(&dir);
+    let mut copied = 0;
+    if old_file.is_file() && !dir.join("lexicon.txt").exists() {
+        if std::fs::copy(&old_file, dir.join("lexicon.txt")).is_ok() {
+            copied += 1;
+        }
+    }
+    if let Some(old_dir) = old_file.parent() {
+        let grammar = old_dir.join("grammar.gram");
+        if grammar.is_file() && !dir.join("grammar.gram").exists() {
+            if std::fs::copy(&grammar, dir.join("grammar.gram")).is_ok() {
+                copied += 1;
+            }
+        }
+    }
+    st.settings.dict.dir = dir.clone();
+    // 存储位置立刻落盘并重启引擎，不等「保存」；其余未保存改动不跟着落盘
+    let mut saved = st.saved.clone();
+    saved.dict.dir = dir.clone();
+    match saved.save(&st.path.clone()) {
+        Ok(()) => {
+            st.saved.dict.dir = dir.clone();
+            let restarted = srf_ipc::shm::request_shutdown();
+            st.runtime = spec::Runtime {
+                system_dark: st.runtime.system_dark,
+                ..spec::Runtime::load(&st.settings)
+            };
+            st.toast(format!(
+                "主词库目录已改为 {}（搬入 {copied} 个文件），{}",
+                dir.display(),
+                if restarted {
+                    "引擎正在重启"
+                } else {
+                    "下一次按键生效"
+                }
+            ));
+        }
+        Err(err) => st.toast(format!("保存失败：{err}")),
+    }
+}
+
+fn pick_user_dir(st: &mut WindowState) {
+    let Some(dir) = pick_folder(st.hwnd, "选择用户词库目录") else {
+        return;
+    };
+    if dir == st.settings.dict.user_dir {
+        return;
+    }
+    let old = st.settings.dict.user_dir.clone();
+    let _ = std::fs::create_dir_all(&dir);
+    let copied = copy_missing(&old, &dir, &USER_DATA_FILES);
+    st.settings.dict.user_dir = dir.clone();
+    let mut saved = st.saved.clone();
+    saved.dict.user_dir = dir.clone();
+    match saved.save(&st.path.clone()) {
+        Ok(()) => {
+            st.saved.dict.user_dir = dir.clone();
+            let restarted = srf_ipc::shm::request_shutdown();
+            st.runtime = spec::Runtime {
+                system_dark: st.runtime.system_dark,
+                ..spec::Runtime::load(&st.settings)
+            };
+            st.toast(format!(
+                "用户词库目录已改为 {}（复制 {copied} 个文件），{}",
+                dir.display(),
+                if restarted {
+                    "引擎正在重启"
+                } else {
+                    "下一次按键生效"
+                }
+            ));
+        }
+        Err(err) => st.toast(format!("保存失败：{err}")),
     }
 }
 
@@ -1382,17 +1559,8 @@ fn apply_autostart(on: bool, panel: bool, tray: bool) {
         return;
     }
     let exe = srf_exe();
-    let dict = srf_client::dict_for(
-        &Settings::default_path()
-            .parent()
-            .map(PathBuf::from)
-            .unwrap_or_default(),
-    );
-    let value = format!(
-        "\"{}\" serve --dict \"{}\" --idle-exit 0",
-        exe.display(),
-        dict.display()
-    );
+    // 不写死 --dict：引擎启动时自己读配置里的主词库目录，改了位置无需重写自启项
+    let value = format!("\"{}\" serve --idle-exit 0", exe.display());
     let _ = std::process::Command::new("reg")
         .args(["add", RUN_KEY, "/v", "DLZ-SRF", "/t", "REG_SZ", "/d"])
         .arg(&value)

@@ -366,6 +366,17 @@ impl Engine {
         &mut self.learning
     }
 
+    /// 右键候选调权：`raise` 为真提升，否则降低。返回调整后的偏移量。
+    /// 用户显式操作不受「学习」开关影响，总是记录。
+    pub fn adjust_weight(&mut self, word: &str, raise: bool) -> f32 {
+        let delta = if raise {
+            srf_learning_step()
+        } else {
+            -srf_learning_step()
+        };
+        self.learning.adjust_weight(word, delta)
+    }
+
     /// 记录一次上屏。`previous` 是上一句最后一个词。
     pub fn observe(&mut self, chosen: &str, previous: Option<&str>) {
         if self.config.enable_learning {
@@ -1110,6 +1121,11 @@ fn ln_prob(w: f32, ln_total: f32) -> f32 {
     w.ln() - ln_total
 }
 
+/// 与 `learning::WEIGHT_STEP` 同步的一步调权幅度。
+fn srf_learning_step() -> f32 {
+    crate::learning::WEIGHT_STEP
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1633,6 +1649,21 @@ mod tests {
         }
         let c = e.candidates("ni", 9);
         assert_eq!(c[0].text, "尼", "学习后应反超: {c:?}");
+    }
+
+    #[test]
+    fn manual_weight_adjustment_moves_the_candidate() {
+        let mut e = build();
+        assert_eq!(e.candidates("ni", 9)[0].text, "你");
+        // 降低「你」两次（-3.0），原本领先 ln(10)≈2.30 的差距被抹平，尼反超
+        e.adjust_weight("你", false);
+        assert_eq!(e.candidates("ni", 9)[0].text, "你");
+        e.adjust_weight("你", false);
+        assert_eq!(e.candidates("ni", 9)[0].text, "尼");
+        // 再提升「你」一次就回到首位
+        e.adjust_weight("你", true);
+        assert_eq!(e.candidates("ni", 9)[0].text, "你");
+        assert!(e.learning().is_dirty());
     }
 
     #[test]

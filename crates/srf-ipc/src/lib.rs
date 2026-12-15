@@ -85,6 +85,10 @@ pub enum Op {
     /// 和 `previous`（上一个词）两个缓冲，再往里塞拼音就得改共享区布局、升版本号。
     /// 拆成两条消息则一份布局都不用动—— `Learn` 照旧学词频，这一条只学读音。
     LearnPhrase = 3,
+    /// 候选手动调权：右键候选窗提升/降低某个词的权重。
+    ///
+    /// `composition` 放候选文本，`page_start` 当方向（1 提升，0 降低）。
+    AdjustWeight = 4,
 }
 
 impl Op {
@@ -93,6 +97,7 @@ impl Op {
             1 => Self::Learn,
             2 => Self::Stats,
             3 => Self::LearnPhrase,
+            4 => Self::AdjustWeight,
             _ => Self::Candidates,
         }
     }
@@ -205,6 +210,25 @@ impl Request {
         req.set_composition(pinyin);
         req.set_previous(text);
         req
+    }
+
+    /// 造一条调权消息：候选文本 + 提升/降低。
+    pub fn adjust_weight(text: &str, raise: bool) -> Self {
+        let mut req = Request::zeroed();
+        req.op = Op::AdjustWeight as u8;
+        req.set_composition(text);
+        req.page_start = u16::from(raise);
+        req
+    }
+
+    /// 调权消息里的候选文本。
+    pub fn adjust_word(&self) -> &str {
+        self.composition_text()
+    }
+
+    /// 调权方向：true 提升，false 降低。与 [`Request::adjust_weight`] 对应。
+    pub fn adjust_raise(&self) -> bool {
+        self.op == Op::AdjustWeight as u8 && self.page_start != 0
     }
 
     /// 自造词消息里的拼音。
@@ -335,5 +359,17 @@ mod tests {
         let r = Response::empty(7);
         assert_eq!(r.seq, 7);
         assert!(r.items().is_empty());
+    }
+
+    #[test]
+    fn adjust_weight_message_roundtrips() {
+        let up = Request::adjust_weight("你好", true);
+        assert_eq!(up.op, Op::AdjustWeight as u8);
+        assert_eq!(Op::from_u8(up.op), Op::AdjustWeight);
+        assert_eq!(up.adjust_word(), "你好");
+        assert!(up.adjust_raise());
+        let down = Request::adjust_weight("你好", false);
+        assert_eq!(down.adjust_word(), "你好");
+        assert!(!down.adjust_raise());
     }
 }

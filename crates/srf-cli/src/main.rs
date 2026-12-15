@@ -81,8 +81,9 @@ enum Command {
     },
     /// 作为引擎进程运行：持有词库，通过共享内存回答 TIP 的请求
     Serve {
-        #[arg(long, default_value = "data/lexicon.txt")]
-        dict: PathBuf,
+        /// 词库文件；省略时按配置里的主词库目录定位
+        #[arg(long)]
+        dict: Option<PathBuf>,
         /// 空闲多少秒后退出（0 = 永不退出）
         #[arg(long, default_value_t = 0)]
         idle_exit: u64,
@@ -109,6 +110,18 @@ enum Command {
         /// 只复制文件，不注册
         #[arg(long)]
         stage_only: bool,
+        /// 配置文件存放目录（省略时在交互向导里询问）
+        #[arg(long)]
+        config_dir: Option<PathBuf>,
+        /// 主词库目录（lexicon.txt 与 grammar.gram）
+        #[arg(long)]
+        dict_dir: Option<PathBuf>,
+        /// 用户词库目录（自造词、学习记录、统计）
+        #[arg(long)]
+        user_dir: Option<PathBuf>,
+        /// 不询问，直接用参数与默认位置安装
+        #[arg(long)]
+        yes: bool,
     },
     /// 卸载输入法，保留配置和用户词库
     Uninstall {
@@ -253,7 +266,7 @@ fn main() -> Result<()> {
             dict,
             idle_exit,
             max_requests,
-        } => serve(&dict, idle_exit, max_requests),
+        } => serve(dict.as_deref(), idle_exit, max_requests),
         Command::Probe {
             input,
             timeout,
@@ -262,7 +275,14 @@ fn main() -> Result<()> {
             Some(elapsed_ms) => probe_stats(&input, elapsed_ms, timeout),
             None => probe(&input, timeout),
         },
-        Command::Install { dict, stage_only } => install(&dict, stage_only),
+        Command::Install {
+            dict,
+            stage_only,
+            config_dir,
+            dict_dir,
+            user_dir,
+            yes,
+        } => install(&dict, stage_only, config_dir, dict_dir, user_dir, yes),
         Command::Uninstall { keep_files } => uninstall(keep_files),
         Command::Status => install::status(),
         Command::Settings => settings(),
@@ -340,12 +360,7 @@ fn panel(dir: Option<PathBuf>) -> Result<()> {
         eprintln!("已经有一个面板进程在跑");
         return Ok(());
     };
-    let install_dir = dir.unwrap_or_else(|| {
-        srf_config::Settings::default_path()
-            .parent()
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("."))
-    });
+    let install_dir = dir.unwrap_or_else(srf_config::Settings::root_dir);
     srf_ui::panel_host::run(install_dir).context("面板宿主启动失败")
 }
 
@@ -367,18 +382,116 @@ fn hide_console() {
     }
 }
 
-fn install(dict: &Path, stage_only: bool) -> Result<()> {
-    let dll = install::stage(dict)?;
+fn install(
+    dict: &Path,
+    stage_only: bool,
+    config_dir: Option<PathBuf>,
+    dict_dir: Option<PathBuf>,
+    user_dir: Option<PathBuf>,
+    yes: bool,
+) -> Result<()> {
+    use std::io::IsTerminal;
+
+    let mut settings = Settings::load_or_create(&Settings::default_path()).unwrap_or_default();
+    // 交互向导：只在终端里、没加 --yes 时询问三个位置；回车接受括号里的默认值
+    let interactive = !yes && std::io::stdin().is_terminal();
+    let default_cfg = Settings::config_dir();
+    let default_dict = settings.dict.dir.clone();
+    let default_user = settings.dict.user_dir.clone();
+    let cfg_dir = choose_dir(
+        interactive,
+        config_dir,
+        "配置文件存放目录",
+        &default_cfg,
+        "config.toml 会写在这里（小文件，可放同步盘）",
+    );
+    let dict_dir = choose_dir(
+        interactive,
+        dict_dir,
+        "主词库目录",
+        &default_dict,
+        "存放 lexicon.txt 与 grammar.gram（约 60 MB）",
+    );
+    let user_dir = choose_dir(
+        interactive,
+        user_dir,
+        "用户词库目录",
+        &default_user,
+        "存放自造词、学习记录与统计（建议备份）",
+    );
+
+    // 用户词库换位置时，旧目录里已有的文件一并复制过去
+    let old_user = settings.dict.user_dir.clone();
+    if old_user != user_dir {
+        let _ = std::fs::create_dir_all(&user_dir);
+        for name in ["words.txt", "learning.txt", "stats.tsv"] {
+            let src = old_user.join(name);
+            let dst = user_dir.join(name);
+            if src.is_file() && !dst.exists() {
+                let _ = std::fs::copy(&src, &dst);
+            }
+        }
+    }
+    settings.dict.dir = dict_dir.clone();
+    settings.dict.user_dir = user_dir.clone();
+    let config_path = settings
+        .save_config_in(&cfg_dir)
+        .with_context(|| format!("写配置失败（{}）", cfg_dir.display()))?;
+
+    let dll = install::stage(dict, &dict_dir)?;
     if stage_only {
         println!("只复制了文件（{}），未注册", dll.display());
+        println!("配置文件：{}", config_path.display());
         return Ok(());
     }
     install::register(&dll)?;
     println!();
     println!("已安装。按 Win+Space（或点任务栏输入法图标）选「DLZ-SRF 中文输入法」。");
     println!("第一次切过去时引擎要读词库，约 1 秒后开始出候选。");
-    println!("设置：右键通知区里的「中」图标 → 设置（也可以直接跑 `srf settings`）。");
+    println!("配置文件：{}", config_path.display());
+    println!("主词库  ：{}", dict_dir.display());
+    println!("用户词库：{}", user_dir.display());
+    println!("设置：右键通知区里的输入法图标 → 设置（也可以直接跑 `srf settings`）。");
     Ok(())
+}
+
+/// 安装向导里的一个目录：有参数用参数；交互模式下提示输入（回车用默认）；
+/// 否则用默认值。
+fn choose_dir(
+    interactive: bool,
+    arg: Option<PathBuf>,
+    label: &str,
+    default: &Path,
+    hint: &str,
+) -> PathBuf {
+    if let Some(p) = arg {
+        return absolute(p);
+    }
+    if interactive {
+        use std::io::Write;
+        println!();
+        println!("{label}：{hint}");
+        print!("  路径 [{}]: ", default.display());
+        let _ = std::io::stdout().flush();
+        let mut line = String::new();
+        if std::io::stdin().read_line(&mut line).is_ok() {
+            let trimmed = line.trim().trim_matches('"');
+            if !trimmed.is_empty() {
+                return absolute(PathBuf::from(trimmed));
+            }
+        }
+    }
+    absolute(default.to_path_buf())
+}
+
+fn absolute(p: PathBuf) -> PathBuf {
+    if p.is_absolute() {
+        p
+    } else {
+        std::env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("."))
+            .join(p)
+    }
 }
 
 fn uninstall(keep_files: bool) -> Result<()> {
@@ -792,6 +905,24 @@ fn type_input(
     Ok(())
 }
 
+/// 按配置找主词库文件：主词库目录下的 `lexicon.txt` 优先，其次安装根目录的
+/// `data/lexicon.txt`（老版本安装布局），最后开发目录的 `data/lexicon.txt`。
+fn resolve_dict_file(settings: &Settings) -> PathBuf {
+    let configured = settings.dict.dir.join("lexicon.txt");
+    if configured.is_file() {
+        return configured;
+    }
+    let root_data = Settings::root_dir().join("data").join("lexicon.txt");
+    if root_data.is_file() {
+        return root_data;
+    }
+    let dev = PathBuf::from("data").join("lexicon.txt");
+    if dev.is_file() {
+        return dev;
+    }
+    configured
+}
+
 /// 词级语言模型在哪。
 ///
 /// 安装版把模型放在词库同目录 `grammar.gram`；开发时留在 `data/grammars/` 下。
@@ -808,7 +939,7 @@ fn find_grammar(dict: &Path) -> Option<PathBuf> {
 /// 引擎进程：加载词库后挂在共享内存上等请求。
 /// 这里只做一件事——把请求翻译成候选。分词、上屏、光标跟随都在 TIP 那边；
 /// 引擎进程没有窗口、不碰 UI，崩溃了也不会带走正在打字的程序。
-fn serve(dict: &Path, idle_exit: u64, max_requests: u64) -> Result<()> {
+fn serve(dict_arg: Option<&Path>, idle_exit: u64, max_requests: u64) -> Result<()> {
     use srf_ipc::shm::{Channel, InstanceGuard};
     use srf_ipc::{Op, Response};
 
@@ -839,6 +970,14 @@ fn serve(dict: &Path, idle_exit: u64, max_requests: u64) -> Result<()> {
     // 引擎必须读和 TIP 同一份配置。以前这里写的是 `Settings::default()`，
     // 结果是「TIP 里改的模糊音、每页候选数、纠错在引擎这边完全不生效」。
     let settings = load_settings();
+    // 显式 --dict 优先（命令行测试、开发）；否则用配置里的主词库目录，
+    // 目录里没找到时退回安装根目录的 data（兼容老配置）。
+    let dict = match dict_arg {
+        Some(p) => p.to_path_buf(),
+        None => resolve_dict_file(&settings),
+    };
+    let _ = std::fs::create_dir_all(&settings.dict.user_dir);
+    emit!("词库路径：{}", dict.display());
     let learn_path = settings.dict.user_dir.join("learning.txt");
     // 统计与学习各存各的文件：关掉统计不该影响词频，反过来也一样。
     let stats_path = srf_stats::path_in(&settings.dict.user_dir);
@@ -857,7 +996,7 @@ fn serve(dict: &Path, idle_exit: u64, max_requests: u64) -> Result<()> {
     let started = Instant::now();
     let mut lex = Lexicon::new();
     let (added, skipped) = lex
-        .load_file(dict, &table)
+        .load_file(&dict, &table)
         .with_context(|| format!("读取词库 {} 失败", dict.display()))?;
     // 用户词库：`srf dict add` 写的那一份，叠在主词库上面。
     // 装好的主词库是只读快照，补词不该动它。
@@ -892,7 +1031,7 @@ fn serve(dict: &Path, idle_exit: u64, max_requests: u64) -> Result<()> {
     // 只有「词表本来就有这个词」时才跳过。
     let restored = engine.restore_phrases();
     if settings.engine.grammar_weight > 0.0
-        && let Some(path) = find_grammar(dict)
+        && let Some(path) = find_grammar(&dict)
     {
         match Grammar::open(&path) {
             Ok(g) => {
@@ -969,6 +1108,21 @@ fn serve(dict: &Path, idle_exit: u64, max_requests: u64) -> Result<()> {
                         let _ = engine.learning_mut().save(&learn_path);
                         last_save = Instant::now();
                     }
+                    continue;
+                }
+                if req.op == Op::AdjustWeight as u8 {
+                    // 右键候选调权：提升/降低候选文本的权重，立即落盘
+                    let word = req.adjust_word().to_string();
+                    let raise = req.adjust_raise();
+                    let after = engine.adjust_weight(&word, raise);
+                    let _ = engine.learning_mut().save(&learn_path);
+                    emit!(
+                        "候选「{}」权重{} → 偏移 {after:+.2}",
+                        word,
+                        if raise { "提升" } else { "降低" }
+                    );
+                    channel.publish(&Response::empty(req.seq));
+                    handled += 1;
                     continue;
                 }
                 if req.op == Op::LearnPhrase as u8 {

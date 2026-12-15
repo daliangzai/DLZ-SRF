@@ -320,6 +320,13 @@ impl Session {
         self.select_index(idx, source)
     }
 
+    /// 按同一串输入重新拉一遍候选（右键调权后刷新排序用）。
+    pub fn requery(&mut self, source: &dyn CandidateSource) {
+        if !self.input.is_empty() {
+            self.refresh(source);
+        }
+    }
+
     /// 整串上屏首选：把光标挪到末尾再选第一个。
     ///
     /// 标点、回车这类「输入到此为止」的动作走这条，避免光标停在中间时

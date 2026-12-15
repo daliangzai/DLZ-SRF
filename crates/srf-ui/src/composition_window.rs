@@ -61,10 +61,12 @@ impl CompositionWindow {
         unsafe {
             let instance = windows::Win32::System::LibraryLoader::GetModuleHandleW(None)?;
             let class = w!("DLZSRF.CompositionWindow");
+            let big_icon = crate::icon::class_icon();
             let wc = WNDCLASSW {
                 style: CS_HREDRAW | CS_VREDRAW,
                 lpfnWndProc: Some(wndproc),
                 hInstance: instance.into(),
+                hIcon: big_icon,
                 lpszClassName: class,
                 ..Default::default()
             };

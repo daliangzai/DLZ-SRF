@@ -31,6 +31,7 @@ fn isolate() {
         std::env::set_var("SRF_NS", r"Local\DLZSRF.v2.test");
         std::env::set_var("SRF_IDLE_EXIT", "10");
     }
+    srf_tip::source::install_logger();
 }
 
 #[test]

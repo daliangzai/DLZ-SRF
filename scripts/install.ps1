@@ -1,13 +1,24 @@
 # 构建 + 安装。需要管理员权限时自动提权。
 #
-#   pwsh -File scripts/install.ps1            # 构建并用 release-tip profile 安装
+#   pwsh -File scripts/install.ps1            # 构建并用 release-tip profile 安装（交互向导问三个位置）
 #   pwsh -File scripts/install.ps1 -SkipBuild  # 直接装已经构建好的文件
+#   pwsh -File scripts/install.ps1 -Yes        # 不询问位置，全部用默认值
+#   pwsh -File scripts/install.ps1 -DictDir 'D:\SRF\dict' -UserDir 'D:\SRF\user' -Yes
 #
-# 安装目录固定为 %LOCALAPPDATA%\DLZ-SRF，和 srf-tip 里的定位逻辑一致。
+# 安装向导可以配置三个位置：
+#   -ConfigDir  配置文件 config.toml 的存放目录（默认 %LOCALAPPDATA%\DLZ-SRF）
+#   -DictDir    主词库目录：lexicon.txt 与 grammar.gram（默认 %LOCALAPPDATA%\DLZ-SRF\data）
+#   -UserDir    用户词库目录：自造词、学习记录、统计（默认 %LOCALAPPDATA%\DLZ-SRF\user）
+#
+# 程序文件（bin\srf.exe、TIP DLL）固定装在 %LOCALAPPDATA%\DLZ-SRF，和 srf-tip 里的定位逻辑一致。
 
 param(
     [switch]$SkipBuild,
-    [string]$Dict = "data/lexicon.txt"
+    [string]$Dict = "data/lexicon.txt",
+    [string]$ConfigDir = "",
+    [string]$DictDir = "",
+    [string]$UserDir = "",
+    [switch]$Yes
 )
 
 $ErrorActionPreference = 'Stop'
@@ -41,10 +52,19 @@ if (-not $isAdmin) {
     # 提权后重新跑自己，跳过构建（已经好了）
     Write-Host '需要管理员权限，正在提权…'
     $cargs = @('-NoProfile', '-File', $PSCommandPath, '-SkipBuild', '-Dict', $Dict)
+    if ($ConfigDir) { $cargs += @('-ConfigDir', $ConfigDir) }
+    if ($DictDir) { $cargs += @('-DictDir', $DictDir) }
+    if ($UserDir) { $cargs += @('-UserDir', $UserDir) }
+    if ($Yes) { $cargs += '-Yes' }
     $p = Start-Process pwsh -ArgumentList $cargs -Verb RunAs -PassThru -Wait
     exit $p.ExitCode
 }
 
-& $exe install --dict (Join-Path $root $Dict)
-exit $LASTEXITCODE
+$installArgs = @('install', '--dict', (Join-Path $root $Dict))
+if ($ConfigDir) { $installArgs += @('--config-dir', $ConfigDir) }
+if ($DictDir) { $installArgs += @('--dict-dir', $DictDir) }
+if ($UserDir) { $installArgs += @('--user-dir', $UserDir) }
+if ($Yes) { $installArgs += '--yes' }
 
+& $exe @installArgs
+exit $LASTEXITCODE

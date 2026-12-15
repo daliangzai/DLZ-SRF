@@ -21,12 +21,9 @@ use windows::Win32::UI::Shell::{IsUserAnAdmin, ShellExecuteW};
 use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
 use windows::core::{PCWSTR, w};
 
-/// `%LOCALAPPDATA%\DLZ-SRF`
+/// `%LOCALAPPDATA%\DLZ-SRF`：程序、日志固定在这里，配置与词库可另选位置。
 pub fn install_dir() -> PathBuf {
-    Settings::default_path()
-        .parent()
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."))
+    Settings::root_dir()
 }
 
 /// 当前生效的 TIP DLL：注册表里指哪个就是哪个；还没注册过就取安装目录里最新的。
@@ -102,13 +99,13 @@ fn prune_old_dlls(bin: &Path, current: &Path) {
 
 /// 复制文件。词库只在缺失或大小不同的时候覆盖，16 MB 每次都拷太浪费。
 /// 返回这次装进去的 TIP DLL 路径（`register` 注册的就是它）。
-pub fn stage(dict: &Path) -> Result<PathBuf> {
+pub fn stage(dict: &Path, dict_dir: &Path) -> Result<PathBuf> {
     let exe = std::env::current_exe().context("找不到当前可执行文件")?;
     let src_dir = exe.parent().context("可执行文件没有父目录")?.to_path_buf();
     let dir = install_dir();
     fs::create_dir_all(dir.join("bin"))
         .with_context(|| format!("创建 {}", dir.join("bin").display()))?;
-    fs::create_dir_all(dir.join("data")).context("创建词库目录")?;
+    fs::create_dir_all(dict_dir).with_context(|| format!("创建词库目录 {}", dict_dir.display()))?;
 
     let dst_exe = dir.join("bin").join("srf.exe");
     if !same_path(&exe, &dst_exe) {
@@ -138,7 +135,7 @@ pub fn stage(dict: &Path) -> Result<PathBuf> {
     prune_old_dlls(&dir.join("bin"), &dst_dll);
 
     if dict.is_file() {
-        let dst_dict = dir.join("data").join("lexicon.txt");
+        let dst_dict = dict_dir.join("lexicon.txt");
         let needs_copy = match (fs::metadata(&dst_dict), fs::metadata(dict)) {
             (Ok(a), Ok(b)) => a.len() != b.len(),
             _ => true,
@@ -151,7 +148,7 @@ pub fn stage(dict: &Path) -> Result<PathBuf> {
     // 词级语言模型：引擎按「词库同目录的 grammar.gram」找它，所以这里只负责改名搬过去。
     // 39 MB 每次都拷太慢，大小一致就跳过。
     if let Some(src) = grammar_source() {
-        let dst = dir.join("data").join("grammar.gram");
+        let dst = dict_dir.join("grammar.gram");
         let needs_copy = match (fs::metadata(&dst), fs::metadata(&src)) {
             (Ok(a), Ok(b)) => a.len() != b.len(),
             _ => true,
@@ -164,7 +161,8 @@ pub fn stage(dict: &Path) -> Result<PathBuf> {
         println!("没找到语言模型，引擎会只用词频打分");
     }
 
-    println!("文件已复制到 {}", dir.display());
+    println!("程序已复制到 {}", dir.display());
+    println!("词库目录：{}", dict_dir.display());
     Ok(dst_dll)
 }
 
@@ -259,7 +257,7 @@ pub fn unregister(keep_files: bool) -> Result<()> {
         }
         println!(
             "已删除安装文件，配置保留在 {}",
-            dir.join("config.toml").display()
+            Settings::default_path().display()
         );
     }
     Ok(())
@@ -324,13 +322,18 @@ fn remove_with_retry(path: &Path) {
 /// 打印当前状态：文件、注册表、引擎、托盘。
 pub fn status() -> Result<()> {
     let dir = install_dir();
+    let settings = Settings::load_or_create(&Settings::default_path()).unwrap_or_default();
+    let config = Settings::default_path();
+    let dict_file = settings.dict_file();
     println!("安装目录：{}", dir.display());
     println!("TIP DLL ：{}", dll_path().display());
-    println!(
-        "词库    ：{}",
-        dir.join("data").join("lexicon.txt").display()
-    );
-    let grammar = dir.join("data").join("grammar.gram");
+    println!("配置文件：{}", config.display());
+    println!("词库    ：{}", dict_file.display());
+    println!("用户词库：{}", settings.dict.user_dir.display());
+    let grammar = dict_file
+        .parent()
+        .map(|d| d.join("grammar.gram"))
+        .unwrap_or_else(|| dir.join("data").join("grammar.gram"));
     match fs::metadata(&grammar) {
         Ok(m) => println!(
             "语言模型：{}（{:.1} MB）",

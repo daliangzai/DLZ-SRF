@@ -42,6 +42,8 @@ use crate::fonts;
 const ID_MENU_SETTINGS: usize = 1;
 const ID_MENU_ABOUT: usize = 2;
 const ID_MENU_HIDE_TRAY: usize = 3;
+const ID_MENU_WORD_RAISE: usize = 4;
+const ID_MENU_WORD_LOWER: usize = 5;
 
 /// 点击候选的回调。参数是候选在当前页里的下标（0 起）。
 type PickHandler = fn(usize);
@@ -57,6 +59,29 @@ fn pick_handler() -> &'static Mutex<Option<PickHandler>> {
 pub fn set_pick_handler(handler: Option<PickHandler>) {
     if let Ok(mut slot) = pick_handler().lock() {
         *slot = handler;
+    }
+}
+
+/// 右键候选调权回调：参数是候选在当前页里的下标（0 起）+ 是否提升。
+type WeightHandler = fn(usize, bool);
+
+fn weight_handler() -> &'static Mutex<Option<WeightHandler>> {
+    static HANDLER: OnceLock<Mutex<Option<WeightHandler>>> = OnceLock::new();
+    HANDLER.get_or_init(|| Mutex::new(None))
+}
+
+/// 注册右键调权回调。传 `None` 取消。
+pub fn set_weight_handler(handler: Option<WeightHandler>) {
+    if let Ok(mut slot) = weight_handler().lock() {
+        *slot = handler;
+    }
+}
+
+fn request_weight(index: usize, raise: bool) {
+    if let Ok(slot) = weight_handler().lock() {
+        if let Some(f) = *slot {
+            f(index, raise);
+        }
     }
 }
 
@@ -122,10 +147,12 @@ impl CandidateWindow {
         unsafe {
             let instance = windows::Win32::System::LibraryLoader::GetModuleHandleW(None)?;
             let class = w!("DLZSRF.CandidateWindow");
+            let big_icon = crate::icon::class_icon();
             let wc = WNDCLASSW {
                 style: CS_HREDRAW | CS_VREDRAW,
                 lpfnWndProc: Some(wndproc),
                 hInstance: instance.into(),
+                hIcon: big_icon,
                 lpszClassName: class,
                 ..Default::default()
             };
@@ -645,7 +672,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             // 右键：设置界面还开得出来的两条路之一（另一条是托盘图标）。
             // 用户把托盘图标藏了以后，这里是唯一入口，所以菜单必须一直可用。
             WM_RBUTTONUP => {
-                show_context_menu(hwnd);
+                let x = (lparam.0 & 0xFFFF) as i16 as i32;
+                let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+                let st = &*state_of(hwnd);
+                let hit = st
+                    .rects
+                    .iter()
+                    .position(|r| x >= r.left && x <= r.right && y >= r.top && y <= r.bottom);
+                show_context_menu(hwnd, hit);
                 LRESULT(0)
             }
             WM_MOUSEMOVE | WM_NCHITTEST => LRESULT(HTCLIENT as isize),
@@ -684,9 +718,13 @@ unsafe fn paint(hwnd: HWND) {
 ///
 /// 三项：设置、隐藏托盘图标、关于。候选窗是输入法唯一「常驻可见」的界面，
 /// 菜单越短越不会误点；翻页、选词这些高频操作都在键盘上。
-unsafe fn show_context_menu(hwnd: HWND) {
+unsafe fn show_context_menu(hwnd: HWND, hit: Option<usize>) {
     unsafe {
-        let Some(menu) = build_context_menu(tray_icon_visible()) else {
+        let word = hit.and_then(|i| {
+            let st = &*state_of(hwnd);
+            st.items.get(i).cloned()
+        });
+        let Some(menu) = build_context_menu(tray_icon_visible(), word.as_deref()) else {
             return;
         };
 
@@ -711,6 +749,16 @@ unsafe fn show_context_menu(hwnd: HWND) {
             ID_MENU_SETTINGS => crate::settings_window::open(),
             ID_MENU_HIDE_TRAY => hide_tray_icon(),
             ID_MENU_ABOUT => show_about(hwnd),
+            ID_MENU_WORD_RAISE => {
+                if let Some(idx) = hit {
+                    request_weight(idx, true);
+                }
+            }
+            ID_MENU_WORD_LOWER => {
+                if let Some(idx) = hit {
+                    request_weight(idx, false);
+                }
+            }
             _ => {}
         }
     }
@@ -721,9 +769,18 @@ unsafe fn show_context_menu(hwnd: HWND) {
 /// 可以在它之前验证。
 ///
 /// `show_tray` 为假时不再出现「隐藏托盘图标」：已经藏了还提供「隐藏」是废话。
-unsafe fn build_context_menu(show_tray: bool) -> Option<HMENU> {
+unsafe fn build_context_menu(show_tray: bool, word: Option<&str>) -> Option<HMENU> {
     unsafe {
         let menu = CreatePopupMenu().ok()?;
+        // 右键点中的候选：允许就地提升/降低权重，作用于该候选
+        if let Some(word) = word.filter(|w| !w.is_empty()) {
+            let shown: String = word.chars().take(12).collect();
+            let raise = format!("提升「{shown}」权重(&U)");
+            let lower = format!("降低「{shown}」权重(&D)");
+            append_menu(&menu, ID_MENU_WORD_RAISE, &raise);
+            append_menu(&menu, ID_MENU_WORD_LOWER, &lower);
+            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+        }
         let _ = AppendMenuW(menu, MF_STRING, ID_MENU_SETTINGS, w!("设置(&S)..."));
         // 托盘图标只负责「打开设置」这一件事。这里给一条就地关掉的路，
         // 免得为了一件小事再进一趟设置窗。
@@ -734,6 +791,11 @@ unsafe fn build_context_menu(show_tray: bool) -> Option<HMENU> {
         let _ = AppendMenuW(menu, MF_STRING, ID_MENU_ABOUT, w!("关于 DLZ-SRF(&A)..."));
         Some(menu)
     }
+}
+
+unsafe fn append_menu(menu: &HMENU, id: usize, text: &str) {
+    let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+    let _ = unsafe { AppendMenuW(*menu, MF_STRING, id, PCWSTR(wide.as_ptr())) };
 }
 /// 配置里「显示托盘图标」是否还开着。读不到配置时当作开着：多一个入口
 /// 总比让用户找不到设置强。
@@ -993,7 +1055,7 @@ mod tests {
 
     #[test]
     fn menu_has_settings_and_about_always() {
-        let menu = unsafe { build_context_menu(false) }.expect("建菜单");
+        let menu = unsafe { build_context_menu(false, None) }.expect("建菜单");
         let items = unsafe { ids(menu) };
         let _ = unsafe { DestroyMenu(menu) };
         assert!(items.contains(&(ID_MENU_SETTINGS as i32)), "{items:?}");
@@ -1002,13 +1064,26 @@ mod tests {
             !items.contains(&(ID_MENU_HIDE_TRAY as i32)),
             "托盘已经藏了还提供「隐藏」是废话: {items:?}"
         );
+        assert!(!items.contains(&(ID_MENU_WORD_RAISE as i32)), "{items:?}");
+        assert!(!items.contains(&(ID_MENU_WORD_LOWER as i32)), "{items:?}");
     }
 
     #[test]
     fn menu_offers_hiding_the_tray_only_when_it_is_visible() {
-        let menu = unsafe { build_context_menu(true) }.expect("建菜单");
+        let menu = unsafe { build_context_menu(true, None) }.expect("建菜单");
         let items = unsafe { ids(menu) };
         let _ = unsafe { DestroyMenu(menu) };
         assert!(items.contains(&(ID_MENU_HIDE_TRAY as i32)), "{items:?}");
+    }
+
+    #[test]
+    fn menu_on_a_candidate_offers_raise_and_lower_weight() {
+        let menu = unsafe { build_context_menu(false, Some("你好")) }.expect("建菜单");
+        let items = unsafe { ids(menu) };
+        let _ = unsafe { DestroyMenu(menu) };
+        assert!(items.contains(&(ID_MENU_WORD_RAISE as i32)), "{items:?}");
+        assert!(items.contains(&(ID_MENU_WORD_LOWER as i32)), "{items:?}");
+        assert!(items.contains(&(ID_MENU_SETTINGS as i32)), "{items:?}");
+        assert!(items.contains(&(ID_MENU_ABOUT as i32)), "{items:?}");
     }
 }

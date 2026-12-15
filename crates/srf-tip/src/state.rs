@@ -125,10 +125,8 @@ enum Plan {
 impl TipState {
     fn new() -> Self {
         let path = Settings::default_path();
-        let install_dir = path
-            .parent()
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("."));
+        // 引擎与托盘的安装位置固定在根目录，配置可以搬到别处
+        let install_dir = Settings::root_dir();
         let mut settings = Settings::load_or_create(&path).unwrap_or_default();
         settings.sanitize();
         let full_width = settings.engine.full_width;
@@ -408,6 +406,12 @@ impl TipState {
             return;
         }
         self.last_settings_check = std::time::Instant::now();
+        // 配置可能被设置窗或安装向导搬到别的目录：每次检查都重新解析指针
+        let current = Settings::default_path();
+        if current != self.settings_path {
+            self.settings_path = current;
+            self.settings_mtime = None;
+        }
         let Ok(meta) = std::fs::metadata(&self.settings_path) else {
             return;
         };
@@ -489,6 +493,29 @@ impl TipState {
             if self.open { "中文" } else { "英文" }
         ));
         true
+    }
+
+    /// 右键候选窗：提升/降低该候选的权重，然后按同一串输入刷新候选。
+    pub fn adjust_weight(&mut self, page_index: usize, raise: bool) {
+        let text = self
+            .session
+            .page_candidates()
+            .get(page_index)
+            .map(|c| c.text.clone());
+        let Some(text) = text else {
+            return;
+        };
+        if !self.engine.adjust_weight(&text, raise) {
+            crate::log::log(format!("调权失败：引擎未连接（{text}）"));
+            return;
+        }
+        let src = self.engine.source();
+        self.session.requery(&src);
+        self.update_window();
+        crate::log::log(format!(
+            "候选「{text}」权重{}",
+            if raise { "提升" } else { "降低" }
+        ));
     }
 
     /// 点击候选窗。

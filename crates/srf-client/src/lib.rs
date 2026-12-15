@@ -169,6 +169,21 @@ impl EngineHandle {
         let _ = channel.submit(&srf_ipc::Request::stats(text, elapsed_ms));
     }
 
+    /// 右键候选调权：让引擎记录候选文本的权重偏移。
+    /// 返回是否收到应答；引擎不在时返回 false（不为此拉起新引擎）。
+    pub fn adjust_weight(&self, text: &str, raise: bool) -> bool {
+        if text.is_empty() {
+            return false;
+        }
+        let slot = self.0.borrow();
+        let Some(channel) = slot.channel.as_ref() else {
+            return false;
+        };
+        let req = srf_ipc::Request::adjust_weight(text, raise);
+        let seq = channel.submit(&req);
+        channel.wait_response(seq, LEARN_TIMEOUT_MS).is_some()
+    }
+
     /// 保证托盘图标在通知区里。TIP 每次激活调一次。
     ///
     /// 托盘是设置界面的常规入口，不能等用户手动敲命令；它常驻、跟引擎独立，
@@ -363,11 +378,7 @@ fn spawn_if_due(slot: &mut EngineSlot) {
     let dir = slot.dir.clone();
     match find_engine_exe(&dir) {
         Some(exe) => {
-            log(format!(
-                "拉起引擎 {}（词库 {}）",
-                exe.display(),
-                dict_path(&dir).display()
-            ));
+            log(format!("拉起引擎 {}", exe.display()));
             spawn_engine(&exe, &dir);
         }
         None => log(format!("找不到 srf.exe，安装目录 {}", dir.display())),
@@ -381,6 +392,13 @@ fn spawn_if_due(slot: &mut EngineSlot) {
 fn find_engine_exe(install_dir: &Path) -> Option<PathBuf> {
     let mut candidates = Vec::new();
     if let Some(dir) = module_dir() {
+        // 测试二进制在 `target\debug\deps` 里跑，引擎产出在上一级；
+        // 那里可能还留着过期的 `deps\srf.exe`，先认正式目录。
+        if dir.file_name().is_some_and(|n| n == "deps")
+            && let Some(parent) = dir.parent()
+        {
+            candidates.push(parent.join("srf.exe"));
+        }
         candidates.push(dir.join("srf.exe"));
         candidates.push(
             dir.join("..")
@@ -425,16 +443,14 @@ pub fn dict_for(install_dir: &Path) -> PathBuf {
 /// 宿主那边就永远等不到 EOF（命令行测试卡住、父进程退出变慢）。这里显式
 /// `bInheritHandles = FALSE`，再加 `CREATE_NO_WINDOW`，引擎彻底独立。
 fn spawn_engine(exe: &Path, install_dir: &Path) {
-    let dict = dict_path(install_dir);
+    let _ = install_dir;
     let idle_exit = std::env::var("SRF_IDLE_EXIT")
         .ok()
         .filter(|v| v.parse::<u64>().is_ok())
         .unwrap_or_else(|| ENGINE_IDLE_EXIT_SECS.to_string());
-    let args = format!(
-        "serve --dict \"{}\" --idle-exit {}",
-        dict.display(),
-        idle_exit
-    );
+    // 不传 --dict：引擎自己读配置文件里的 dict.dir / user_dir，
+    // 这样设置界面改了存储位置后，重拉起来的引擎自然用新目录。
+    let args = format!("serve --idle-exit {idle_exit}");
     spawn_detached(exe, &args);
 }
 

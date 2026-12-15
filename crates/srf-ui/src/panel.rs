@@ -127,10 +127,12 @@ impl PastePanel {
         unsafe {
             let instance = windows::Win32::System::LibraryLoader::GetModuleHandleW(None)?;
             let class = w!("DLZSRF.PastePanel");
+            let big_icon = crate::icon::class_icon();
             let wc = WNDCLASSW {
                 style: CS_HREDRAW | CS_VREDRAW,
                 lpfnWndProc: Some(wndproc),
                 hInstance: instance.into(),
+                hIcon: big_icon,
                 lpszClassName: class,
                 ..Default::default()
             };
@@ -882,13 +884,7 @@ pub fn panel_visible(hwnd: HWND) -> bool {
 pub fn log_line(msg: impl AsRef<str>) {
     use std::io::Write as _;
 
-    let Some(dir) = srf_config::Settings::default_path()
-        .parent()
-        .map(|p| p.to_path_buf())
-    else {
-        return;
-    };
-    let logs = dir.join("logs");
+    let logs = srf_config::Settings::root_dir().join("logs");
     if std::fs::create_dir_all(&logs).is_err() {
         return;
     }

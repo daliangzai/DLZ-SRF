@@ -367,14 +367,14 @@ pub struct Dict {
 
 impl Default for Dict {
     fn default() -> Self {
-        let home = dirs::data_local_dir().unwrap_or_else(|| PathBuf::from("."));
-        let root = home.join("DLZ-SRF");
+        let root = Settings::root_dir();
         Self {
             cell_subscribe: false,
             cell_auto_download: true,
             cell_auto_activate: false,
             sync_from_sogou: false,
-            dir: root.join("dict"),
+            // 安装器把主词库快照和语言模型放在 <安装目录>\data
+            dir: root.join("data"),
             user_dir: root.join("user"),
         }
     }
@@ -558,13 +558,132 @@ pub enum ConfigError {
     Serialize(#[from] toml::ser::Error),
 }
 
+/// 指针文件：记录配置文件被搬到了哪个目录。固定放在安装根目录下，
+/// 这样配置本身换地方之后，所有进程仍然能靠它找到配置文件。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ConfigPointer {
+    config_dir: PathBuf,
+}
+
 impl Settings {
-    /// 默认配置路径：`%LOCALAPPDATA%\DLZ-SRF\config.toml`。
-    pub fn default_path() -> PathBuf {
+    /// 安装根目录：`%LOCALAPPDATA%\DLZ-SRF`。程序、默认词库位置、日志都在这里，
+    /// 不随配置文件搬家而改变。
+    pub fn root_dir() -> PathBuf {
         dirs::data_local_dir()
             .unwrap_or_else(|| PathBuf::from("."))
             .join("DLZ-SRF")
-            .join("config.toml")
+    }
+
+    /// 配置文件位置指针：`<安装根>\paths.toml`。
+    fn pointer_path() -> PathBuf {
+        Self::root_dir().join("paths.toml")
+    }
+
+    fn read_pointer(path: &Path) -> Option<PathBuf> {
+        let text = std::fs::read_to_string(path).ok()?;
+        let ptr: ConfigPointer = toml::from_str(&text).ok()?;
+        let dir = ptr.config_dir;
+        if dir.as_os_str().is_empty() {
+            None
+        } else {
+            Some(dir)
+        }
+    }
+
+    fn write_pointer_at(pointer: &Path, root: &Path, target_dir: &Path) -> Result<(), ConfigError> {
+        if let Some(parent) = pointer.parent() {
+            std::fs::create_dir_all(parent).map_err(|source| ConfigError::Write {
+                path: parent.to_path_buf(),
+                source,
+            })?;
+        }
+        if same_dir(target_dir, root) {
+            match std::fs::remove_file(pointer) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(source) => {
+                    return Err(ConfigError::Write {
+                        path: pointer.to_path_buf(),
+                        source,
+                    });
+                }
+            }
+            return Ok(());
+        }
+        let body = toml::to_string_pretty(&ConfigPointer {
+            config_dir: target_dir.to_path_buf(),
+        })?;
+        let tmp = tmp_sibling(pointer);
+        std::fs::write(&tmp, body).map_err(|source| ConfigError::Write {
+            path: tmp.clone(),
+            source,
+        })?;
+        std::fs::rename(&tmp, pointer).map_err(|source| ConfigError::Write {
+            path: pointer.to_path_buf(),
+            source,
+        })
+    }
+
+    /// 默认配置路径：`%LOCALAPPDATA%\DLZ-SRF\config.toml`；如果用户把配置搬到了
+    /// 别处，则按 `<安装根>\paths.toml` 里的指针解析。环境变量 `SRF_CONFIG`
+    /// 直接指定配置文件，优先级最高（测试、临时隔离用）。
+    pub fn default_path() -> PathBuf {
+        if let Some(p) = std::env::var_os("SRF_CONFIG")
+            && !p.is_empty()
+        {
+            return PathBuf::from(p);
+        }
+        if let Some(dir) = Self::read_pointer(&Self::pointer_path()) {
+            return dir.join("config.toml");
+        }
+        Self::root_dir().join("config.toml")
+    }
+
+    /// 配置文件所在目录。
+    pub fn config_dir() -> PathBuf {
+        Self::default_path()
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| Self::root_dir())
+    }
+
+    /// 主词库文件的实际路径：配置的主词库目录下 `lexicon.txt` 优先，
+    /// 其次安装根目录 `data\lexicon.txt`（老布局），最后开发目录。
+    pub fn dict_file(&self) -> PathBuf {
+        let configured = self.dict.dir.join("lexicon.txt");
+        if configured.is_file() {
+            return configured;
+        }
+        let root_data = Self::root_dir().join("data").join("lexicon.txt");
+        if root_data.is_file() {
+            return root_data;
+        }
+        let dev = PathBuf::from("data").join("lexicon.txt");
+        if dev.is_file() {
+            return dev;
+        }
+        configured
+    }
+
+    /// 把当前配置存到指定目录的 `config.toml`，并把指针改到那里。
+    /// 返回新的配置文件绝对路径。这是设置窗「更改配置文件位置」与安装向导共用的入口。
+    pub fn save_config_in(&self, dir: &Path) -> Result<PathBuf, ConfigError> {
+        let dir = if dir.is_absolute() {
+            dir.to_path_buf()
+        } else {
+            std::env::current_dir()
+                .unwrap_or_else(|_| PathBuf::from("."))
+                .join(dir)
+        };
+        std::fs::create_dir_all(&dir).map_err(|source| ConfigError::Write {
+            path: dir.clone(),
+            source,
+        })?;
+        let target = dir.join("config.toml");
+        self.save(&target)?;
+        let root = Self::root_dir();
+        Self::write_pointer_at(&Self::pointer_path(), &root, &dir)?;
+        Ok(target)
     }
 
     /// 读取配置；文件不存在时写入一份默认配置并返回它。
@@ -599,6 +718,13 @@ impl Settings {
         if !raw.contains("ui_family") && self.appearance.font_family == LEGACY_FONT_FAMILY {
             self.appearance.font_family = String::new();
         }
+        // 旧默认把主词库目录写成 <根>\dict，但安装器一直把 lexicon.txt 放在
+        // <根>\data。没在那个目录里真正放过词库就迁到新默认值。
+        let root = Self::root_dir();
+        let legacy = root.join("dict");
+        if self.dict.dir == legacy && !legacy.join("lexicon.txt").is_file() {
+            self.dict.dir = root.join("data");
+        }
     }
 
     /// 原子写入：先写临时文件再 rename，避免崩溃时留下半个配置。
@@ -610,7 +736,7 @@ impl Settings {
             })?;
         }
         let text = toml::to_string_pretty(self)?;
-        let tmp = path.with_extension("toml.tmp");
+        let tmp = tmp_sibling(path);
         std::fs::write(&tmp, text).map_err(|source| ConfigError::Write {
             path: tmp.clone(),
             source,
@@ -643,6 +769,13 @@ impl Settings {
             self.dict.cell_auto_download = false;
             self.dict.cell_auto_activate = false;
         }
+        let defaults = Dict::default();
+        if self.dict.dir.as_os_str().is_empty() {
+            self.dict.dir = defaults.dir;
+        }
+        if self.dict.user_dir.as_os_str().is_empty() {
+            self.dict.user_dir = defaults.user_dir;
+        }
         if !self.appearance.enable_blur && self.appearance.mode != BackdropMode::Solid {
             tracing::info!("模糊已关闭，渲染模式降级为 solid");
             self.appearance.mode = BackdropMode::Solid;
@@ -656,6 +789,26 @@ impl Settings {
             self.hotkeys.paste_panel = Hotkey::default();
         }
     }
+}
+
+/// 与 `path` 同目录的临时文件名：`config.toml` → `config.toml.tmp`。
+/// 不用 `with_extension`：它会把文件名里最后一个点后面的部分换掉。
+fn tmp_sibling(path: &Path) -> PathBuf {
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(".tmp");
+    path.with_file_name(name)
+}
+
+/// 两个目录是否指向同一个位置：优先规范化后比较，路径还不存在再按字面比。
+fn same_dir(a: &Path, b: &Path) -> bool {
+    let norm = |p: &Path| {
+        p.canonicalize()
+            .unwrap_or_else(|_| p.to_path_buf())
+            .to_string_lossy()
+            .trim_end_matches(['\\', '/'])
+            .to_string()
+    };
+    norm(a).eq_ignore_ascii_case(&norm(b))
 }
 
 #[cfg(test)]
@@ -852,6 +1005,64 @@ mod tests {
         s.save(&path).unwrap();
         let back = Settings::load_or_create(&path).unwrap();
         assert_eq!(back.engine.page_size, 7);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn config_can_move_to_another_directory() {
+        let root = std::env::temp_dir().join(format!("srf-cfg-move-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let pointer = root.join("paths.toml");
+        let target_dir = root.join("custom-cfg");
+        let mut s = Settings::default();
+        s.engine.page_size = 7;
+
+        // 目标就是安装根：删掉指针，回到默认位置
+        s.save(&root.join("config.toml")).unwrap();
+        Settings::write_pointer_at(&pointer, &root, &root).unwrap();
+        assert!(!pointer.exists());
+
+        // 搬到别的目录：写配置 + 写指针，从指针能读回同一个目录
+        s.save(&root.join("config.toml")).unwrap();
+        Settings::write_pointer_at(&pointer, &root, &target_dir).unwrap();
+        assert!(pointer.exists());
+        assert_eq!(Settings::read_pointer(&pointer).unwrap(), target_dir);
+        assert_eq!(same_dir(&target_dir, &root), false);
+
+        // 指针写坏时退回默认路径，不崩
+        std::fs::write(&pointer, "not = [toml").unwrap();
+        assert!(Settings::read_pointer(&pointer).is_none());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn default_dict_dir_matches_staged_data_dir() {
+        let d = Dict::default();
+        assert_eq!(d.dir, Settings::root_dir().join("data"));
+        assert_eq!(d.user_dir, Settings::root_dir().join("user"));
+    }
+
+    #[test]
+    fn old_default_dict_dir_migrates_to_data() {
+        let mut s = Settings::default();
+        let legacy = Settings::root_dir().join("dict");
+        if legacy.join("lexicon.txt").is_file() {
+            return;
+        }
+        s.dict.dir = legacy;
+        s.migrate("");
+        assert_eq!(s.dict.dir, Settings::root_dir().join("data"));
+    }
+
+    #[test]
+    fn save_uses_sibling_tmp_name() {
+        let dir = std::env::temp_dir().join(format!("srf-cfg-tmp-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("my.toml");
+        Settings::default().save(&path).unwrap();
+        assert!(path.exists());
+        assert!(!dir.join("my.toml.tmp").exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

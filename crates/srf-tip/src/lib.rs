@@ -63,6 +63,16 @@ fn on_pick(index: usize) {
     });
 }
 
+fn on_weight(index: usize, raise: bool) {
+    CURRENT.with(|slot| {
+        if let Some(shared) = slot.borrow().as_ref()
+            && let Ok(mut st) = shared.try_borrow_mut()
+        {
+            st.adjust_weight(index, raise);
+        }
+    });
+}
+
 /// 文本服务本体。
 #[implement(ITfTextInputProcessor, ITfTextInputProcessorEx, Agile = false)]
 pub struct TextService {
@@ -148,6 +158,7 @@ impl TextService {
 
         CURRENT.with(|slot| *slot.borrow_mut() = Some(self.state.clone()));
         srf_ui::set_pick_handler(Some(on_pick));
+        srf_ui::set_weight_handler(Some(on_weight));
 
         // 组字被应用终止、文档焦点切换：两个被动通知，只用来同步内存状态
         {
@@ -215,6 +226,7 @@ impl TextService {
         drop(st);
         CURRENT.with(|slot| *slot.borrow_mut() = None);
         srf_ui::set_pick_handler(None);
+        srf_ui::set_weight_handler(None);
         Ok(())
     }
 }

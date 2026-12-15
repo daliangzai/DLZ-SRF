@@ -900,14 +900,14 @@ fn measure_row(
             }
             put!(Hit::Action(*action), ctl);
         }
-        Kind::Path { button, .. } => {
+        Kind::Path { buttons, .. } => {
             height = header + p(42.0);
-            if let Some((label, action)) = button {
-                // 路径行没有「撤销」，按钮可以贴到行右缘，不必让出那 34 像素。
-                let row_right = card_left + card_w - p(ROW_PAD);
+            // 路径行没有「撤销」，按钮从行右缘向左排，不必让出那 34 像素。
+            let mut row_right = card_left + card_w - p(ROW_PAD);
+            let h = p(30.0);
+            let box_top = top + header + p(4.0);
+            for (label, action) in buttons {
                 let w = measure(hdc, label, fonts.button) + p(30.0);
-                let h = p(30.0);
-                let box_top = top + header + p(4.0);
                 ctl = RECT {
                     left: row_right - w,
                     top: box_top + (p(32.0) - h) / 2,
@@ -915,6 +915,7 @@ fn measure_row(
                     bottom: box_top + (p(32.0) - h) / 2 + h,
                 };
                 put!(Hit::Action(*action), ctl);
+                row_right -= w + p(8.0);
             }
         }
         Kind::Note { text } => {
@@ -1335,7 +1336,7 @@ unsafe fn draw_title(pt: &Painter, st: &WindowState, l: &Layout) {
             right: pt.p(36.0),
             bottom: pt.p(33.0),
         };
-        draw_logo(pt, logo, "拼", pt.f.logo, pal.window);
+        crate::icon::draw(pt.hdc, logo);
         let brand_x = logo.right + pt.p(9.0);
         let cell = pt.line_height(pt.f.brand);
         let y = (pt.p(TITLE_H) - cell) / 2;
@@ -1469,50 +1470,6 @@ unsafe fn draw_title(pt: &Painter, st: &WindowState, l: &Layout) {
                 }
             }
         }
-    }
-}
-
-unsafe fn draw_logo(pt: &Painter, r: RECT, text: &str, font: HFONT, bg: Rgb) {
-    let from = Rgb(96, 132, 250);
-    let to = Rgb(178, 120, 250);
-    let radius = pt.p(6.0);
-    let h = (r.bottom - r.top).max(1);
-    unsafe {
-        // 竖向渐变：一条条 1 像素横线，省得引入 msimg32
-        let saved = SaveDC(pt.hdc);
-        let rgn = CreateRoundRectRgn(
-            r.left,
-            r.top,
-            r.right + 1,
-            r.bottom + 1,
-            radius * 2,
-            radius * 2,
-        );
-        let _ = ExtSelectClipRgn(pt.hdc, Some(rgn), RGN_AND);
-        let _ = DeleteObject(HGDIOBJ(rgn.0));
-        for i in 0..h {
-            let t = i as f32 / h as f32;
-            pt.fill(
-                &RECT {
-                    left: r.left,
-                    top: r.top + i,
-                    right: r.right,
-                    bottom: r.top + i + 1,
-                },
-                from.mix(to, t),
-            );
-        }
-        let _ = RestoreDC(pt.hdc, saved);
-        let _ = bg;
-        let tw = pt.text_width(text, font);
-        let th = pt.line_height(font);
-        pt.text(
-            text,
-            (r.left + r.right - tw) / 2,
-            (r.top + r.bottom - th) / 2,
-            font,
-            Rgb(255, 255, 255),
-        );
     }
 }
 
@@ -2160,7 +2117,7 @@ unsafe fn draw_control(pt: &Painter, st: &WindowState, row: &RowBox) {
             );
             pt.text_in(label, &rect, pt.f.button, pal.txt1, 0, Align::Center);
         },
-        Kind::Path { text, button } => unsafe {
+        Kind::Path { text, buttons } => unsafe {
             let header = if row.row.title.is_empty() {
                 0
             } else if row.row.desc.is_empty() {
@@ -2169,33 +2126,18 @@ unsafe fn draw_control(pt: &Painter, st: &WindowState, row: &RowBox) {
                 pt.p(64.0)
             };
             let box_top = row.rect.top + header + pt.p(4.0);
-            let gap = if button.is_some() { pt.p(10.0) } else { 0 };
-            let rect = RECT {
-                left: row.rect.left + pt.p(ROW_PAD),
-                top: box_top,
-                right: row.ctl.left - gap,
-                bottom: box_top + pt.p(32.0),
-            };
-            let rect = if button.is_some() {
-                rect
-            } else {
-                RECT {
-                    right: row.rect.right - pt.p(ROW_PAD),
-                    ..rect
-                }
-            };
-            pt.round(&rect, pt.p(6.0), pal.track);
-            pt.text_in(text, &rect, pt.f.value, pal.txt2, pt.p(10.0), Align::Left);
-
-            if let Some((label, action)) = button {
+            // 路径框到最左边那个按钮为止
+            let mut btn_left: Option<i32> = None;
+            for (label, action) in buttons {
                 let Some(btn) = row
                     .parts
                     .iter()
                     .find(|(h, _)| *h == Hit::Action(*action))
                     .map(|(_, r)| *r)
                 else {
-                    return;
+                    continue;
                 };
+                btn_left = Some(btn_left.map_or(btn.left, |l| l.min(btn.left)));
                 let hovered = st.hover == Some(Hit::Action(*action));
                 pt.panel(
                     &btn,
@@ -2205,6 +2147,19 @@ unsafe fn draw_control(pt: &Painter, st: &WindowState, row: &RowBox) {
                 );
                 pt.text_in(label, &btn, pt.f.button, pal.txt1, 0, Align::Center);
             }
+            let gap = if buttons.is_empty() { 0 } else { pt.p(10.0) };
+            let right = match btn_left {
+                Some(l) => l - gap,
+                None => row.rect.right - pt.p(ROW_PAD),
+            };
+            let rect = RECT {
+                left: row.rect.left + pt.p(ROW_PAD),
+                top: box_top,
+                right,
+                bottom: box_top + pt.p(32.0),
+            };
+            pt.round(&rect, pt.p(6.0), pal.track);
+            pt.text_in(text, &rect, pt.f.value, pal.txt2, pt.p(10.0), Align::Left);
         },
         Kind::Note { text } => unsafe {
             let rect = RECT {
@@ -2247,7 +2202,7 @@ unsafe fn draw_control(pt: &Painter, st: &WindowState, row: &RowBox) {
                 right: row.rect.left + pt.p(ROW_PAD) + pt.p(48.0),
                 bottom: row.rect.top + pt.p(74.0),
             };
-            draw_logo(pt, logo, "拼", pt.f.h1, pal.card);
+            crate::icon::draw(pt.hdc, logo);
             let x = logo.right + pt.p(16.0);
             pt.text(
                 &row.row.title,

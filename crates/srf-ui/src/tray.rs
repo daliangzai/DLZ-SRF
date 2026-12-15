@@ -1,18 +1,13 @@
-//! 托盘图标：通知区里一个「中」，右键（或左键）出菜单进设置。
+//! 托盘图标：通知区里一个画好的输入法图标，右键（或左键）出菜单进设置。
 //!
 //! 为什么单独一个进程：TIP 每个宿主一份，谁画谁那份就会出现一堆图标；引擎会闲置
 //! 自退，图标跟着消失。托盘只做两件事——占住通知区一个格子、把设置窗口开出来，
 //! 所以它自己常驻，用命名互斥量保证只有一份。
 //!
-//! 图标是运行时画的：一个强调色圆 + 白字「中」，尺寸取系统小图标大小（150% 缩放
-//! 下是 24px）。这样不用往仓库里塞 .ico，也不必为每个 DPI 准备一份。
+//! 图标来自 `assets/icon.ico`（编译进二进制），按系统小图标尺寸挑帧加载，
+//! 150% 缩放下直接取对应的大帧，不靠运行时画字。
 
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
-use windows::Win32::Graphics::Gdi::{
-    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateBitmap, CreateCompatibleDC, CreateDIBSection,
-    CreateSolidBrush, DIB_RGB_COLORS, DT_CENTER, DT_SINGLELINE, DT_VCENTER, DeleteDC, DeleteObject,
-    DrawTextW, Ellipse, FillRect, HGDIOBJ, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
-};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
@@ -21,11 +16,10 @@ use windows::Win32::UI::Shell::{
     NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW, Shell_NotifyIconW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
-    DestroyWindow, DispatchMessageW, FindWindowW, GWLP_USERDATA, GetCursorPos, GetMessageW,
-    GetSystemMetrics, GetWindowLongPtrW, HICON, HMENU, ICONINFO, IDI_APPLICATION, KillTimer,
-    LoadIconW, MF_SEPARATOR, MF_STRING, MSG, PostMessageW, PostQuitMessage, RegisterClassW,
-    RegisterWindowMessageW, SM_CXSMICON, SetForegroundWindow, SetTimer, SetWindowLongPtrW,
+    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
+    DispatchMessageW, FindWindowW, GWLP_USERDATA, GetCursorPos, GetMessageW, GetWindowLongPtrW,
+    HICON, HMENU, KillTimer, MF_SEPARATOR, MF_STRING, MSG, PostMessageW, PostQuitMessage,
+    RegisterClassW, RegisterWindowMessageW, SetForegroundWindow, SetTimer, SetWindowLongPtrW,
     TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu,
     TranslateMessage, WM_CLOSE, WM_DESTROY, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WM_TIMER,
     WNDCLASSW, WS_EX_TOOLWINDOW, WS_POPUP,
@@ -33,10 +27,6 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{PCWSTR, Result, w};
 
 use srf_config::Settings;
-use srf_config::color::Color;
-
-use crate::candidate_window::colorref;
-use crate::fonts;
 
 /// 托盘给窗口发的回调消息。`WM_APP + 1` 之上是应用自留区。
 const WM_TRAY: u32 = 0x8001;
@@ -58,14 +48,16 @@ struct TrayState {
 /// 常驻。返回只可能是建窗失败这类致命错误。
 pub fn run() -> Result<()> {
     unsafe {
-        // 图标按真实像素画，否则 150% 缩放下 16px 的「中」会糊成一团
+        // 图标按真实像素加载，150% 缩放下直接取 32/48 附近的帧，由系统缩放
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
 
         let instance = GetModuleHandleW(None)?;
         let class = w!("DLZSRF.Tray");
+        let h_icon = crate::icon::class_icon();
         let wc = WNDCLASSW {
             lpfnWndProc: Some(wndproc),
             hInstance: instance.into(),
+            hIcon: h_icon,
             lpszClassName: class,
             ..Default::default()
         };
@@ -88,7 +80,7 @@ pub fn run() -> Result<()> {
         )?;
 
         let state = Box::into_raw(Box::new(TrayState {
-            icon: make_icon(),
+            icon: crate::icon::tray_icon(),
             taskbar_created: RegisterWindowMessageW(w!("TaskbarCreated")),
         }));
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, state as isize);
@@ -276,93 +268,6 @@ unsafe fn add_icon(hwnd: HWND, icon: HICON) {
     }
 }
 
-// ---- 图标 ----
-
-fn make_icon() -> HICON {
-    unsafe {
-        make_icon_inner().unwrap_or_else(|| LoadIconW(None, IDI_APPLICATION).unwrap_or_default())
-    }
-}
-
-/// 画一个圆底 + 白字「中」。24 位 DIB 画颜色，1 位掩码管透明——
-/// 用 32 位带 alpha 的 DIB 时 alpha 全是 0，图标在某些路径下会整个看不见。
-unsafe fn make_icon_inner() -> Option<HICON> {
-    unsafe {
-        let size = GetSystemMetrics(SM_CXSMICON).max(16);
-        let bmi = BITMAPINFO {
-            bmiHeader: BITMAPINFOHEADER {
-                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: size,
-                biHeight: -size,
-                biPlanes: 1,
-                biBitCount: 24,
-                biCompression: BI_RGB.0,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
-        let color = CreateDIBSection(None, &bmi, DIB_RGB_COLORS, &mut bits, None, 0).ok()?;
-        let mask = CreateBitmap(size, size, 1, 1, None);
-        let dc = CreateCompatibleDC(None);
-        let full = RECT {
-            left: 0,
-            top: 0,
-            right: size,
-            bottom: size,
-        };
-
-        // 颜色层：蓝底 + 白字
-        let old = SelectObject(dc, HGDIOBJ(color.0));
-        let bg = CreateSolidBrush(colorref(Color::rgb(10, 132, 255)));
-        FillRect(dc, &full, bg);
-        let _ = DeleteObject(HGDIOBJ(bg.0));
-
-        let family: Vec<u16> = fonts::family(fonts::DEFAULT_FAMILY);
-        let font =
-            fonts::create_weighted((size as f32 * 0.72).round() as i32, &family, fonts::NORMAL);
-        let old_font = SelectObject(dc, HGDIOBJ(font.0));
-        SetBkMode(dc, TRANSPARENT);
-        SetTextColor(dc, colorref(Color::rgb(255, 255, 255)));
-        let mut label: Vec<u16> = "中".encode_utf16().collect();
-        let mut rc = full;
-        DrawTextW(
-            dc,
-            &mut label,
-            &mut rc,
-            DT_CENTER | DT_VCENTER | DT_SINGLELINE,
-        );
-        SelectObject(dc, old_font);
-        let _ = DeleteObject(HGDIOBJ(font.0));
-        SelectObject(dc, old);
-
-        // 掩码层：白色 = 透出桌面，黑色 = 用颜色层。填满白再画一个黑圆。
-        let old = SelectObject(dc, HGDIOBJ(mask.0));
-        let white = CreateSolidBrush(colorref(Color::rgb(255, 255, 255)));
-        FillRect(dc, &full, white);
-        let _ = DeleteObject(HGDIOBJ(white.0));
-        let black = CreateSolidBrush(colorref(Color::rgb(0, 0, 0)));
-        let old_brush = SelectObject(dc, HGDIOBJ(black.0));
-        let _ = Ellipse(dc, 0, 0, size, size);
-        SelectObject(dc, old_brush);
-        let _ = DeleteObject(HGDIOBJ(black.0));
-        SelectObject(dc, old);
-
-        let info = ICONINFO {
-            fIcon: true.into(),
-            hbmMask: mask,
-            hbmColor: color,
-            ..Default::default()
-        };
-        let icon = CreateIconIndirect(&info).ok();
-
-        let _ = DeleteObject(HGDIOBJ(color.0));
-        let _ = DeleteObject(HGDIOBJ(mask.0));
-        let _ = DeleteDC(dc);
-        icon
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -397,11 +302,11 @@ mod tests {
         }
     }
 
-    /// 图标必须是真正的 HICON：画不出来会退回系统默认图标，用户看到的还是一个图标，
-    /// 但外观和「中」字标识就对不上了。
+    /// 托盘图标必须是能创建出来的 HICON，不能悄悄退化成空图标。
     #[test]
-    fn icon_draws_a_letter() {
-        let icon = make_icon();
-        assert!(!icon.is_invalid(), "图标没画出来");
+    fn tray_icon_loads_from_embedded_ico() {
+        let icon = crate::icon::tray_icon();
+        assert!(!icon.is_invalid(), "图标没加载出来");
+        crate::icon::destroy(icon);
     }
 }
