@@ -82,6 +82,9 @@ pub struct Lattice {
     pub prefix_len: usize,
     /// 用户手打的分隔符位置。
     pub separators: Vec<usize>,
+    /// 剪枝前是否存在至少一条不需要纠错代价的真实音节边。
+    /// 纯简拼（`ywt`、`nh`）没有这样的边；`zheg` 有 `zhe`。
+    pub has_real_syllable: bool,
 }
 
 impl Lattice {
@@ -423,6 +426,7 @@ impl SyllableTable {
                 complete: false,
                 prefix_len: 0,
                 separators: Vec::new(),
+                has_real_syllable: false,
             };
         }
         let bytes = input.as_bytes();
@@ -526,7 +530,14 @@ impl SyllableTable {
             let exact_prefix_len = (0..=bytes.len()).filter(|&i| reach[i]).max().unwrap_or(0);
             let tail_is_prefix =
                 !exact_complete && self.prefixes.contains(&input[exact_prefix_len..]);
-            let heuristics = !exact_complete && !tail_is_prefix;
+            // 整串每个字母都是合法声母/音节首（`ywt`、`nh`、`kzq`）：这是简拼，
+            // 不是打错。不能拿「打错一个键/漏一个字母」去猜它——`ywt` 会被猜成
+            // `ye` 之类的单字，把简拼候选整个顶掉。
+            let all_initials = !bytes.is_empty()
+                && bytes.len() <= 8
+                && bytes.iter().all(|b| b.is_ascii_lowercase())
+                && (0..bytes.len()).all(|i| self.prefixes.contains(&input[i..i + 1]));
+            let heuristics = !exact_complete && !tail_is_prefix && !all_initials;
 
             for start in 0..bytes.len() {
                 if !reach[start] || bytes[start] == SEPARATOR {
@@ -574,6 +585,10 @@ impl SyllableTable {
                 forward[edge.end] = true;
             }
         }
+        let has_real_syllable = edges
+            .iter()
+            .flatten()
+            .any(|e| !e.separator && e.cost == 0.0);
         // 反向可达性剪枝：到不了终点的分支直接丢掉，评分器不用走死路。
         // 整串切不通时（输到一半）也照样剪，只保留能通向"当前位置之后"的分支。
         let mut reachable = vec![false; bytes.len() + 1];
@@ -591,6 +606,7 @@ impl SyllableTable {
             complete,
             prefix_len: if complete { bytes.len() } else { prefix_len },
             separators,
+            has_real_syllable,
         }
     }
 

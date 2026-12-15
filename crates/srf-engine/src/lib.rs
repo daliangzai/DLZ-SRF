@@ -584,9 +584,14 @@ impl Engine {
             // 「一个音节都切不出来」= 纯简拼。`kzq` 的 `k` 不是音节，整串只能按
             // 首字母查；之前这里一律按混拼查，纯简拼全部落空，`nh`、`zg`、`kzq`
             // 只能看到原样字母。
-            let pure_initials = lattice.prefix_len == 0;
-            let extra = self.index_candidates(&normalized, pure_initials, limit);
-            merge_unique(&mut out, extra, limit);
+            // 「整串一个真实音节都切不出来」= 纯简拼。`kzq`、`ywt` 的 `k`、`y`
+            // 不是完整音节，整串只能按首字母查；只认 `prefix_len == 0` 不够：
+            // 纠错边也可能把半截输入接到前面，让 `ywt` 误走混拼索引而全部落空。
+            let pure_initials = lattice.prefix_len == 0 || !lattice.has_real_syllable;
+            if pure_initials || out.len() < limit {
+                let extra = self.index_candidates(&normalized, pure_initials, limit);
+                merge_unique(&mut out, extra, limit);
+            }
         }
         if out.is_empty() && !lattice.complete && !lattice.separator_beyond_prefix() {
             // 尾部音节还没打完（`nih`、`chongx`）：候选退到最长完整前缀。
@@ -1420,6 +1425,24 @@ mod tests {
                 "`{input}` 的首选应是「{want}」: {c:?}"
             );
         }
+    }
+
+    #[test]
+    fn single_letter_initials_beat_correction_heuristics() {
+        // 每个字母都是合法的音节首：这是简拼不是打错。
+        // 纠错开着时曾经把 `ywt` 猜成 `ye` 之类的单字，简拼候选一个都出不来。
+        let table = SyllableTable::with_correction(&[], &[("gn".to_string(), "ng".to_string())]);
+        let mut lex = Lexicon::new();
+        lex.insert("有问题", &["you", "wen", "ti"], 5_000.0, &table);
+        lex.insert("因为他", &["yin", "wei", "ta"], 7_000.0, &table);
+        let mut cfg = EngineConfig::default();
+        cfg.enable_fuzzy = false;
+        let eng = Engine::new(table, lex, Bigram::new(), Learning::new(), cfg);
+        let c = eng.candidates("ywt", 9);
+        let texts: Vec<&str> = c.iter().map(|x| x.text.as_str()).collect();
+        assert!(texts.contains(&"有问题"), "ywt 应命中简拼: {texts:?}");
+        assert!(texts.contains(&"因为他"), "ywt 应命中简拼: {texts:?}");
+        assert_eq!(c[0].text, "因为他", "{texts:?}");
     }
 
     #[test]
