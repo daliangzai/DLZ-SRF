@@ -310,6 +310,20 @@ impl Draft {
     }
 }
 
+/// 离线词库超过这个数量就收进带独立滚动条的小框（每屏 5.5 行）。
+pub const OFFLINE_BOX_THRESHOLD: usize = 10;
+
+/// 离线词库小框里的一本词库。
+#[derive(Clone)]
+pub struct LibraryItem {
+    /// 在 `Runtime::libraries` 里的下标。
+    pub index: usize,
+    pub name: String,
+    pub detail: String,
+    pub enabled: bool,
+    pub updatable: bool,
+}
+
 /// 控件。布局和绘制按这个分支走。
 #[derive(Clone)]
 pub enum Kind {
@@ -354,6 +368,11 @@ pub enum Kind {
         index: usize,
         /// 是否支持手动更新（目前只有 rime-ice）。
         updatable: bool,
+    },
+    /// 离线词库小框：词库较多时收进一个固定高度、带独立滚动条的小框里，
+    /// 每屏露出 5 行半，避免把整页越拉越长。
+    LibraryBox {
+        items: Vec<LibraryItem>,
     },
     Path {
         text: String,
@@ -1266,7 +1285,8 @@ pub fn panes_with_draft(s: &Settings, rt: &Runtime, draft: Option<&Draft>) -> Ve
                         },
                     ],
                 },
-                library_group(rt),
+                online_library_group(rt),
+                offline_library_group(rt),
                 sync_group(s, rt),
                 Group {
                     title: "搜狗词库".into(),
@@ -1781,10 +1801,10 @@ fn phrase_group(rt: &Runtime, draft: Option<&Draft>) -> Group {
     }
 }
 
-/// 「词库与同步」页的「已接入词库」组：rime-ice 接入入口 + 每本已导入词库一行。
-fn library_group(rt: &Runtime) -> Group {
+/// 「词库与同步」页的联网词库组（目前只有雾凇拼音 rime-ice）：接入入口或更新/删除行。
+fn online_library_group(rt: &Runtime) -> Group {
     let mut rows = Vec::new();
-    let has_rime = rt.libraries.iter().any(|m| m.kind == "rime-ice");
+    let has_rime = rt.libraries.iter().any(|m| m.updatable());
     if !has_rime {
         rows.push(Row {
             id: None,
@@ -1802,39 +1822,91 @@ fn library_group(rt: &Runtime) -> Group {
         });
     }
     for (index, lib) in rt.libraries.iter().enumerate() {
-        rows.push(Row {
-            id: None,
-            gate: None,
-            title: lib.name.clone(),
-            desc: lib.detail(),
-            kind: Kind::Library {
-                index,
-                updatable: lib.updatable(),
-            },
-            enabled: true,
-            value: Value::Bool(lib.enabled),
-            gate_value: Value::None,
-        });
+        if !lib.updatable() {
+            continue;
+        }
+        rows.push(library_row(index, lib));
     }
-    if rt.libraries.is_empty() {
+    Group {
+        title: "在线词库".into(),
+        note: "已接入词库 · 联网下载与更新，当前为雾凇拼音（rime-ice）".into(),
+        rows,
+    }
+}
+
+/// 「词库与同步」页的离线词库组：本地导入的词库（.scel / 文本 / KVD），
+/// 超过 [`OFFLINE_BOX_THRESHOLD`] 本时收进带独立滚动条的小框。
+fn offline_library_group(rt: &Runtime) -> Group {
+    let entries: Vec<(usize, &srf_engine::libraries::LibraryMeta)> = rt
+        .libraries
+        .iter()
+        .enumerate()
+        .filter(|(_, lib)| !lib.updatable())
+        .collect();
+    let mut rows = Vec::new();
+    if entries.is_empty() {
         rows.push(Row {
             id: None,
             gate: None,
             title: String::new(),
             desc: String::new(),
             kind: Kind::Note {
-                text: "还没有导入词库。点上方「选择文件…」导入单个词库，点「选择文件夹…」批量导入文件夹里的词库，或接入雾凇拼音词库；每本词库都能单独启用、禁用、导出和删除。"
+                text: "还没有离线词库。点上方「导入第三方词库」的「选择文件…」导入单个词库，或「选择文件夹…」批量导入文件夹里的 .scel / .txt / .dict / .kvd；每本词库都能单独启用、禁用、导出和删除。"
                     .into(),
             },
             enabled: true,
             value: Value::None,
             gate_value: Value::None,
         });
+    } else if entries.len() > OFFLINE_BOX_THRESHOLD {
+        let items = entries
+            .iter()
+            .map(|(index, lib)| LibraryItem {
+                index: *index,
+                name: lib.name.clone(),
+                detail: lib.detail(),
+                enabled: lib.enabled,
+                updatable: lib.updatable(),
+            })
+            .collect();
+        rows.push(Row {
+            id: None,
+            gate: None,
+            title: String::new(),
+            desc: String::new(),
+            kind: Kind::LibraryBox { items },
+            enabled: true,
+            value: Value::None,
+            gate_value: Value::None,
+        });
+    } else {
+        for (index, lib) in &entries {
+            rows.push(library_row(*index, lib));
+        }
     }
     Group {
-        title: "已接入词库".into(),
-        note: "独立存放于用户词库目录的 dicts\\ 下".into(),
+        title: "离线词库".into(),
+        note: format!(
+            "已接入词库 · 本地导入，共 {} 本，独立存放于用户词库目录的 dicts\\ 下",
+            entries.len()
+        ),
         rows,
+    }
+}
+
+fn library_row(index: usize, lib: &srf_engine::libraries::LibraryMeta) -> Row {
+    Row {
+        id: None,
+        gate: None,
+        title: lib.name.clone(),
+        desc: lib.detail(),
+        kind: Kind::Library {
+            index,
+            updatable: lib.updatable(),
+        },
+        enabled: true,
+        value: Value::Bool(lib.enabled),
+        gate_value: Value::None,
     }
 }
 
@@ -2082,40 +2154,79 @@ mod tests {
             ..Default::default()
         };
         let pane = &panes(&s, &rt)[2];
-        let group = pane
+        let online = pane
             .groups
             .iter()
-            .find(|g| g.title == "已接入词库")
-            .expect("词库页应有已接入词库组");
-        assert_eq!(group.rows.len(), 1);
+            .find(|g| g.title == "在线词库")
+            .expect("词库页应在线词库组");
+        assert_eq!(online.rows.len(), 1);
         assert!(matches!(
-            group.rows[0].kind,
+            online.rows[0].kind,
             Kind::Library {
                 index: 0,
                 updatable: true
             }
         ));
-        assert_eq!(group.rows[0].value, Value::Bool(true));
+        assert_eq!(online.rows[0].value, Value::Bool(true));
+        let offline = pane
+            .groups
+            .iter()
+            .find(|g| g.title == "离线词库")
+            .expect("词库页应有离线词库组");
+        assert!(matches!(offline.rows[0].kind, Kind::Note { .. }));
 
-        // 没有任何词库时：既有 rime-ice 接入入口，也有空状态说明
+        // 没有任何词库时：在线组给 rime-ice 接入入口，离线组给空状态说明
         let rt = Runtime {
             libraries: Vec::new(),
             ..Default::default()
         };
         let pane = &panes(&s, &rt)[2];
-        let group = pane
-            .groups
-            .iter()
-            .find(|g| g.title == "已接入词库")
-            .unwrap();
+        let online = pane.groups.iter().find(|g| g.title == "在线词库").unwrap();
         assert!(matches!(
-            group.rows[0].kind,
+            online.rows[0].kind,
             Kind::Button {
                 action: Action::UpdateRimeIce,
                 ..
             }
         ));
-        assert!(matches!(group.rows[1].kind, Kind::Note { .. }));
+        let offline = pane.groups.iter().find(|g| g.title == "离线词库").unwrap();
+        assert!(matches!(offline.rows[0].kind, Kind::Note { .. }));
+
+        // 离线词库不超过 10 本时逐行列出，超过 10 本收进独立滚动小框
+        let make = |n: usize| Runtime {
+            libraries: (0..n)
+                .map(|i| srf_engine::libraries::LibraryMeta {
+                    id: format!("lib-{i}"),
+                    name: format!("离线词库 {i}"),
+                    kind: "text".into(),
+                    entries: 10 + i,
+                    enabled: true,
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let pane = &panes(&s, &make(OFFLINE_BOX_THRESHOLD))[2];
+        let offline = pane.groups.iter().find(|g| g.title == "离线词库").unwrap();
+        assert_eq!(offline.rows.len(), OFFLINE_BOX_THRESHOLD);
+        assert!(
+            offline
+                .rows
+                .iter()
+                .all(|r| matches!(r.kind, Kind::Library { .. }))
+        );
+        let pane = &panes(&s, &make(OFFLINE_BOX_THRESHOLD + 1))[2];
+        let offline = pane.groups.iter().find(|g| g.title == "离线词库").unwrap();
+        assert_eq!(offline.rows.len(), 1);
+        match &offline.rows[0].kind {
+            Kind::LibraryBox { items } => {
+                assert_eq!(items.len(), OFFLINE_BOX_THRESHOLD + 1);
+                assert_eq!(items[0].index, 0);
+                assert_eq!(items[3].index, 3);
+                assert!(items[0].enabled);
+            }
+            _ => panic!("超过阈值后离线词库应使用 LibraryBox"),
+        }
     }
 
     #[test]

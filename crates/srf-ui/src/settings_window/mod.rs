@@ -19,6 +19,7 @@ pub mod theme;
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::Instant;
 
 use srf_config::{Hotkey, Modifiers, Settings, Vk};
@@ -63,6 +64,11 @@ const WINDOW_W: f32 = 1120.0;
 const WINDOW_H: f32 = 768.0;
 /// 提示条计时器。
 const TIMER_TOAST: usize = 1;
+/// 后台词库/同步任务的状态轮询计时器（每 80 ms 收一次进度与结果）。
+///
+/// 后台线程不直接碰窗口也不 `PostMessage`：窗口随时可能被销毁，轮询只发生在
+/// 窗口自己的消息循环里，收消息的通道随 `WindowState` 一起释放。
+const TIMER_JOB: usize = 2;
 
 /// 自检消息：`wparam` = `Id` 的序号，`lparam` = 新值（布尔取 0/1，整数直接用）。
 ///
@@ -134,6 +140,44 @@ pub enum TextField {
     Draft(spec::DraftField),
 }
 
+/// 后台任务的最终结果。所有耗时步骤（下载、转换、解析、同步）都在工作线程里跑，
+/// 主线程只在完成后做提示、刷新列表和让引擎重载。
+enum JobOutcome {
+    RimeIce {
+        result: std::result::Result<
+            (
+                srf_engine::libraries::LibraryMeta,
+                srf_engine::import::ImportStats,
+            ),
+            String,
+        >,
+        restarted: bool,
+    },
+    ImportDict {
+        path: PathBuf,
+        result: std::result::Result<srf_engine::libraries::LibraryMeta, String>,
+        restarted: bool,
+    },
+    ImportFolder {
+        folder: String,
+        result: std::result::Result<srf_engine::libraries::BatchImport, String>,
+        restarted: bool,
+    },
+    Sync(std::result::Result<srf_sync::Report, srf_sync::SyncError>),
+    Crashed,
+}
+
+enum JobMsg {
+    Progress(String),
+    Done(JobOutcome),
+}
+
+/// 正在跑的后台任务：最新的进度文字 + 收结果的通道。
+pub struct Job {
+    pub status: String,
+    rx: Receiver<JobMsg>,
+}
+
 /// 窗口的全部可变状态。窗口过程里拿到指针后直接改，绘制时整份读。
 pub struct WindowState {
     pub hwnd: HWND,
@@ -150,11 +194,17 @@ pub struct WindowState {
     pub query: String,
     pub search_focus: bool,
     pub scroll: i32,
+    /// 离线词库小框自己的滚动偏移（与整页滚动独立）。
+    pub lib_scroll: i32,
+    /// 是否正在拖动离线词库小框的滚动条。
+    pub lib_drag: bool,
     pub dark: bool,
     pub hover: Option<paint::Hit>,
     /// 正在录制热键的字段，以及它是不是全局热键。
     pub recording: Option<(Id, bool)>,
     pub toast: Option<(String, Instant)>,
+    /// 后台任务（词库更新/导入、同步）。有值时界面底部显示它的最新进度。
+    pub job: Option<Job>,
     /// 鼠标所在的行的 top，绘制 hover 背景用。`i32::MIN` 表示不在任何行上。
     pub cursor_row: AtomicI32,
     /// 正在拖动的滑块。
@@ -342,10 +392,13 @@ pub fn show() -> Result<()> {
             query: String::new(),
             search_focus: false,
             scroll: 0,
+            lib_scroll: 0,
+            lib_drag: false,
             dark: false,
             hover: None,
             recording: None,
             toast: None,
+            job: None,
             cursor_row: AtomicI32::new(i32::MIN),
             dragging: None,
             select: None,
@@ -455,6 +508,8 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                         let _ = KillTimer(Some(hwnd), TIMER_TOAST);
                         let _ = InvalidateRect(Some(hwnd), None, false);
                     }
+                } else if wparam.0 == TIMER_JOB {
+                    poll_job(hwnd);
                 }
                 LRESULT(0)
             }
@@ -547,6 +602,16 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                     let _ = InvalidateRect(Some(hwnd), None, false);
                     return LRESULT(0);
                 }
+                if st.lib_drag {
+                    if let Some(b) = layout.lib_box.as_ref() {
+                        let next = lib_scroll_for_y(b, pt.y);
+                        if next != st.lib_scroll {
+                            st.lib_scroll = next;
+                            let _ = InvalidateRect(Some(hwnd), None, false);
+                        }
+                    }
+                    return LRESULT(0);
+                }
                 let hover = layout.hit(pt);
                 let row = layout.row_top_at(pt).unwrap_or(i32::MIN);
                 let row_changed = st.cursor_row.swap(row, Ordering::Relaxed) != row;
@@ -566,7 +631,9 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
             }
             WM_LBUTTONUP => {
                 if let Some(st) = state_of(hwnd) {
-                    if st.dragging.take().is_some() {
+                    let was_dragging = st.dragging.take().is_some();
+                    if was_dragging || st.lib_drag {
+                        st.lib_drag = false;
                         let _ = InvalidateRect(Some(hwnd), None, false);
                     }
                 }
@@ -599,6 +666,25 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                         let _ = InvalidateRect(Some(hwnd), None, false);
                     }
                     return LRESULT(0);
+                }
+                // 离线词库小框：滚轮在框上时滚的是小框自己，不带动整页
+                if let Some(b) = layout.lib_box.as_ref() {
+                    let mut sp = POINT {
+                        x: x_of(lparam),
+                        y: y_of(lparam),
+                    };
+                    let _ = ScreenToClient(hwnd, &mut sp);
+                    let r = b.rect;
+                    if sp.x >= r.left && sp.x < r.right && sp.y >= r.top && sp.y < r.bottom {
+                        let lines = delta / 120 * 3;
+                        let row_h = b.row_h.max(1);
+                        let next = (st.lib_scroll - lines * row_h).clamp(0, b.max_scroll);
+                        if next != st.lib_scroll {
+                            st.lib_scroll = next;
+                            let _ = InvalidateRect(Some(hwnd), None, false);
+                        }
+                        return LRESULT(0);
+                    }
                 }
                 let step = px(72.0, st.scale);
                 let next = (st.scroll - delta * step / 120).clamp(0, layout.max_scroll);
@@ -715,6 +801,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                     if wparam.0 < paint::NAV_TITLES.len() {
                         st.pane = wparam.0;
                         st.scroll = 0;
+                        st.lib_scroll = 0;
                         st.query.clear();
                         st.select = None;
                         let _ = InvalidateRect(Some(hwnd), None, false);
@@ -841,6 +928,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                     drop(Box::from_raw(ptr));
                 }
                 let _ = KillTimer(Some(hwnd), TIMER_TOAST);
+                let _ = KillTimer(Some(hwnd), TIMER_JOB);
                 PostQuitMessage(0);
                 LRESULT(0)
             }
@@ -851,11 +939,25 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
 
 // ---------------------------------------------------------------- 交互
 
+/// 离线词库小框滚动条：按鼠标纵坐标算滚动偏移（让滑块中心跟着光标）。
+fn lib_scroll_for_y(b: &paint::LibBoxLayout, y: i32) -> i32 {
+    if b.max_scroll <= 0 {
+        return 0;
+    }
+    let track_h = (b.scrollbar.bottom - b.scrollbar.top).max(1);
+    let thumb_h = (b.thumb.bottom - b.thumb.top).max(0);
+    let travel = (track_h - thumb_h).max(1);
+    let pos = (y - b.scrollbar.top) as f32 - thumb_h as f32 * 0.5;
+    let frac = (pos / travel as f32).clamp(0.0, 1.0);
+    (frac * b.max_scroll as f32).round() as i32
+}
+
 unsafe fn on_click(hwnd: HWND, pt: POINT) {
     unsafe {
         let Some(st) = state_of(hwnd) else {
             return;
         };
+        st.lib_drag = false;
         let layout = paint::Layout::build(st);
         let hit = layout.hit(pt);
         // 下拉展开时先判它：点列表外就是收起，不把这一下也算成点到了别的东西。
@@ -909,6 +1011,7 @@ unsafe fn on_click(hwnd: HWND, pt: POINT) {
                 if st.pane != index {
                     st.pane = index;
                     st.scroll = 0;
+                    st.lib_scroll = 0;
                     st.query.clear();
                     st.chip_edit = None;
                 }
@@ -1000,6 +1103,15 @@ unsafe fn on_click(hwnd: HWND, pt: POINT) {
             paint::Hit::LibUpdate(index) => update_library(hwnd, st, index),
             paint::Hit::LibExport(index) => export_library(st, index),
             paint::Hit::LibRemove(index) => remove_library(st, index),
+            paint::Hit::LibBoxScrollbar => {
+                if let Some(b) = layout.lib_box.as_ref() {
+                    st.lib_drag = true;
+                    let next = lib_scroll_for_y(b, pt.y);
+                    if next != st.lib_scroll {
+                        st.lib_scroll = next;
+                    }
+                }
+            }
             paint::Hit::Action(action) => run_action(st, action),
             paint::Hit::Save => save(hwnd, st),
             paint::Hit::Cancel => {
@@ -1669,9 +1781,12 @@ fn consume_pending_token(st: &mut WindowState) -> std::result::Result<(), String
     Ok(())
 }
 
-/// 设置窗「立即同步」：先保存当前表单与令牌，再跑一次同步；拉取到变化时
-/// 重读配置文件并让引擎退出重载。
+/// 设置窗「立即同步」：先保存当前表单与令牌，再在后台跑一次同步；拉取到变化时
+/// 重读配置文件并让引擎退出重载。整个网络往返在工作线程里跑，界面保持能响应。
 fn sync_now(hwnd: HWND, st: &mut WindowState) {
+    if !ensure_idle(st) {
+        return;
+    }
     st.text_edit = None;
     commit_chip(st, true);
     st.settings.sanitize();
@@ -1697,43 +1812,21 @@ fn sync_now(hwnd: HWND, st: &mut WindowState) {
     }
     st.saved = st.settings.clone();
     let provider_name = st.settings.sync.provider.label();
-    st.toast(format!("正在同步 {provider_name} 仓库…"));
-    unsafe {
-        let _ = InvalidateRect(Some(hwnd), None, false);
-        let _ = windows::Win32::Graphics::Gdi::UpdateWindow(hwnd);
-    }
-    // 先停引擎并等它退出（退出前会保存学习记录与统计），再同步，
-    // 这样合并后的文件不会被旧引擎退出时盖回去；下一次打字 TIP 会拉起新引擎。
-    let _stopped = srf_ipc::shm::request_shutdown_and_wait(std::time::Duration::from_secs(8));
-    match srf_sync::sync(&st.path, &st.runtime.user_dir, &st.settings.sync) {
-        Ok(report) => {
-            if report.config_changed
-                && let Ok(loaded) = Settings::load_or_create(&st.path)
-            {
-                st.settings = loaded;
-                st.settings.sanitize();
-                st.saved = st.settings.clone();
-                st.recompute_dark();
-                st.sync_ui_font();
-            }
-            refresh_runtime(st);
-            let note = if report.notes.is_empty() {
-                String::new()
-            } else {
-                format!("；{}", report.notes.join("；"))
-            };
-            let reload = if report.config_changed || report.user_data_changed {
-                "（下一次打字自动用新数据重新加载引擎）"
-            } else {
-                ""
-            };
-            st.toast(format!("同步完成：{}{}{reload}", report.summary(), note));
-        }
-        Err(err) => st.toast(format!("同步失败：{err}")),
-    }
-    unsafe {
-        let _ = InvalidateRect(Some(hwnd), None, false);
-    }
+    let path = st.path.clone();
+    let user_dir = st.runtime.user_dir.clone();
+    let sync_cfg = st.settings.sync.clone();
+    start_job(
+        hwnd,
+        st,
+        format!("正在同步 {provider_name} 仓库…"),
+        move |_tx| {
+            // 先停引擎并等它退出（退出前会保存学习记录与统计），再同步，
+            // 这样合并后的文件不会被旧引擎退出时盖回去；下一次打字 TIP 会拉起新引擎。
+            let _stopped =
+                srf_ipc::shm::request_shutdown_and_wait(std::time::Duration::from_secs(8));
+            JobOutcome::Sync(srf_sync::sync(&path, &user_dir, &sync_cfg))
+        },
+    );
 }
 
 fn sync_logout(st: &mut WindowState) {
@@ -1763,106 +1856,67 @@ fn refresh_runtime(st: &mut WindowState) {
 /// 解析和落盘都在引擎库里（CLI 的 `srf dict import-scel` 走同一份代码），
 /// 这里只负责选文件、报告结果。
 fn import_dict(hwnd: HWND, st: &mut WindowState) {
+    if !ensure_idle(st) {
+        return;
+    }
     let Some(path) = pick_dict_file(hwnd) else {
         return;
     };
-    let table = srf_engine::syllable::SyllableTable::with_correction(
-        &st.settings.engine.fuzzy_pairs(),
-        &st.settings.engine.correction_pairs(),
-    );
-    match srf_engine::libraries::import_file(
-        &st.runtime.user_dir,
-        &table,
-        std::path::Path::new(&path),
-    ) {
-        Ok((meta, report)) => {
-            if meta.enabled {
-                srf_ipc::shm::request_shutdown();
-            }
-            st.toast(format!(
-                "{}：保存为词库「{}」{} 条{}；{}",
-                std::path::Path::new(&path)
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or("词库"),
-                meta.name,
-                meta.entries,
-                if meta.enabled {
-                    "并已启用"
-                } else {
-                    "（当前禁用）"
-                },
-                if meta.enabled {
-                    "引擎重启后生效"
-                } else {
-                    "可在列表里启用"
-                }
-            ));
-            let _ = report;
-            refresh_runtime(st);
+    let path = PathBuf::from(path);
+    let table = table_for(&st.settings);
+    let user_dir = st.runtime.user_dir.clone();
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("词库")
+        .to_string();
+    start_job(hwnd, st, format!("正在导入 {name}…"), move |_tx| {
+        let result = srf_engine::libraries::import_file(&user_dir, &table, &path)
+            .map(|(meta, _report)| meta);
+        let restarted =
+            result.as_ref().is_ok_and(|m| m.enabled) && srf_ipc::shm::request_shutdown();
+        JobOutcome::ImportDict {
+            path,
+            result,
+            restarted,
         }
-        Err(err) => st.toast(err),
-    }
+    });
 }
 
 /// 选文件夹 → 递归收集词库文件逐个导入 → 让引擎退出重读。
 ///
 /// 单个文件失败不影响其余文件；结果用一条提示汇总，失败详情写进日志。
 fn import_dict_folder(hwnd: HWND, st: &mut WindowState) {
+    if !ensure_idle(st) {
+        return;
+    }
     let Some(dir) = pick_folder(hwnd, "选择要批量导入的词库文件夹") else {
         return;
     };
-    let table = srf_engine::syllable::SyllableTable::with_correction(
-        &st.settings.engine.fuzzy_pairs(),
-        &st.settings.engine.correction_pairs(),
+    let table = table_for(&st.settings);
+    let user_dir = st.runtime.user_dir.clone();
+    let folder = dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("文件夹")
+        .to_string();
+    start_job(
+        hwnd,
+        st,
+        format!("正在批量导入「{folder}」…"),
+        move |_tx| {
+            let result = srf_engine::libraries::import_folder(&user_dir, &table, &dir);
+            let restarted = result
+                .as_ref()
+                .is_ok_and(|b| b.imported.iter().any(|m| m.enabled))
+                && srf_ipc::shm::request_shutdown();
+            JobOutcome::ImportFolder {
+                folder,
+                result,
+                restarted,
+            }
+        },
     );
-    match srf_engine::libraries::import_folder(&st.runtime.user_dir, &table, &dir) {
-        Ok(batch) => {
-            let folder = dir.file_name().and_then(|n| n.to_str()).unwrap_or("文件夹");
-            if batch.imported.is_empty() {
-                let reason = batch
-                    .failed
-                    .first()
-                    .map(|(_, e)| e.as_str())
-                    .unwrap_or("没有可导入的词库");
-                st.toast(format!(
-                    "「{folder}」里 {} 个文件都没导入成功：{reason}",
-                    batch.failed.len()
-                ));
-                return;
-            }
-            let enabled = batch.imported.iter().any(|m| m.enabled);
-            if enabled {
-                srf_ipc::shm::request_shutdown();
-            }
-            let failed = if batch.failed.is_empty() {
-                String::new()
-            } else {
-                let (path, err) = &batch.failed[0];
-                let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("文件");
-                let reason: String = err.chars().take(36).collect();
-                format!("，{} 个文件失败（{name}：{reason}）", batch.failed.len())
-            };
-            let names: Vec<&str> = batch.imported.iter().map(|m| m.name.as_str()).collect();
-            let names = if names.len() <= 3 {
-                names.join("、")
-            } else {
-                format!("{} 等", names[..3].join("、"))
-            };
-            st.toast(format!(
-                "从「{folder}」导入 {} 本词库（{names}），共 {} 条{failed}；{}",
-                batch.imported.len(),
-                batch.total_entries,
-                if enabled {
-                    "引擎重启后生效"
-                } else {
-                    "可在列表里启用"
-                }
-            ));
-            refresh_runtime(st);
-        }
-        Err(err) => st.toast(err),
-    }
 }
 
 fn library_at(st: &WindowState, index: usize) -> Option<srf_engine::libraries::LibraryMeta> {
@@ -1870,6 +1924,9 @@ fn library_at(st: &WindowState, index: usize) -> Option<srf_engine::libraries::L
 }
 
 fn toggle_library(st: &mut WindowState, index: usize) {
+    if !ensure_idle(st) {
+        return;
+    }
     let Some(lib) = library_at(st, index) else {
         return;
     };
@@ -1897,6 +1954,9 @@ fn toggle_library(st: &mut WindowState, index: usize) {
 }
 
 fn remove_library(st: &mut WindowState, index: usize) {
+    if !ensure_idle(st) {
+        return;
+    }
     let Some(lib) = library_at(st, index) else {
         return;
     };
@@ -1934,6 +1994,9 @@ fn remove_library(st: &mut WindowState, index: usize) {
 }
 
 fn export_library(st: &mut WindowState, index: usize) {
+    if !ensure_idle(st) {
+        return;
+    }
     let Some(lib) = library_at(st, index) else {
         return;
     };
@@ -1959,38 +2022,250 @@ fn table_for(s: &Settings) -> srf_engine::syllable::SyllableTable {
     )
 }
 
-fn update_rime_ice(hwnd: HWND, st: &mut WindowState) {
-    let table = table_for(&st.settings);
-    st.toast("正在从 GitHub 更新雾凇拼音词库…");
+/// 开一个后台任务。同一时间只允许一个：词库读写、同步之间不能互相踩文件。
+fn start_job(
+    hwnd: HWND,
+    st: &mut WindowState,
+    status: impl Into<String>,
+    run: impl FnOnce(mpsc::Sender<JobMsg>) -> JobOutcome + Send + 'static,
+) {
+    if !ensure_idle(st) {
+        return;
+    }
+    let (tx, rx) = mpsc::channel();
+    st.job = Some(Job {
+        status: status.into(),
+        rx,
+    });
+    st.toast = None;
     unsafe {
+        let _ = SetTimer(Some(hwnd), TIMER_JOB, 80, None);
         let _ = InvalidateRect(Some(hwnd), None, false);
-        let _ = windows::Win32::Graphics::Gdi::UpdateWindow(hwnd);
     }
-    let result = srf_engine::rime_ice::update_remote(
-        &st.runtime.user_dir,
-        &table,
-        Some("main"),
-        None,
-        &mut |_| {},
-    );
-    match result {
-        Ok((meta, _stats)) => {
-            let restarted = srf_ipc::shm::request_shutdown();
-            let short: String = meta.commit.chars().take(8).collect();
-            st.toast(format!(
-                "雾凇拼音已更新：{} 条（{}），{}",
-                meta.entries,
-                short,
-                if restarted {
-                    "引擎正在重启"
-                } else {
-                    "下一次按键生效"
-                }
-            ));
-            refresh_runtime(st);
+    let worker_tx = tx;
+    let spawned = std::thread::Builder::new()
+        .name("srf-settings-job".into())
+        .spawn(move || {
+            let outcome = run(worker_tx.clone());
+            let _ = worker_tx.send(JobMsg::Done(outcome));
+        });
+    if let Err(err) = spawned {
+        st.job = None;
+        unsafe {
+            let _ = KillTimer(Some(hwnd), TIMER_JOB);
+            let _ = InvalidateRect(Some(hwnd), None, false);
         }
-        Err(err) => st.toast(format!("更新雾凇拼音失败：{err}")),
+        st.toast(format!("启动后台任务失败：{err}"));
     }
+}
+
+/// 有任务在跑时挡住会改词库/配置的操作，并把原因提示给用户。
+fn ensure_idle(st: &mut WindowState) -> bool {
+    if st.job.is_some() {
+        st.toast("后台任务还在进行，请等它完成");
+        return false;
+    }
+    true
+}
+
+/// 窗口计时器轮询后台任务：收进度更新底部状态条，收到结果就回到主线程收尾。
+unsafe fn poll_job(hwnd: HWND) {
+    unsafe {
+        let Some(st) = state_of(hwnd) else {
+            return;
+        };
+        let mut done: Option<JobOutcome> = None;
+        let mut changed = false;
+        let mut finished = false;
+        if let Some(job) = st.job.as_mut() {
+            loop {
+                match job.rx.try_recv() {
+                    Ok(JobMsg::Progress(text)) => {
+                        job.status = text;
+                        changed = true;
+                    }
+                    Ok(JobMsg::Done(outcome)) => {
+                        done = Some(outcome);
+                        finished = true;
+                        break;
+                    }
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => {
+                        done = Some(JobOutcome::Crashed);
+                        finished = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if finished {
+            st.job = None;
+            let _ = KillTimer(Some(hwnd), TIMER_JOB);
+            if let Some(outcome) = done {
+                finish_job(st, outcome);
+            }
+            changed = true;
+        }
+        if changed {
+            let _ = InvalidateRect(Some(hwnd), None, false);
+        }
+    }
+}
+
+/// 后台任务完成后的界面收尾：提示结果、刷新词库清单。后台线程在成功时已经
+/// 通知引擎退出重载，所以这里不用再等或阻塞。
+fn finish_job(st: &mut WindowState, outcome: JobOutcome) {
+    match outcome {
+        JobOutcome::RimeIce { result, restarted } => match result {
+            Ok((meta, _stats)) => {
+                let short: String = meta.commit.chars().take(8).collect();
+                st.toast(format!(
+                    "雾凇拼音已更新：{} 条（{}），{}",
+                    meta.entries,
+                    short,
+                    if restarted {
+                        "引擎正在重启"
+                    } else {
+                        "下一次按键生效"
+                    }
+                ));
+                refresh_runtime(st);
+            }
+            Err(err) => st.toast(format!("更新雾凇拼音失败：{err}")),
+        },
+        JobOutcome::ImportDict {
+            path,
+            result,
+            restarted,
+        } => match result {
+            Ok(meta) => {
+                st.toast(format!(
+                    "{}：保存为词库「{}」{} 条{}；{}",
+                    path.file_name().and_then(|n| n.to_str()).unwrap_or("词库"),
+                    meta.name,
+                    meta.entries,
+                    if meta.enabled {
+                        "并已启用"
+                    } else {
+                        "（当前禁用）"
+                    },
+                    if meta.enabled && restarted {
+                        "引擎重启后生效"
+                    } else if meta.enabled {
+                        "下一次按键生效"
+                    } else {
+                        "可在列表里启用"
+                    }
+                ));
+                refresh_runtime(st);
+            }
+            Err(err) => st.toast(err),
+        },
+        JobOutcome::ImportFolder {
+            folder,
+            result,
+            restarted,
+        } => match result {
+            Ok(batch) => {
+                if batch.imported.is_empty() {
+                    let reason = batch
+                        .failed
+                        .first()
+                        .map(|(_, e)| e.as_str())
+                        .unwrap_or("没有可导入的词库");
+                    st.toast(format!(
+                        "「{folder}」里 {} 个文件都没导入成功：{reason}",
+                        batch.failed.len()
+                    ));
+                    return;
+                }
+                let enabled = batch.imported.iter().any(|m| m.enabled);
+                let failed = if batch.failed.is_empty() {
+                    String::new()
+                } else {
+                    let (path, err) = &batch.failed[0];
+                    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("文件");
+                    let reason: String = err.chars().take(36).collect();
+                    format!("，{} 个文件失败（{name}：{reason}）", batch.failed.len())
+                };
+                let names: Vec<&str> = batch.imported.iter().map(|m| m.name.as_str()).collect();
+                let names = if names.len() <= 3 {
+                    names.join("、")
+                } else {
+                    format!("{} 等", names[..3].join("、"))
+                };
+                st.toast(format!(
+                    "从「{folder}」导入 {} 本词库（{names}），共 {} 条{failed}；{}",
+                    batch.imported.len(),
+                    batch.total_entries,
+                    if enabled && restarted {
+                        "引擎重启后生效"
+                    } else if enabled {
+                        "下一次按键生效"
+                    } else {
+                        "可在列表里启用"
+                    }
+                ));
+                refresh_runtime(st);
+            }
+            Err(err) => st.toast(err),
+        },
+        JobOutcome::Sync(result) => match result {
+            Ok(report) => {
+                if report.config_changed
+                    && let Ok(loaded) = Settings::load_or_create(&st.path)
+                {
+                    st.settings = loaded;
+                    st.settings.sanitize();
+                    st.saved = st.settings.clone();
+                    st.recompute_dark();
+                    st.sync_ui_font();
+                }
+                refresh_runtime(st);
+                let note = if report.notes.is_empty() {
+                    String::new()
+                } else {
+                    format!("；{}", report.notes.join("；"))
+                };
+                let reload = if report.config_changed || report.user_data_changed {
+                    "（下一次打字自动用新数据重新加载引擎）"
+                } else {
+                    ""
+                };
+                st.toast(format!("同步完成：{}{}{reload}", report.summary(), note));
+            }
+            Err(err) => st.toast(format!("同步失败：{err}")),
+        },
+        JobOutcome::Crashed => st.toast("后台任务意外退出，请重试"),
+    }
+}
+
+fn update_rime_ice(hwnd: HWND, st: &mut WindowState) {
+    if !ensure_idle(st) {
+        return;
+    }
+    let table = table_for(&st.settings);
+    let user_dir = st.runtime.user_dir.clone();
+    start_job(
+        hwnd,
+        st,
+        "正在从 GitHub 更新雾凇拼音词库…",
+        move |tx| {
+            let result = srf_engine::rime_ice::update_remote(
+                &user_dir,
+                &table,
+                Some("main"),
+                None,
+                &mut |msg| {
+                    let _ = tx.send(JobMsg::Progress(format!("雾凇拼音：{msg}")));
+                },
+            );
+            // 更新成功后立刻通知旧引擎退出：不管设置窗是否还开着，下一次按键都会
+            // 用新词库重新拉起引擎。
+            let restarted = result.is_ok() && srf_ipc::shm::request_shutdown();
+            JobOutcome::RimeIce { result, restarted }
+        },
+    );
 }
 
 fn update_library(hwnd: HWND, st: &mut WindowState, index: usize) {
@@ -2288,6 +2563,13 @@ unsafe fn request_close(hwnd: HWND) {
         let Some(st) = state_of(hwnd) else {
             return;
         };
+        // 进程一退出后台线程就会被系统杀掉：更新写到一半的词库即使有原子替换兜底，
+        // 同步也可能留下只合并了一半的文件，所以任务跑完前不让关窗。
+        if st.job.is_some() {
+            st.toast("后台任务还在进行，完成后再关闭设置");
+            let _ = InvalidateRect(Some(hwnd), None, false);
+            return;
+        }
         let dirty = spec::dirty_count(&st.settings, &st.saved);
         if dirty > 0 {
             let text: Vec<u16> = format!("有 {dirty} 项更改还没保存，确定放弃？")

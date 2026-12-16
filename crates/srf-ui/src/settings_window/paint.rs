@@ -79,6 +79,8 @@ pub enum Hit {
     LibUpdate(usize),
     LibExport(usize),
     LibRemove(usize),
+    /// 离线词库小框自己的滚动条。
+    LibBoxScrollbar,
     /// 日期 / 农历插件列表：启用开关、编辑、删除。
     PluginToggle(usize),
     PluginEdit(usize),
@@ -146,10 +148,36 @@ pub enum Block {
     },
     Card(RECT),
     Row(RowBox),
+    /// 离线词库小框：固定高度、内部独立滚动。
+    LibraryBox(LibraryBoxBlock),
     Empty {
         rect: RECT,
         term: String,
     },
+}
+
+/// 离线词库小框：小框卡片 + 视口 + 可见行 + 自己的滚动条。
+pub struct LibraryBoxBlock {
+    /// 小框本身（就是这张卡片的圆角矩形）。
+    pub card: RECT,
+    /// 行的裁剪视口（高度 = 5.5 行）。
+    pub viewport: RECT,
+    /// 已按滚动偏移摆好位置的词库行（只含可见或部分可见的）。
+    pub rows: Vec<RowBox>,
+    /// 滚动条轨道与滑块；内容放得下时为 `None`。
+    pub scrollbar: Option<(RECT, RECT)>,
+}
+
+/// 小框滚动条 / 滚轮用的几何。
+#[derive(Clone)]
+pub struct LibBoxLayout {
+    pub rect: RECT,
+    pub scrollbar: RECT,
+    pub thumb: RECT,
+    pub max_scroll: i32,
+    pub row_h: i32,
+    /// 当前生效的滚动偏移（已夹到合法范围）。
+    pub scroll: i32,
 }
 
 pub struct Layout {
@@ -167,6 +195,8 @@ pub struct Layout {
     pub dead: Vec<Hit>,
     /// 展开中的下拉浮层，没有展开就是 `None`。
     pub select: Option<SelectPanel>,
+    /// 离线词库小框的几何，没有小框时为 `None`。
+    pub lib_box: Option<LibBoxLayout>,
 }
 
 fn px(v: f32, scale: f32) -> i32 {
@@ -176,6 +206,19 @@ fn px(v: f32, scale: f32) -> i32 {
 fn contains(r: &RECT, p: POINT) -> bool {
     p.x >= r.left && p.x < r.right && p.y >= r.top && p.y < r.bottom
 }
+
+/// 两个矩形的交集；没有重叠时返回空矩形。
+fn intersect_rect(a: RECT, b: RECT) -> RECT {
+    RECT {
+        left: a.left.max(b.left),
+        top: a.top.max(b.top),
+        right: a.right.min(b.right),
+        bottom: a.bottom.min(b.bottom),
+    }
+}
+
+/// 离线词库小框一屏露出多少行（5 行完整 + 半行提示还能往下滚）。
+const LIB_BOX_VISIBLE_ROWS: f32 = 5.5;
 
 impl Layout {
     /// 按当前状态算整套矩形。鼠标事件、绘制、`WM_NCHITTEST` 都调它。
@@ -293,6 +336,7 @@ impl Layout {
         let mut max_scroll = 0;
         let mut scrollbar = RECT::default();
         let mut scroll_thumb = RECT::default();
+        let mut lib_box: Option<LibBoxLayout> = None;
 
         if let Some(fonts) = st.fonts.as_ref() {
             let pal = st.palette();
@@ -334,14 +378,44 @@ impl Layout {
                         let hits: Vec<Row> = group
                             .rows
                             .iter()
-                            .filter(|r| {
-                                let hay = format!(
-                                    "{} {} {} {}",
-                                    r.title, r.desc, group.title, pane.title
-                                );
-                                hay.to_lowercase().contains(&query)
+                            .flat_map(|r| match &r.kind {
+                                // 搜索时把离线词库小框里的每一本摊平成普通行，
+                                // 只留下命中的那几本。
+                                Kind::LibraryBox { items } => items
+                                    .iter()
+                                    .filter(|it| {
+                                        let hay = format!(
+                                            "{} {} {} {}",
+                                            it.name, it.detail, group.title, pane.title
+                                        );
+                                        hay.to_lowercase().contains(&query)
+                                    })
+                                    .map(|it| Row {
+                                        id: None,
+                                        gate: None,
+                                        title: it.name.clone(),
+                                        desc: it.detail.clone(),
+                                        kind: Kind::Library {
+                                            index: it.index,
+                                            updatable: it.updatable,
+                                        },
+                                        enabled: true,
+                                        value: Value::Bool(it.enabled),
+                                        gate_value: Value::None,
+                                    })
+                                    .collect(),
+                                _ => {
+                                    let hay = format!(
+                                        "{} {} {} {}",
+                                        r.title, r.desc, group.title, pane.title
+                                    );
+                                    if hay.to_lowercase().contains(&query) {
+                                        vec![r.clone()]
+                                    } else {
+                                        Vec::new()
+                                    }
+                                }
                             })
-                            .cloned()
                             .collect();
                         if !hits.is_empty() {
                             groups.push(spec::Group {
@@ -412,6 +486,123 @@ impl Layout {
                             y += p(19.0) + p(9.0);
                         }
                         let card_top = y;
+                        // 离线词库小框：单独一张固定高度的卡片，内部自带滚动条，
+                        // 不走下面「多行合并成一张卡片」的路径。
+                        if let [row] = group.rows.as_slice()
+                            && let Kind::LibraryBox { items } = &row.kind
+                        {
+                            let row_h = p(64.0).max(1);
+                            let viewport_h = (row_h as f32 * LIB_BOX_VISIBLE_ROWS).round() as i32;
+                            let total_h = items.len() as i32 * row_h;
+                            let max = (total_h - viewport_h).max(0);
+                            let scroll = st.lib_scroll.clamp(0, max);
+                            let card = RECT {
+                                left: card_left,
+                                top: card_top,
+                                right: card_left + card_w,
+                                bottom: card_top + viewport_h,
+                            };
+                            let viewport = card;
+                            let mut boxed = Vec::new();
+                            let first = (scroll / row_h) as usize;
+                            let offset = scroll % row_h;
+                            for (i, item) in items.iter().enumerate().skip(first) {
+                                let row_y = card_top + (i - first) as i32 * row_h - offset;
+                                if row_y >= card_top + viewport_h {
+                                    break;
+                                }
+                                if row_y + row_h <= card_top {
+                                    continue;
+                                }
+                                let row = Row {
+                                    id: None,
+                                    gate: None,
+                                    title: item.name.clone(),
+                                    desc: item.detail.clone(),
+                                    kind: Kind::Library {
+                                        index: item.index,
+                                        updatable: item.updatable,
+                                    },
+                                    enabled: true,
+                                    value: Value::Bool(item.enabled),
+                                    gate_value: Value::None,
+                                };
+                                let (height, ctl, parts_row, _dead) =
+                                    measure_row(st, hdc, fonts, &row, card_left, card_w, row_y);
+                                let rect = RECT {
+                                    left: card_left,
+                                    top: row_y,
+                                    right: card_left + card_w,
+                                    bottom: row_y + height,
+                                };
+                                for (hit, r) in &parts_row {
+                                    let c = intersect_rect(*r, viewport);
+                                    if c.right > c.left && c.bottom > c.top {
+                                        parts.push((*hit, c));
+                                    }
+                                }
+                                // 记录未裁剪的行矩形：hover 判定用实际行顶，部分露出的行也能高亮
+                                rows_rects.push(rect);
+                                boxed.push(RowBox {
+                                    row,
+                                    rect,
+                                    card,
+                                    ctl,
+                                    changed: false,
+                                    parts: parts_row,
+                                    last: i + 1 == items.len(),
+                                });
+                            }
+                            let mut box_scrollbar = None;
+                            let mut track_rect = RECT::default();
+                            let mut thumb_rect = RECT::default();
+                            if max > 0 {
+                                let track = RECT {
+                                    left: card.right - p(13.0),
+                                    top: card.top + p(6.0),
+                                    right: card.right - p(5.0),
+                                    bottom: card.bottom - p(6.0),
+                                };
+                                let track_h = (track.bottom - track.top).max(1);
+                                let thumb_h = ((viewport_h as f32 / total_h.max(1) as f32)
+                                    * track_h as f32)
+                                    .round()
+                                    .max(p(28.0) as f32)
+                                    .min(track_h as f32)
+                                    as i32;
+                                let travel = (track_h - thumb_h).max(1);
+                                let offset = (scroll as f32 / max as f32 * travel as f32) as i32;
+                                let thumb = RECT {
+                                    left: track.left,
+                                    top: track.top + offset,
+                                    right: track.right,
+                                    bottom: track.top + offset + thumb_h,
+                                };
+                                parts.push((Hit::LibBoxScrollbar, track));
+                                box_scrollbar = Some((track, thumb));
+                                track_rect = track;
+                                thumb_rect = thumb;
+                            }
+                            blocks.push(Block::Card(card));
+                            blocks.push(Block::LibraryBox(LibraryBoxBlock {
+                                card,
+                                viewport,
+                                rows: boxed,
+                                scrollbar: box_scrollbar,
+                            }));
+                            if lib_box.is_none() {
+                                lib_box = Some(LibBoxLayout {
+                                    rect: card,
+                                    scrollbar: track_rect,
+                                    thumb: thumb_rect,
+                                    max_scroll: max,
+                                    row_h,
+                                    scroll,
+                                });
+                            }
+                            y += viewport_h + p(24.0);
+                            continue;
+                        }
                         let mut row_boxes = Vec::new();
                         let count = group.rows.len();
                         for (index, row) in group.rows.iter().enumerate() {
@@ -535,6 +726,7 @@ impl Layout {
             blocks,
             dead: dead_hits,
             select,
+            lib_box,
         }
     }
 
@@ -1081,6 +1273,10 @@ fn measure_row(
                 right: row_right,
                 bottom: top + height,
             };
+        }
+        Kind::LibraryBox { .. } => {
+            // 小框本身由 Layout 单独展开成多行，这里只用于让穷举匹配完整。
+            height = p(64.0);
         }
         Kind::Path { buttons, .. } => {
             height = header + p(42.0);
@@ -1911,6 +2107,7 @@ unsafe fn draw_content(pt: &Painter, st: &WindowState, l: &Layout) {
                     pt.panel(card, pt.p(9.0), pal.card, pal.card_border);
                 }
                 Block::Row(row) => draw_row(pt, st, row),
+                Block::LibraryBox(bx) => draw_library_box(pt, st, bx),
                 Block::Empty { rect, term } => {
                     let cx = (rect.left + rect.right) / 2;
                     let cy = rect.top + pt.p(54.0);
@@ -1948,6 +2145,30 @@ unsafe fn draw_content(pt: &Painter, st: &WindowState, l: &Layout) {
             }
         }
         let _ = RestoreDC(pt.hdc, saved);
+    }
+}
+
+/// 离线词库小框：卡片 + 固定高度的裁剪视口 + 独立滚动条。
+unsafe fn draw_library_box(pt: &Painter, st: &WindowState, bx: &LibraryBoxBlock) {
+    let pal = pt.pal;
+    unsafe {
+        pt.panel(&bx.card, pt.p(9.0), pal.card, pal.card_border);
+        let saved = pt.clip_card(&bx.card, pt.p(9.0));
+        let _ = IntersectClipRect(
+            pt.hdc,
+            bx.viewport.left,
+            bx.viewport.top,
+            bx.viewport.right,
+            bx.viewport.bottom,
+        );
+        for row in &bx.rows {
+            draw_row(pt, st, row);
+        }
+        let _ = RestoreDC(pt.hdc, saved);
+        if let Some((track, thumb)) = &bx.scrollbar {
+            pt.round(track, pt.p(3.0), pal.txt3.mix(pal.card, 0.14));
+            pt.round(thumb, pt.p(3.0), pal.txt3.mix(pal.card, 0.5));
+        }
     }
 }
 
@@ -2392,6 +2613,7 @@ unsafe fn draw_control(pt: &Painter, st: &WindowState, row: &RowBox) {
                 pt.text_in(label, &rect, pt.f.button, pal.txt1, 0, Align::Center);
             }
         },
+        Kind::LibraryBox { .. } => {}
         Kind::Library { index, updatable } => unsafe {
             if let Some(rect) = row
                 .parts
@@ -3285,7 +3507,13 @@ unsafe fn draw_footer(pt: &Painter, st: &WindowState, l: &Layout) {
 }
 
 unsafe fn draw_toast(pt: &Painter, st: &WindowState, l: &Layout) {
-    let Some((text, _)) = &st.toast else {
+    // 后台任务进行中一直显示最新进度；有短暂提示（比如「请等它完成」）时
+    // 先把提示显示完，计时器清掉后再回到进度文字。
+    let text = if let Some((text, _)) = &st.toast {
+        text.as_str()
+    } else if let Some(job) = &st.job {
+        job.status.as_str()
+    } else {
         return;
     };
     let tw = unsafe { pt.text_width(text, pt.f.body) };
@@ -3369,10 +3597,13 @@ mod tests {
             query: String::new(),
             search_focus: false,
             scroll: 0,
+            lib_scroll: 0,
+            lib_drag: false,
             dark: false,
             hover: None,
             recording: None,
             toast: None,
+            job: None,
             cursor_row: std::sync::atomic::AtomicI32::new(i32::MIN),
             dragging: None,
             select: None,
@@ -3380,6 +3611,68 @@ mod tests {
             text_edit: None,
             draft: None,
             ui_family,
+        }
+    }
+
+    #[test]
+    fn offline_library_box_shows_five_and_a_half_rows_and_scrolls() {
+        let mut st = state(1.0);
+        st.pane = 2;
+        st.runtime = spec::Runtime {
+            libraries: (0..12)
+                .map(|i| srf_engine::libraries::LibraryMeta {
+                    id: format!("lib-{i}"),
+                    name: format!("离线词库 {i}"),
+                    kind: "text".into(),
+                    entries: 10 + i,
+                    enabled: true,
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let l = Layout::build_for(&st, canvas(1120.0, 768.0, 1.0));
+        let bx = l.lib_box.as_ref().expect("超过 10 本离线词库应生成小框");
+        assert_eq!(bx.row_h, 64);
+        let viewport_h = (64.0 * LIB_BOX_VISIBLE_ROWS) as i32;
+        assert_eq!(bx.rect.bottom - bx.rect.top, viewport_h);
+        assert_eq!(bx.max_scroll, 12 * 64 - viewport_h);
+        assert!(bx.scrollbar.bottom > bx.scrollbar.top);
+        let block = l
+            .blocks
+            .iter()
+            .find_map(|b| match b {
+                Block::LibraryBox(inner) => Some(inner),
+                _ => None,
+            })
+            .expect("应有离线词库小框块");
+        assert_eq!(block.rows.len(), 6, "一屏 5 行完整 + 1 行半截");
+        assert_eq!(block.rows[0].row.title, "离线词库 0");
+        assert_eq!(block.rows[5].rect.bottom, bx.rect.top + viewport_h + 32);
+
+        // 滚到底：最后一行完整露出，最前面的行被裁掉
+        st.lib_scroll = l.lib_box.as_ref().unwrap().max_scroll;
+        let l = Layout::build_for(&st, canvas(1120.0, 768.0, 1.0));
+        let block = l
+            .blocks
+            .iter()
+            .find_map(|b| match b {
+                Block::LibraryBox(inner) => Some(inner),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(block.rows.first().unwrap().row.title, "离线词库 6");
+        assert_eq!(block.rows.last().unwrap().row.title, "离线词库 11");
+        // 命中区按视口裁剪：半截行里露出视口外的部分点不到
+        let toggles: Vec<&RECT> = l
+            .parts
+            .iter()
+            .filter(|(h, _)| matches!(h, Hit::LibToggle(_)))
+            .map(|(_, r)| r)
+            .collect();
+        assert_eq!(toggles.len(), 6);
+        for r in toggles {
+            assert!(r.top >= block.viewport.top && r.bottom <= block.viewport.bottom);
         }
     }
 

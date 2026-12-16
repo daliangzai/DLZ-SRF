@@ -97,19 +97,25 @@ pub fn update_from_dir(
 }
 
 /// 跑一次 `curl.exe`，成功时把响应写到 `out`（给 `None` 时收集 stdout）。
+///
+/// 下载文件时除了总时限，还设了低速中断：连接建立后如果对端不吐数据（镜像被墙、
+/// 半开连接、限速到几字节每秒），20 秒内低于 1 KB/s 就主动断开换下一个镜像，
+/// 不会让一次更新干等五分钟。
 fn curl(args: &[String], out: Option<&Path>) -> Result<String, String> {
     let mut cmd = Command::new("curl.exe");
     cmd.arg("-fsSL")
         .arg("--retry")
-        .arg("2")
+        .arg("1")
         .arg("--connect-timeout")
         .arg("8");
     cmd.arg("-H").arg("User-Agent: DLZ-SRF");
     if let Some(path) = out {
         cmd.arg("-o").arg(path);
-        cmd.arg("--max-time").arg("300");
+        cmd.arg("--max-time").arg("180");
+        cmd.arg("--speed-limit").arg("1024");
+        cmd.arg("--speed-time").arg("20");
     } else {
-        cmd.arg("--max-time").arg("20");
+        cmd.arg("--max-time").arg("12");
     }
     for a in args {
         cmd.arg(a);
@@ -126,6 +132,58 @@ fn curl(args: &[String], out: Option<&Path>) -> Result<String, String> {
         ));
     }
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+/// 粗查一个文件是不是像样的 Rime 词典：非空、不是 HTML/JSON 错误页、不是二进制。
+///
+/// 镜像被劫持或返回网关错误页时 HTTP 状态仍可能是 200，只看文件大小会把它当
+/// 词库吞下去，转换后要么一个词都没有，要么悄悄少一大截词。
+fn looks_like_dict(path: &Path) -> bool {
+    use std::io::Read;
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if meta.len() <= 1024 {
+        return false;
+    }
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut head = [0u8; 2048];
+    let Ok(n) = file.read(&mut head) else {
+        return false;
+    };
+    let head = &head[..n];
+    if head.contains(&0) {
+        return false;
+    }
+    let text = String::from_utf8_lossy(head);
+    let trimmed = text.trim_start_matches('\u{feff}').trim_start();
+    if trimmed.starts_with('<') || trimmed.starts_with('{') {
+        return false;
+    }
+    text.contains('\t') || text.contains("---")
+}
+
+/// 替换目标文件；被杀毒/索引器/读旧词库的引擎短暂占用时重试几次。
+fn replace_with_retry(tmp: &Path, dest: &Path) -> Result<(), String> {
+    let mut last = None;
+    for attempt in 0..6u64 {
+        match std::fs::rename(tmp, dest) {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                last = Some(e);
+                if attempt < 5 {
+                    std::thread::sleep(std::time::Duration::from_millis(50 * (attempt + 1)));
+                }
+            }
+        }
+    }
+    Err(format!(
+        "写入 {} 失败：{}",
+        dest.display(),
+        last.map(|e| e.to_string()).unwrap_or_default()
+    ))
 }
 
 /// 从 GitHub API 响应里取第一个 `"sha": "<40 hex>"`。
@@ -181,6 +239,9 @@ fn safe_cache_name(label: &str) -> String {
 }
 
 /// 下载五份词典到缓存目录。`force` 为真时忽略已有缓存。
+///
+/// 一旦某个镜像下载成功，后面的文件优先走同一个镜像；一个镜像失败后自然顺延到
+/// 下一个，避免每个文件都在慢/坏的镜像上重复等超时。
 pub fn download_sources(
     label: &str,
     cache_dir: &Path,
@@ -190,14 +251,16 @@ pub fn download_sources(
     let dir = cache_dir.join(safe_cache_name(label));
     std::fs::create_dir_all(&dir)
         .map_err(|e| format!("创建缓存目录 {} 失败：{e}", dir.display()))?;
+    let mut preferred = 0usize;
     for name in SOURCE_FILES {
         let dest = dir.join(name);
-        if !force && dest.is_file() && std::fs::metadata(&dest).map(|m| m.len()).unwrap_or(0) > 1024
-        {
+        if !force && looks_like_dict(&dest) {
             progress(&format!("{name}：使用缓存"));
             continue;
         }
-        let tmp = dest.with_extension("download");
+        // 临时文件带进程号：两个进程同时更新时不会共用一个下载文件
+        let tmp = dir.join(format!("{name}.{}.download", std::process::id()));
+        let _ = std::fs::remove_file(&tmp);
         let mut last_err = String::new();
         let urls = [
             format!("{FASTLY_BASE}@{label}/cn_dicts/{name}"),
@@ -206,27 +269,38 @@ pub fn download_sources(
             format!("{RAW_BASE}/{label}/cn_dicts/{name}"),
         ];
         let mut ok = false;
-        for (i, url) in urls.iter().enumerate() {
+        for step in 0..urls.len() {
+            let i = (preferred + step) % urls.len();
+            let url = &urls[i];
             progress(&format!(
                 "{name}：下载中{}",
-                if i > 0 { "（备用镜像）" } else { "" }
+                if step > 0 { "（备用镜像）" } else { "" }
             ));
-            match curl(&[url.clone()], Some(&tmp)) {
-                Ok(_)
-                    if tmp.is_file()
-                        && std::fs::metadata(&tmp).map(|m| m.len()).unwrap_or(0) > 1024 =>
-                {
-                    std::fs::rename(&tmp, &dest)
-                        .map_err(|e| format!("写入 {} 失败：{e}", dest.display()))?;
-                    ok = true;
-                    break;
-                }
-                Ok(_) => last_err = "下载内容为空".into(),
-                Err(err) => last_err = err,
-            }
             let _ = std::fs::remove_file(&tmp);
+            match curl(&[url.clone()], Some(&tmp)) {
+                Ok(_) if looks_like_dict(&tmp) => match replace_with_retry(&tmp, &dest) {
+                    Ok(()) => {
+                        ok = true;
+                        preferred = i;
+                        break;
+                    }
+                    Err(err) => {
+                        last_err = err;
+                        let _ = std::fs::remove_file(&tmp);
+                    }
+                },
+                Ok(_) => {
+                    last_err = "下载内容不是有效的词典".into();
+                    let _ = std::fs::remove_file(&tmp);
+                }
+                Err(err) => {
+                    last_err = err;
+                    let _ = std::fs::remove_file(&tmp);
+                }
+            }
         }
         if !ok {
+            let _ = std::fs::remove_file(&tmp);
             return Err(format!("下载 {name} 失败：{last_err}"));
         }
     }
@@ -271,6 +345,7 @@ pub fn update_remote(
     // 未解析到固定 sha 时 main 会移动，必须强制重新下载
     let force = label == "main";
     let dir = download_sources(&label, &cache, force, progress)?;
+    progress("正在转换为词库…");
     update_from_dir(user_dir, table, &dir, &label)
 }
 
@@ -345,6 +420,47 @@ mod tests {
         let (again, _) = update_from_dir(&user, &t, &src, "def456").unwrap();
         assert!(!again.enabled);
         assert_eq!(again.commit, "def456");
+        let dir = libraries::library_dir(&user, RIME_ICE_ID);
+        let leftovers: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "不应残留临时文件：{leftovers:?}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn rejects_error_pages_and_accepts_dict_text() {
+        let root = temp_dir("looks");
+        let html = root.join("err");
+        std::fs::write(
+            &html,
+            format!("<!DOCTYPE html><html>{}</html>", "x".repeat(2048)),
+        )
+        .unwrap();
+        assert!(!looks_like_dict(&html));
+        let json = root.join("api");
+        std::fs::write(
+            &json,
+            format!("{{\"message\":\"rate limit\"}}{}", " ".repeat(2048)),
+        )
+        .unwrap();
+        assert!(!looks_like_dict(&json));
+        let ok = root.join("base.dict.yaml");
+        std::fs::write(
+            &ok,
+            format!(
+                "# header\n---\nname: test\n...\n你好\tni hao\t100\n{}",
+                "x\t1\n".repeat(600)
+            ),
+        )
+        .unwrap();
+        assert!(looks_like_dict(&ok));
+        let tiny = root.join("tiny");
+        std::fs::write(&tiny, "x\ty").unwrap();
+        assert!(!looks_like_dict(&tiny));
         let _ = std::fs::remove_dir_all(&root);
     }
 

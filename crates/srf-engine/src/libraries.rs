@@ -269,15 +269,45 @@ fn fmt_thousands(n: usize) -> String {
 }
 
 fn write_atomic(path: &Path, text: &str) -> Result<(), String> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    // 每次写用独立的临时文件名：设置窗和命令行可能同时导入同一本词库，
+    // 共用固定的 `*.tmp` 会互相覆盖/抢重命名。临时文件先写完再原子替换目标文件。
+    static SEQ: AtomicU64 = AtomicU64::new(0);
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)
             .map_err(|e| format!("创建 {} 失败：{e}", parent.display()))?;
     }
     let mut tmp = path.as_os_str().to_os_string();
-    tmp.push(".tmp");
+    tmp.push(format!(
+        ".{}.{}.tmp",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
     let tmp = PathBuf::from(tmp);
-    std::fs::write(&tmp, text).map_err(|e| format!("写入 {} 失败：{e}", tmp.display()))?;
-    std::fs::rename(&tmp, path).map_err(|e| format!("重命名 {} 失败：{e}", path.display()))
+    if let Err(e) = std::fs::write(&tmp, text) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("写入 {} 失败：{e}", tmp.display()));
+    }
+    // 目标文件偶尔被杀毒/索引器/正在读旧词库的引擎短暂占用，rename 会拒绝访问；
+    // 重试几次通常就能过。最终失败时清掉临时文件，旧词库保持原样可用。
+    let mut last_err = None;
+    for attempt in 0..6u64 {
+        match std::fs::rename(&tmp, path) {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                last_err = Some(e);
+                if attempt < 5 {
+                    std::thread::sleep(std::time::Duration::from_millis(50 * (attempt + 1)));
+                }
+            }
+        }
+    }
+    let _ = std::fs::remove_file(&tmp);
+    Err(format!(
+        "重命名 {} 失败：{}",
+        path.display(),
+        last_err.map(|e| e.to_string()).unwrap_or_default()
+    ))
 }
 
 // ---------------------------------------------------------------- 读写元数据
