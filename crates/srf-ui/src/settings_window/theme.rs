@@ -75,6 +75,14 @@ pub struct Palette {
 }
 
 impl Palette {
+    /// 窗口最外圈那条 1 像素描边。
+    ///
+    /// 取三级文字色往窗口底色里压一些：浅色主题是浅灰线，深色主题是深灰线，
+    /// 两种主题下都比卡片边框深一档，贴着桌面看才分得出窗口边界。
+    pub fn frame(&self) -> Rgb {
+        self.txt3.mix(self.window, 0.45)
+    }
+
     pub fn light() -> Self {
         let canvas = Rgb(249, 249, 249);
         let card = Rgb(255, 255, 255);

@@ -1,13 +1,16 @@
 //! 安装、卸载、状态检查。
 //!
-//! 安装做两件事：把 `srf.exe`、TIP 的 DLL、词库复制到 `%LOCALAPPDATA%\DLZ-SRF`，
-//! 再让 `regsvr32` 调 TIP 的 `DllRegisterServer` 写注册表。后者要管理员权限，
-//! 没提权时用 `runas` 拉起一个提权的 regsvr32，然后轮询注册表确认结果。
+//! 安装做四件事：把 `DLZ-SRF.exe`、TIP 的 DLL、词库复制到安装目录，
+//! 再让 `regsvr32` 调 TIP 的 `DllRegisterServer` 写注册表，然后按用户选择建
+//! 快捷方式、写登录自启。注册要管理员权限，没提权时用 `runas` 拉起一个提权的
+//! regsvr32，然后轮询注册表确认结果。
 //!
 //! 先复制再注册：注册表里记的是安装目录里的 DLL，开发目录随时可以删。
 
 use std::fs;
+use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
@@ -20,6 +23,25 @@ use windows::Win32::System::Registry::{
 use windows::Win32::UI::Shell::{IsUserAnAdmin, ShellExecuteW};
 use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
 use windows::core::{PCWSTR, w};
+
+/// 主程序文件名。
+///
+/// 旧版本叫 `srf.exe`。改名后仍然要能认出旧文件：升级时它可能还被某个旧引擎
+/// 或旧托盘进程占着，删不掉就下次再说。
+pub const EXE_NAME: &str = "DLZ-SRF.exe";
+/// 旧版主程序名，只用于清理。
+const LEGACY_EXE_NAME: &str = "srf.exe";
+/// 安装根目录里可直接双击的启动器。
+pub const LAUNCHER_NAME: &str = "DLZ-SRF.exe";
+/// 安装根目录里的图标，快捷方式用它。
+pub const ICON_NAME: &str = "icon.ico";
+/// 安装根目录里的卸载向导，也是「应用和功能」里的卸载入口。
+pub const UNINSTALLER_NAME: &str = "Uninstall DLZ-SRF.exe";
+/// 「应用和功能」注册表键名，Geek Uninstaller 之类按这个枚举。
+const ARP_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\DLZ-SRF";
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+/// 随 exe 一起发出去的图标文件，安装时写到安装目录。
+const ICON_BYTES: &[u8] = include_bytes!("../../../assets/icon.ico");
 
 /// 安装根目录：默认 `%LOCALAPPDATA%\DLZ-SRF`，安装时可选别的位置（记在指针里）。
 /// 程序、配置、词库、用户数据与日志都相对它派生。
@@ -108,17 +130,52 @@ pub fn stage(dict: &Path, dict_dir: &Path) -> Result<PathBuf> {
         .with_context(|| format!("创建 {}", dir.join("bin").display()))?;
     fs::create_dir_all(dict_dir).with_context(|| format!("创建词库目录 {}", dict_dir.display()))?;
 
-    let dst_exe = dir.join("bin").join("srf.exe");
+    let dst_exe = dir.join("bin").join(EXE_NAME);
     if !same_path(&exe, &dst_exe) {
         // 上一版的引擎/托盘/面板还在跑时会锁住这个文件（os error 32）。
         // 先请它们退出，等映像释放再复制；copy_with_retry 兜住剩下的尾巴。
         stop_running();
         copy_with_retry(&exe, &dst_exe).with_context(|| {
             format!(
-                "复制 srf.exe 到 {} 失败（可能有旧版 srf.exe 仍在运行，例如设置窗口、托盘或命令行 `srf sync`；请先退出后重试）",
+                "复制 {EXE_NAME} 到 {} 失败（可能有旧版 DLZ-SRF 仍在运行，例如设置窗口、托盘或命令行 `DLZ-SRF sync`；请先退出后重试）",
                 dst_exe.display()
             )
         })?;
+        // 旧版的 bin\srf.exe 留着只会让用户和脚本点到旧程序。占着删不掉也无妨，
+        // 下面 find_engine_exe 优先认新名字。
+        let legacy = dir.join("bin").join(LEGACY_EXE_NAME);
+        if legacy != exe {
+            remove_with_retry(&legacy);
+        }
+    }
+
+    // 安装根目录放一份可直接双击的启动器：无参数 = 起引擎 + 托盘。
+    // 快捷方式指向它而不是 bin\ 里的那份，免得用户以为 bin\ 是临时目录。
+    let launcher = dir.join(LAUNCHER_NAME);
+    if !same_path(&exe, &launcher) && !same_path(&dst_exe, &launcher) {
+        match copy_with_retry(&exe, &launcher) {
+            Ok(()) => println!("启动器：{}", launcher.display()),
+            Err(err) => println!(
+                "启动器没有复制成功（{err}），可以直接用 {}",
+                dst_exe.display()
+            ),
+        }
+    }
+    // 图标单独存一份：快捷方式、资源管理器里都能用，改图标不用重新打包。
+    let icon = dir.join(ICON_NAME);
+    if let Err(err) = fs::write(&icon, ICON_BYTES) {
+        println!("图标没有写入成功（{err}）：{}", icon.display());
+    }
+
+    // 卸载向导也放一份到安装根目录：Windows 的「应用和功能」与 Geek Uninstaller
+    // 都按 UninstallString 拉起它，界面和安装向导是同一个。
+    let setup_src = src_dir.join("srf-setup.exe");
+    let uninstaller = dir.join(UNINSTALLER_NAME);
+    if setup_src.is_file() && !same_path(&setup_src, &uninstaller) {
+        match copy_with_retry(&setup_src, &uninstaller) {
+            Ok(()) => println!("卸载向导：{}", uninstaller.display()),
+            Err(err) => println!("卸载向导没有复制成功（{err}），可以重新运行安装包里的卸载页面"),
+        }
     }
 
     let src_dll = src_dir.join("srf_tip.dll");
@@ -176,7 +233,7 @@ pub fn stage(dict: &Path, dict_dir: &Path) -> Result<PathBuf> {
 ///
 /// 模型不进仓库（39 MB，可用 `scripts/fetch-grammar.ps1` 重新拉），所以安装时
 /// 从开发目录找：优先当前工作目录下的 `data/grammars/`，再从可执行文件往上两级找
-/// 仓库根——`cargo run` 和直接跑 `target/release/srf.exe` 两种情况都能覆盖。
+/// 仓库根——`cargo run` 和直接跑 `target/release/DLZ-SRF.exe` 两种情况都能覆盖。
 pub fn grammar_source() -> Option<PathBuf> {
     const NAME: &str = "zh-hans-t-essay-bgw.gram";
     let mut candidates = vec![PathBuf::from("data/grammars").join(NAME)];
@@ -224,9 +281,10 @@ pub fn register(dll: &Path) -> Result<()> {
 
 /// 反注册并删掉安装的文件。配置和用户词库保留。
 pub fn unregister(keep_files: bool) -> Result<()> {
-    // 先让引擎与几个常驻窗口干净退出：它们握着 srf.exe 映像与共享内存，不退出文件删不掉
+    // 先让引擎与几个常驻窗口干净退出：它们握着 DLZ-SRF.exe 映像与共享内存，不退出文件删不掉
     stop_running();
-    remove_autostart();
+    srf_client::autostart::disable();
+    unregister_arp();
     let dll = dll_path();
     if dll.is_file() {
         run_regsvr32(&dll, true)?;
@@ -242,10 +300,18 @@ pub fn unregister(keep_files: bool) -> Result<()> {
         let dir = install_dir();
         let me = std::env::current_exe().ok();
         let mut files = vec![
-            dir.join("bin").join("srf.exe"),
+            dir.join("bin").join(EXE_NAME),
+            dir.join("bin").join(LEGACY_EXE_NAME),
+            dir.join(LAUNCHER_NAME),
+            dir.join(UNINSTALLER_NAME),
+            dir.join(ICON_NAME),
             dir.join("data").join("lexicon.txt"),
             dir.join("data").join("grammar.gram"),
         ];
+        // 快捷方式在安装目录外，单独删
+        for lnk in crate::shortcut::existing() {
+            remove_with_retry(&lnk);
+        }
         // 带指纹的 DLL 可能有多个，全删
         if let Ok(entries) = fs::read_dir(dir.join("bin")) {
             for entry in entries.flatten() {
@@ -271,7 +337,7 @@ pub fn unregister(keep_files: bool) -> Result<()> {
 
 /// 请正在跑的引擎、托盘、面板、设置窗口退出。
 ///
-/// 它们都握着自己那份 `srf.exe` 映像：不退出就没法覆盖安装目录里的 exe。
+/// 它们都握着自己那份 `DLZ-SRF.exe` 映像：不退出就没法覆盖安装目录里的 exe。
 /// 引擎走命名事件（会自己收尾），其余三个走 `WM_CLOSE`。
 pub fn stop_running() {
     srf_ipc::shm::request_shutdown();
@@ -285,14 +351,17 @@ pub fn stop_running() {
     }
 }
 
-/// 安装目录里的 `srf.exe` 是否还被进程占着。能独占打开就说明没人在用。
+/// 安装目录里的主程序是否还被进程占着。能独占打开就说明没人在用。
 fn exe_in_use() -> bool {
-    let path = install_dir().join("bin").join("srf.exe");
-    match fs::OpenOptions::new().read(true).write(true).open(&path) {
-        Ok(_) => false,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
-        Err(_) => true,
-    }
+    let bin = install_dir().join("bin");
+    [EXE_NAME, LEGACY_EXE_NAME].iter().any(|name| {
+        let path = bin.join(name);
+        match fs::OpenOptions::new().read(true).write(true).open(&path) {
+            Ok(_) => false,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+            Err(_) => true,
+        }
+    })
 }
 
 /// 复制文件，目标被占用时重试几秒（进程退出与释放映像之间有一点延迟）。
@@ -354,33 +423,162 @@ pub fn status() -> Result<()> {
     }
     match srf_ipc::shm::Channel::connect() {
         Ok(_) => println!("引擎进程：在运行"),
-        Err(_) => println!("引擎进程：未启动（切到输入法后会自动拉起）"),
+        Err(_) => println!("引擎进程：未启动（切到输入法或双击启动器会自动拉起）"),
     }
     // 托盘自己拿着单实例锁：能拿到说明没在跑，放开即可
     match srf_ipc::shm::InstanceGuard::try_acquire_named("tray") {
         Some(guard) => {
             drop(guard);
-            println!("托盘    ：未运行（跑 `srf tray`，或切到输入法后自动拉起）");
+            println!("托盘    ：未运行（跑 `DLZ-SRF tray`，或切到输入法后自动拉起）");
         }
         None => println!("托盘    ：在运行（右键「设置」）"),
     }
+    println!(
+        "开机自启：{}",
+        if srf_client::autostart::is_enabled() {
+            "已开启（登录时拉起引擎、托盘与面板）"
+        } else {
+            "未开启（设置 → 常规 → 开机自动启动）"
+        }
+    );
+    let launcher = dir.join(LAUNCHER_NAME);
+    println!(
+        "启动器  ：{}",
+        if launcher.is_file() {
+            launcher.display().to_string()
+        } else {
+            "未安装（双击 bin 里的程序）".to_string()
+        }
+    );
+    let uninstaller = dir.join(UNINSTALLER_NAME);
+    println!(
+        "卸载向导：{}",
+        if uninstaller.is_file() {
+            uninstaller.display().to_string()
+        } else {
+            "未安装（在安装包向导里切到「卸载」）".to_string()
+        }
+    );
     Ok(())
 }
 
-/// 撤掉 `HKCU\...\Run` 里的三条常驻命令。
+/// 按当前配置写登录自启。安装/修复完成时调用。
 ///
-/// 卸载后这三条还指着已经删掉的 exe，下次登录会静默失败——用户只会看到
-/// 「登录时报个错」或者「什么都没发生」，很难联想到输入法。
-fn remove_autostart() {
-    use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    const RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
-    for name in ["DLZ-SRF", "DLZ-SRF-Panel", "DLZ-SRF-Tray"] {
-        let _ = std::process::Command::new("reg")
-            .args(["delete", RUN_KEY, "/v", name, "/f"])
-            .creation_flags(CREATE_NO_WINDOW)
-            .status();
+/// 引擎那条最要紧：没有它，登录后直到某个程序真正激活输入法之前都没有引擎，
+/// 语言栏看得见却打不了字。
+pub fn apply_autostart(settings: &Settings) {
+    if settings.app.autostart {
+        let exe = install_dir().join("bin").join(EXE_NAME);
+        if !srf_client::autostart::enable(
+            &exe,
+            settings.hotkeys.paste_panel_enabled,
+            settings.app.tray_icon,
+        ) {
+            eprintln!("写登录自启失败（不影响本次使用，设置里重新打开即可）");
+        }
+    } else {
+        srf_client::autostart::disable();
     }
+}
+
+/// 按用户选择建桌面 / 开始菜单快捷方式。返回实际创建的路径，便于日志。
+pub fn apply_shortcuts(root: &Path, desktop: bool, start_menu: bool) -> Vec<PathBuf> {
+    let target = root.join(LAUNCHER_NAME);
+    let icon = root.join(ICON_NAME);
+    if !target.is_file() {
+        return Vec::new();
+    }
+    let mut made = Vec::new();
+    if desktop {
+        match crate::shortcut::create_desktop(&target, root, &icon) {
+            Some(Ok(path)) => made.push(path),
+            Some(Err(err)) => eprintln!("桌面快捷方式没有建成：{err}"),
+            None => eprintln!("找不到桌面目录，跳过桌面快捷方式"),
+        }
+    }
+    if start_menu {
+        match crate::shortcut::create_start_menu(&target, root, &icon) {
+            Some(Ok(path)) => made.push(path),
+            Some(Err(err)) => eprintln!("开始菜单快捷方式没有建成：{err}"),
+            None => eprintln!("找不到开始菜单目录，跳过快捷方式"),
+        }
+    }
+    made
+}
+
+/// 在「应用和功能」里登记这个程序。
+///
+/// Windows 设置 → 应用，以及 Geek Uninstaller 这类工具，都按
+/// `HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\<键>` 枚举：
+/// `DisplayName` 决定看不看得见，`UninstallString` 决定点卸载时跑什么。
+/// 这里只写当前用户的键，和程序装在 `%LOCALAPPDATA%` 下保持一致，不需要管理员。
+pub fn register_arp(root: &Path) {
+    let icon = root.join(ICON_NAME);
+    let uninstaller = root.join(UNINSTALLER_NAME);
+    reg_add("DisplayName", "REG_SZ", "DLZ-SRF 中文输入法");
+    reg_add("DisplayVersion", "REG_SZ", env!("CARGO_PKG_VERSION"));
+    reg_add("Publisher", "REG_SZ", "DLZ-SRF");
+    reg_add("DisplayIcon", "REG_SZ", &icon.display().to_string());
+    reg_add("InstallLocation", "REG_SZ", &root.display().to_string());
+    reg_add(
+        "UninstallString",
+        "REG_SZ",
+        &format!("\"{}\" --uninstall", uninstaller.display()),
+    );
+    reg_add(
+        "QuietUninstallString",
+        "REG_SZ",
+        &format!("\"{}\" --silent --uninstall", uninstaller.display()),
+    );
+    // 没有 MSI 的 Modify/Repair 页面，交给系统别显示这两个按钮
+    reg_add("NoModify", "REG_DWORD", "1");
+    reg_add("NoRepair", "REG_DWORD", "1");
+    reg_add("EstimatedSize", "REG_DWORD", &dir_size_kb(root).to_string());
+    reg_add("InstallDate", "REG_SZ", &today_ymd());
+    println!("已登记到「应用和功能」：DLZ-SRF 中文输入法");
+}
+
+/// 卸载时删掉「应用和功能」里的条目。
+pub fn unregister_arp() {
+    let _ = Command::new("reg")
+        .args(["delete", ARP_KEY, "/f"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .status();
+}
+
+fn reg_add(name: &str, kind: &str, value: &str) {
+    let _ = Command::new("reg")
+        .args(["add", ARP_KEY, "/v", name, "/t", kind, "/d"])
+        .arg(value)
+        .arg("/f")
+        .creation_flags(CREATE_NO_WINDOW)
+        .status();
+}
+
+/// 安装目录总大小（KB），写给「应用和功能」的「大小」列。
+fn dir_size_kb(root: &Path) -> u64 {
+    fn walk(dir: &Path, total: &mut u64) {
+        let Ok(entries) = fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let Ok(meta) = entry.metadata() else { continue };
+            if meta.is_dir() {
+                walk(&entry.path(), total);
+            } else {
+                *total += meta.len();
+            }
+        }
+    }
+    let mut bytes = 0u64;
+    walk(root, &mut bytes);
+    bytes / 1024
+}
+
+/// 安装日期，`YYYYMMDD`，这是注册表里 `InstallDate` 的约定格式。
+fn today_ymd() -> String {
+    let t = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
+    format!("{:04}{:02}{:02}", t.wYear, t.wMonth, t.wDay)
 }
 
 /// 写回「当前用户启用了这个输入法」。
@@ -558,5 +756,44 @@ fn registered_path() -> Option<String> {
         let n = (len as usize / 2).min(buf.len());
         let text = String::from_utf16_lossy(&buf[..n]);
         Some(text.trim_end_matches('\0').to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 测试结束一定把 ARP 键删掉，断言失败也一样。
+    struct ArpGuard;
+    impl Drop for ArpGuard {
+        fn drop(&mut self) {
+            unregister_arp();
+        }
+    }
+
+    #[test]
+    fn arp_entry_has_display_name_and_uninstall_command() {
+        let _guard = ArpGuard;
+        let root = std::env::temp_dir().join("dlz-srf-arp-test");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join(ICON_NAME), b"x").unwrap();
+        std::fs::write(root.join(UNINSTALLER_NAME), b"x").unwrap();
+        register_arp(&root);
+
+        let out = Command::new("reg")
+            .args(["query", ARP_KEY, "/v", "UninstallString"])
+            .output()
+            .expect("运行 reg query");
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success(), "查不到 UninstallString：{text}");
+        assert!(text.contains("Uninstall DLZ-SRF.exe"), "{text}");
+        assert!(text.contains("--uninstall"), "{text}");
+    }
+
+    #[test]
+    fn install_date_is_eight_digits() {
+        let d = today_ymd();
+        assert_eq!(d.len(), 8, "{d}");
+        assert!(d.chars().all(|c| c.is_ascii_digit()), "{d}");
     }
 }

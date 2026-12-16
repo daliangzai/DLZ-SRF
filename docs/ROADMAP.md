@@ -24,7 +24,7 @@
 | 候选窗背景模糊（抓屏 + 三遍盒式模糊，跟着不透明度走）| `srf-ui/src/backdrop.rs`，设置界面「背景模糊」「模糊半径」|
 | 候选横排 / 竖排（竖排一行一词，点整行都选中）| `srf-ui/src/candidate_window.rs` `layout()`，`examples/candidates.rs` 可单独预览 |
 | 中英混输开关（关掉后候选里不再附原样英文）| `srf-engine` `candidates()`，设置界面「中英混输」|
-| 时间感知排序（早上先出「早上」，深夜先出「晚安」）| `srf-engine` `TimeSlot`/`time_bonus()`，`srf-cli` 每轮按时钟刷新；`srf type --hour N` 可对照 |
+| 时间感知排序（早上先出「早上」，深夜先出「晚安」）| `srf-engine` `TimeSlot`/`time_bonus()`，`srf-cli` 每轮按时钟刷新；`DLZ-SRF type --hour N` 可对照 |
 | 自造词（打全拼选了词库外的新词，下次它就成了候选）| `srf-engine` `learn_phrase()`/`canonical_syllables()`、`Learning` 的 `u` 行、`srf-ipc` `Op::LearnPhrase` |
 | 输入统计（每日字数、上屏次数、打字速度）| `crates/srf-stats`，`srf-cli` `serve` 收 `Op::Stats`，`srf stats` 查看 |
 | 粘贴板输入面板（全局热键，游戏用）| `srf-ui/src/panel.rs`、`panel_host.rs` |

@@ -9,11 +9,11 @@ $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [Text.Encoding]::UTF8
 
 $root = Split-Path -Parent $PSScriptRoot
-$exe = Join-Path $root 'target\release-tip\srf.exe'
+$exe = Join-Path $root 'target\release-tip\DLZ-SRF.exe'
 if (-not (Test-Path $exe)) {
-    $exe = Join-Path $root 'target\debug\srf.exe'
+    $exe = Join-Path $root 'target\debug\DLZ-SRF.exe'
 }
-if (-not (Test-Path $exe)) { throw '找不到 srf.exe，先构建一次。' }
+if (-not (Test-Path $exe)) { throw '找不到 DLZ-SRF.exe，先构建一次。' }
 
 $isAdmin = ([Security.Principal.WindowsPrincipal] [Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole(
     [Security.Principal.WindowsBuiltInRole]::Administrator)

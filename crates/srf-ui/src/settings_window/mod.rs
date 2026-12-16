@@ -331,13 +331,16 @@ pub fn open() {
     srf_client::spawn_detached(&srf_exe(), "settings");
 }
 
-/// `srf.exe` 的位置：安装目录优先，开发时退回当前进程。
+/// 主程序的位置：安装目录优先，开发时退回当前进程。
 fn srf_exe() -> PathBuf {
-    let installed = Settings::root_dir().join("bin").join("srf.exe");
-    if installed.is_file() {
-        return installed;
+    let bin = Settings::root_dir().join("bin");
+    for name in ["DLZ-SRF.exe", "srf.exe"] {
+        let installed = bin.join(name);
+        if installed.is_file() {
+            return installed;
+        }
     }
-    std::env::current_exe().unwrap_or_else(|_| PathBuf::from("srf.exe"))
+    std::env::current_exe().unwrap_or_else(|_| PathBuf::from("DLZ-SRF.exe"))
 }
 
 /// 打开设置窗口并阻塞到关闭。由 `srf settings` 调用。
@@ -2631,73 +2634,26 @@ fn save(hwnd: HWND, st: &mut WindowState) {
     }
 }
 
-/// 开机自启：在 `HKCU\...\Run` 里放常驻命令（引擎、面板、托盘）。
+/// 开机自启：写 `HKCU\...\Run` 里的常驻命令（引擎、面板、托盘）。
 ///
 /// 只写 HKCU，不需要管理员。引擎常驻（`--idle-exit 0`）意味着开机后第一次切到
-/// 输入法就能立刻出候选，不必等那 1 秒的词库加载。用 `reg.exe` 而不是 Registry
-/// API，是因为这里一年执行两次，省下几十行 unsafe 更划算。
+/// 输入法就能立刻出候选，不必等那 1 秒的词库加载；更重要的是，登录后引擎就已经
+/// 在跑了，不会出现「语言栏看得见、按键全落进应用」的空窗期。
 fn apply_autostart(on: bool, panel: bool, tray: bool) {
-    use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    const RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
+    let exe = srf_exe();
     if !on {
-        for name in ["DLZ-SRF", "DLZ-SRF-Panel", "DLZ-SRF-Tray"] {
-            let _ = std::process::Command::new("reg")
-                .args(["delete", RUN_KEY, "/v", name, "/f"])
-                .creation_flags(CREATE_NO_WINDOW)
-                .status();
-        }
+        srf_client::autostart::disable();
         return;
     }
-    let exe = srf_exe();
-    // 不写死 --dict：引擎启动时自己读配置里的主词库目录，改了位置无需重写自启项
-    let value = format!("\"{}\" serve --idle-exit 0", exe.display());
-    let _ = std::process::Command::new("reg")
-        .args(["add", RUN_KEY, "/v", "DLZ-SRF", "/t", "REG_SZ", "/d"])
-        .arg(&value)
-        .arg("/f")
-        .creation_flags(CREATE_NO_WINDOW)
-        .status();
-
-    // 粘贴板面板是另一个进程：全局热键只能有一个主人，不能跟着某个宿主进程生死
+    srf_client::autostart::enable(&exe, panel, tray);
+    // 面板是独立进程：全局热键只能有一个主人，不能跟着某个宿主进程生死
     if panel {
-        let panel_value = format!("\"{}\" panel", exe.display());
-        let _ = std::process::Command::new("reg")
-            .args(["add", RUN_KEY, "/v", "DLZ-SRF-Panel", "/t", "REG_SZ", "/d"])
-            .arg(&panel_value)
-            .arg("/f")
-            .creation_flags(CREATE_NO_WINDOW)
-            .status();
-        let _ = std::process::Command::new(&exe)
-            .arg("panel")
-            .creation_flags(CREATE_NO_WINDOW)
-            .spawn();
-    } else {
-        let _ = std::process::Command::new("reg")
-            .args(["delete", RUN_KEY, "/v", "DLZ-SRF-Panel", "/f"])
-            .creation_flags(CREATE_NO_WINDOW)
-            .status();
+        srf_client::spawn_detached(&exe, "panel");
     }
-
-    // 托盘：跟着「显示托盘图标」走。关掉图标时连自启项一起删，
+    // 托盘跟着「显示托盘图标」走。关掉图标时自启项也一并删掉，
     // 否则下次登录又冒出来，等于没关。
     if tray {
-        let tray_value = format!("\"{}\" tray", exe.display());
-        let _ = std::process::Command::new("reg")
-            .args(["add", RUN_KEY, "/v", "DLZ-SRF-Tray", "/t", "REG_SZ", "/d"])
-            .arg(&tray_value)
-            .arg("/f")
-            .creation_flags(CREATE_NO_WINDOW)
-            .status();
-        let _ = std::process::Command::new(&exe)
-            .arg("tray")
-            .creation_flags(CREATE_NO_WINDOW)
-            .spawn();
-    } else {
-        let _ = std::process::Command::new("reg")
-            .args(["delete", RUN_KEY, "/v", "DLZ-SRF-Tray", "/f"])
-            .creation_flags(CREATE_NO_WINDOW)
-            .status();
+        srf_client::spawn_detached(&exe, "tray");
     }
 }
 
@@ -2742,7 +2698,10 @@ unsafe fn style_caption(hwnd: HWND, dark: bool) {
         };
         let bgr = pal.window.colorref().0 as i32;
         set(CAPTION_COLOR, &bgr);
-        set(BORDER_COLOR, &bgr);
+        // 边框单独取一档更深的灰：窗口四周有 1 像素描边，贴着白色文档
+        // 或桌面时才看得出窗口边界（Win10 会忽略这个属性，用系统边框）。
+        let frame = pal.frame().colorref().0 as i32;
+        set(BORDER_COLOR, &frame);
         set(TEXT_COLOR, &(pal.txt1.colorref().0 as i32));
     }
 }

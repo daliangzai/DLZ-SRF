@@ -10,6 +10,8 @@
 //! `OpenFileMapping` 失败是微秒级，比开线程轮询省事。引擎还在读词库的那一秒里，
 //! 候选是空的，但组字照常进行：拼音先出现，候选随后跟上。
 
+pub mod autostart;
+
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -359,7 +361,7 @@ fn ensure_tray(install_dir: &Path) {
             spawn_detached(&exe, "tray");
         }
         None => log(format!(
-            "找不到 srf.exe，托盘起不来（安装目录 {}）",
+            "找不到 DLZ-SRF.exe，托盘起不来（安装目录 {}）",
             install_dir.display()
         )),
     }
@@ -381,34 +383,36 @@ fn spawn_if_due(slot: &mut EngineSlot) {
             log(format!("拉起引擎 {}", exe.display()));
             spawn_engine(&exe, &dir);
         }
-        None => log(format!("找不到 srf.exe，安装目录 {}", dir.display())),
+        None => log(format!("找不到 DLZ-SRF.exe，安装目录 {}", dir.display())),
     }
 }
 
 /// 引擎可执行文件的位置。
 ///
-/// 安装后是 `<安装目录>\bin\srf.exe`；开发时 DLL 在 `target\debug`，
-/// 引擎也在同一个目录，两种都认。
+/// 安装后是 `<安装目录>\bin\DLZ-SRF.exe`；开发时 DLL 在 `target\debug`，
+/// 引擎也在同一个目录，两种都认。旧安装里叫 `srf.exe`，升级后新旧并存的那段时间
+/// 仍然认得出来，不会因为改名把托盘和引擎一起弄丢。
 fn find_engine_exe(install_dir: &Path) -> Option<PathBuf> {
+    const NAMES: [&str; 2] = ["DLZ-SRF.exe", "srf.exe"];
     let mut candidates = Vec::new();
     if let Some(dir) = module_dir() {
         // 测试二进制在 `target\debug\deps` 里跑，引擎产出在上一级；
-        // 那里可能还留着过期的 `deps\srf.exe`，先认正式目录。
+        // 那里可能还留着过期的 `deps\DLZ-SRF.exe`，先认正式目录。
         if dir.file_name().is_some_and(|n| n == "deps")
             && let Some(parent) = dir.parent()
         {
-            candidates.push(parent.join("srf.exe"));
+            candidates.extend(NAMES.map(|name| parent.join(name)));
         }
-        candidates.push(dir.join("srf.exe"));
-        candidates.push(
+        candidates.extend(NAMES.map(|name| dir.join(name)));
+        candidates.extend(NAMES.map(|name| {
             dir.join("..")
                 .join("..")
                 .join("target")
                 .join("debug")
-                .join("srf.exe"),
-        );
+                .join(name)
+        }));
     }
-    candidates.push(install_dir.join("bin").join("srf.exe"));
+    candidates.extend(NAMES.map(|name| install_dir.join("bin").join(name)));
     candidates.into_iter().find(|p| p.is_file())
 }
 

@@ -1,6 +1,6 @@
 //! 引擎链路自检：装配好的安装目录能不能真的拉起引擎并拿到候选。
 //!
-//! 这条路径覆盖 TIP 里最容易静默失败的一段：找 `srf.exe`、找词库、`CreateFileMapping`
+//! 这条路径覆盖 TIP 里最容易静默失败的一段：找 `DLZ-SRF.exe`、找词库、`CreateFileMapping`
 //! 重试、请求序号、候选解码。中间任何一环断了，输入法表现都是「能打拼音但没候选」。
 //!
 //! 没有装好（`%LOCALAPPDATA%\DLZ-SRF\data\lexicon.txt` 不存在）时测试直接跳过，
@@ -17,8 +17,9 @@ use srf_tip::source::EngineHandle;
 fn installed_dir() -> Option<PathBuf> {
     let dir = PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("DLZ-SRF");
     let dict = dir.join("data").join("lexicon.txt");
-    let exe = dir.join("bin").join("srf.exe");
-    (dict.is_file() && exe.is_file()).then_some(dir)
+    let exe = dir.join("bin").join("DLZ-SRF.exe");
+    let legacy = dir.join("bin").join("srf.exe");
+    (dict.is_file() && (exe.is_file() || legacy.is_file())).then_some(dir)
 }
 
 /// 测试用独立命名空间和短空闲退出。

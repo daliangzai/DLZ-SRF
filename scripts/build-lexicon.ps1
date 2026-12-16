@@ -1,4 +1,4 @@
-﻿# 拉取 rime-ice 词典并生成引擎词库
+# 拉取 rime-ice 词典并生成引擎词库
 #
 # 词库来源固定在 rime-ice 的一个 commit 上：词表会变，锁版本才能复现同一套候选排序。
 # 升级时改 $Commit 再跑一遍，然后用 `srf type` 抽查几个高频词有没有跑偏。
@@ -53,7 +53,7 @@ if (-not (Test-Path $cargo)) { $cargo = 'cargo' }
 
 Push-Location $root
 try {
-    & $cargo run -q -p srf-cli --bin srf --release -- dict import `
+    & $cargo run -q -p srf-cli --bin DLZ-SRF --release -- dict import `
         (Join-Path $src 'base.dict.yaml') `
         (Join-Path $src '8105.dict.yaml') `
         (Join-Path $src 'others.dict.yaml') `
@@ -68,4 +68,4 @@ try {
 
 Write-Host ""
 Write-Host "词库已生成：$out"
-& (Join-Path $root 'target\release\srf.exe') dict stats --dict $out
+& (Join-Path $root 'target\release\DLZ-SRF.exe') dict stats --dict $out

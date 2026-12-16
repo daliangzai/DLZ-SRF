@@ -7,7 +7,7 @@
 #
 # 安装向导只问一个安装目录（默认 %LOCALAPPDATA%\DLZ-SRF），其余路径都相对它派生：
 #   config.toml            配置文件
-#   bin\                    srf.exe 与 TIP DLL
+#   bin\                    DLZ-SRF.exe 与 TIP DLL
 #   data\                   lexicon.txt 与 grammar.gram（主词库）
 #   user\                   自造词、学习记录、统计（用户词库）
 #   logs\                   setup.log / tip.log
@@ -34,12 +34,12 @@ if (-not $SkipBuild) {
     if (-not $env:PATH.Contains("$env:USERPROFILE\.cargo\bin")) {
         $env:PATH = "$env:USERPROFILE\.cargo\bin;$env:PATH"
     }
-    Write-Host '构建 srf.exe 和 srf_tip.dll（release-tip）…'
+    Write-Host '构建 DLZ-SRF.exe 和 srf_tip.dll（release-tip）…'
     cargo build --profile release-tip -p srf-tip -p srf-cli
     if ($LASTEXITCODE -ne 0) { throw "构建失败（$LASTEXITCODE）" }
 }
 
-$exe = Join-Path $root 'target\release-tip\srf.exe'
+$exe = Join-Path $root 'target\release-tip\DLZ-SRF.exe'
 if (-not (Test-Path $exe)) { throw "找不到 $exe" }
 if (-not (Test-Path (Join-Path $root $Dict))) {
     throw "找不到词库 $Dict。先跑 scripts/build-lexicon.ps1。"

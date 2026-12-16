@@ -1,9 +1,9 @@
 //! 图形安装向导：单文件 `DLZ-SRF-Setup-v<版本>.exe`。
 //!
-//! 发布脚本把下面这段 stub 与一个 zip 载荷（`srf.exe`、`srf_tip.dll`、
+//! 发布脚本把下面这段 stub 与一个 zip 载荷（`DLZ-SRF.exe`、`srf_tip.dll`、
 //! `data\lexicon.txt`、`data\grammars\...gram`）拼成同一个 exe：zip 在末尾，
 //! 最后 16 字节是 `u64 zip 长度 + "DLZSRF01"`。运行向导时先把自己解压到临时
-//! 目录，再调载荷里的 `srf.exe install` / `srf.exe uninstall` 完成复制、注册
+//! 目录，再调载荷里的 `DLZ-SRF.exe install` / `DLZ-SRF.exe uninstall` 完成复制、注册
 //! 或卸载、修复。
 //!
 //! 界面和设置窗口同源：完全自绘（无原生子控件），复用 `srf-ui` 的调色板、
@@ -193,6 +193,17 @@ fn parse_args() -> Args {
             _ => {}
         }
     }
+    // 双击安装根目录里的 `Uninstall DLZ-SRF.exe`：文件名就是意图，默认进卸载页。
+    let by_name = std::env::current_exe()
+        .ok()
+        .and_then(|p| {
+            p.file_name()
+                .map(|n| n.to_string_lossy().starts_with("Uninstall"))
+        })
+        .unwrap_or(false);
+    if by_name && !out.uninstall && !out.repair {
+        out.uninstall = true;
+    }
     out
 }
 
@@ -207,6 +218,12 @@ struct Job {
     user_dir: Option<PathBuf>,
     stage_only: bool,
     start_engine: bool,
+    /// 桌面快捷方式。
+    desktop_shortcut: bool,
+    /// 开始菜单快捷方式。
+    start_menu_shortcut: bool,
+    /// 登录自启。
+    autostart: bool,
     keep_data: bool,
 }
 
@@ -309,6 +326,33 @@ fn extract_embedded_zip(dst: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// 当前 exe 是不是打包好的安装程序（尾部带 zip 载荷）。
+///
+/// 安装根目录里的 `Uninstall DLZ-SRF.exe` 是同一份 stub，但没有载荷：卸载时它
+/// 改用已安装的 `bin\DLZ-SRF.exe`，不用再解压一遍程序与词库。
+fn has_payload() -> bool {
+    let Ok(exe) = std::env::current_exe() else {
+        return false;
+    };
+    let Ok(mut f) = File::open(&exe) else {
+        return false;
+    };
+    let Ok(meta) = f.metadata() else {
+        return false;
+    };
+    if meta.len() < TRAILER_LEN as u64 {
+        return false;
+    }
+    if f.seek(SeekFrom::End(-(TRAILER_LEN as i64))).is_err() {
+        return false;
+    }
+    let mut trailer = [0u8; 16];
+    if f.read_exact(&mut trailer).is_err() {
+        return false;
+    }
+    &trailer[8..16] == PAYLOAD_MAGIC && u64::from_le_bytes(trailer[0..8].try_into().unwrap()) > 0
+}
+
 /// 解出载荷并返回临时目录与 payload 路径。临时目录跟着返回值走，离开作用域自动删。
 fn prepare_payload(
     log: &mut dyn FnMut(&str),
@@ -345,24 +389,36 @@ fn prepare_payload(
             String::from_utf8_lossy(&out.stderr).trim()
         ));
     }
-    let srf = payload.join("srf.exe");
+    let srf = payload_exe(&payload);
     let dict = payload.join("data").join("lexicon.txt");
     if !srf.is_file() || !dict.is_file() {
-        return Err("安装包内容不完整（缺少 srf.exe 或词库），请重新下载。".into());
+        return Err(format!(
+            "安装包内容不完整（缺少 {} 或词库），请重新下载。",
+            srf.file_name().unwrap_or_default().to_string_lossy()
+        ));
     }
     log("安装组件已解压");
     progress(0.28, "安装组件已解压");
     Ok((temp, payload))
 }
 
-/// 跑载荷里的 `srf.exe`，把输出逐行转给日志。成功返回 Ok，否则带上退出码和最后一条输出。
+/// 载荷里的主程序：新包叫 `DLZ-SRF.exe`，旧包叫 `srf.exe`，两种都认。
+fn payload_exe(payload: &Path) -> PathBuf {
+    let new = payload.join("DLZ-SRF.exe");
+    if new.is_file() {
+        return new;
+    }
+    payload.join("srf.exe")
+}
+
+/// 跑载荷里的 `DLZ-SRF.exe`，把输出逐行转给日志。成功返回 Ok，否则带上退出码和最后一条输出。
 fn run_srf(srf: &Path, args: &[&std::ffi::OsStr], log: &mut dyn FnMut(&str)) -> Result<(), String> {
     let out = Command::new(srf)
         .args(args)
         .creation_flags(CREATE_NO_WINDOW)
         .stdin(Stdio::null())
         .output()
-        .map_err(|e| format!("无法运行 srf.exe：{e}"))?;
+        .map_err(|e| format!("无法运行 {}：{e}", srf.display()))?;
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
     let mut last_line = String::new();
@@ -375,10 +431,15 @@ fn run_srf(srf: &Path, args: &[&std::ffi::OsStr], log: &mut dyn FnMut(&str)) -> 
     }
     if !out.status.success() {
         let code = out.status.code().unwrap_or(-1);
+        let name = srf
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned();
         return Err(if last_line.is_empty() {
-            format!("srf.exe 退出码 {code}")
+            format!("{name} 退出码 {code}")
         } else {
-            format!("srf.exe 退出码 {code}：{last_line}")
+            format!("{name} 退出码 {code}：{last_line}")
         });
     }
     Ok(())
@@ -389,8 +450,14 @@ fn run_job(
     log: &mut dyn FnMut(&str),
     progress: &mut dyn FnMut(f32, &str),
 ) -> Result<Report, String> {
+    // 卸载不需要程序与词库，优先用安装包里带的那份；独立卸载器没有载荷，
+    // 直接调安装目录里的 `bin\DLZ-SRF.exe uninstall`。
+    if job.op == Op::Uninstall {
+        return run_uninstall(job, log, progress);
+    }
+
     let (_temp, payload) = prepare_payload(log, progress)?;
-    let srf = payload.join("srf.exe");
+    let srf = payload_exe(&payload);
     let dict = payload.join("data").join("lexicon.txt");
 
     match job.op {
@@ -434,6 +501,18 @@ fn run_job(
                 args.push(std::ffi::OsStr::new("--user-dir"));
                 args.push(dir.as_os_str());
             }
+            args.push(std::ffi::OsStr::new("--autostart"));
+            args.push(std::ffi::OsStr::new(if job.autostart {
+                "true"
+            } else {
+                "false"
+            }));
+            if job.desktop_shortcut {
+                args.push(std::ffi::OsStr::new("--desktop-shortcut"));
+            }
+            if !job.start_menu_shortcut {
+                args.push(std::ffi::OsStr::new("--no-start-menu-shortcut"));
+            }
             if job.stage_only {
                 args.push(std::ffi::OsStr::new("--stage-only"));
             }
@@ -441,22 +520,11 @@ fn run_job(
                 return Err(format!("{verb}失败（{err}）"));
             }
             if !job.stage_only {
-                progress(0.88, "正在启动引擎…");
+                progress(0.88, "正在启动引擎与托盘…");
                 if job.start_engine {
-                    log("正在启动引擎…");
-                    let installed = install_dir.join("bin").join("srf.exe");
-                    let spawned = Command::new(&installed)
-                        .arg("serve")
-                        .stdin(Stdio::null())
-                        .stdout(Stdio::null())
-                        .stderr(Stdio::null())
-                        .creation_flags(CREATE_NO_WINDOW)
-                        .spawn();
-                    if let Err(e) = spawned {
-                        log(&format!(
-                            "引擎没有立即启动（切换到输入法时会自动拉起）：{e}"
-                        ));
-                    }
+                    // 引擎与托盘由 `install` 自己拉起（不继承句柄、不弹控制台），
+                    // 这里只记一行，避免重复启动两份进程。
+                    log("引擎与托盘已由安装程序拉起");
                 }
             }
             progress(1.0, "全部完成。");
@@ -479,53 +547,76 @@ fn run_job(
                 note,
             })
         }
-        Op::Uninstall => {
-            // 卸载前先记下当前实际的配置目录与用户目录，`--delete-data` 时用来删已知文件。
-            let config_path = Settings::default_path();
-            let settings = if config_path.is_file() {
-                Settings::load_or_create(&config_path).unwrap_or_default()
-            } else {
-                Settings::default()
-            };
-            let root = Settings::root_dir();
-            let cfg_dir = Settings::config_dir();
-            let dict_dir = settings.dict.dir.clone();
-            let user_dir = settings.dict.user_dir.clone();
-
-            progress(0.34, "正在撤掉输入法注册与自启项…");
-            log("正在退出引擎、托盘与设置窗口…");
-            log("正在撤销输入法注册与开机自启…");
-            run_srf(&srf, &[std::ffi::OsStr::new("uninstall")], log)
-                .map_err(|err| format!("卸载失败（{err}）"))?;
-
-            if !job.keep_data {
-                progress(0.86, "正在删除配置文件与用户词库…");
-                log("正在删除配置文件与用户词库…");
-                remove_user_data(&root, &cfg_dir, &dict_dir, &user_dir, log);
-            }
-            progress(1.0, "卸载完成。");
-            log("全部完成。");
-            let data_note = if job.keep_data {
-                "配置与用户词库已保留，重新安装后可继续使用。".to_string()
-            } else {
-                "配置、用户词库与学习记录已删除。".to_string()
-            };
-            Ok(Report {
-                rows: vec![
-                    ("安装目录".into(), root.display().to_string()),
-                    (
-                        "配置与用户词库".into(),
-                        if job.keep_data {
-                            "已保留".into()
-                        } else {
-                            "已删除".into()
-                        },
-                    ),
-                ],
-                note: format!("{data_note}重新登录或重启输入法进程后语言栏里才会消失。"),
-            })
-        }
+        // 上面已经提前分流到 run_uninstall
+        Op::Uninstall => Err("内部错误：卸载流程没有分流".into()),
     }
+}
+
+/// 卸载：有载荷就用安装包里的主程序，没有就用安装目录里已经装好的那份。
+fn run_uninstall(
+    job: &Job,
+    log: &mut dyn FnMut(&str),
+    progress: &mut dyn FnMut(f32, &str),
+) -> Result<Report, String> {
+    let srf = if has_payload() {
+        let (_temp, payload) = prepare_payload(log, progress)?;
+        payload_exe(&payload)
+    } else {
+        log("独立卸载器：使用安装目录里的 DLZ-SRF.exe");
+        let exe = installed_exe();
+        if !exe.is_file() {
+            return Err(format!(
+                "没有找到已安装的 DLZ-SRF.exe（{}），可能已经卸载过了。",
+                Settings::root_dir().display()
+            ));
+        }
+        exe
+    };
+
+    // 卸载前先记下当前实际的配置目录与用户目录，`--delete-data` 时用来删已知文件。
+    let config_path = Settings::default_path();
+    let settings = if config_path.is_file() {
+        Settings::load_or_create(&config_path).unwrap_or_default()
+    } else {
+        Settings::default()
+    };
+    let root = Settings::root_dir();
+    let cfg_dir = Settings::config_dir();
+    let dict_dir = settings.dict.dir.clone();
+    let user_dir = settings.dict.user_dir.clone();
+
+    progress(0.34, "正在撤掉输入法注册与自启项…");
+    log("正在退出引擎、托盘与设置窗口…");
+    log("正在撤销输入法注册、开机自启与「应用和功能」条目…");
+    run_srf(&srf, &[std::ffi::OsStr::new("uninstall")], log)
+        .map_err(|err| format!("卸载失败（{err}）"))?;
+
+    if !job.keep_data {
+        progress(0.86, "正在删除配置文件与用户词库…");
+        log("正在删除配置文件与用户词库…");
+        remove_user_data(&root, &cfg_dir, &dict_dir, &user_dir, log);
+    }
+    progress(1.0, "卸载完成。");
+    log("全部完成。");
+    let data_note = if job.keep_data {
+        "配置与用户词库已保留，重新安装后可继续使用。".to_string()
+    } else {
+        "配置、用户词库与学习记录已删除。".to_string()
+    };
+    Ok(Report {
+        rows: vec![
+            ("安装目录".into(), root.display().to_string()),
+            (
+                "配置与用户词库".into(),
+                if job.keep_data {
+                    "已保留".into()
+                } else {
+                    "已删除".into()
+                },
+            ),
+        ],
+        note: format!("{data_note}重新登录或重启输入法进程后语言栏里才会消失。"),
+    })
 }
 
 /// 只删除安装程序自己创建的文件与目录里的已知内容，不整目录递归删除。
@@ -596,6 +687,9 @@ fn run_silent(args: &Args) -> i32 {
             user_dir: args.user_dir.clone().map(absolute),
             stage_only: args.stage_only,
             start_engine: true,
+            desktop_shortcut: false,
+            start_menu_shortcut: true,
+            autostart: true,
             keep_data: true,
         },
         Op::Repair => Job {
@@ -606,6 +700,9 @@ fn run_silent(args: &Args) -> i32 {
             user_dir: None,
             stage_only: args.stage_only,
             start_engine: true,
+            desktop_shortcut: false,
+            start_menu_shortcut: true,
+            autostart: true,
             keep_data: true,
         },
         Op::Uninstall => Job {
@@ -616,6 +713,9 @@ fn run_silent(args: &Args) -> i32 {
             user_dir: None,
             stage_only: false,
             start_engine: false,
+            desktop_shortcut: false,
+            start_menu_shortcut: false,
+            autostart: false,
             keep_data: !args.delete_data,
         },
     };
@@ -754,7 +854,9 @@ fn main() {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum SwitchId {
     OpenSettings,
-    StartEngine,
+    DesktopShortcut,
+    StartMenuShortcut,
+    Autostart,
     KeepData,
 }
 
@@ -793,12 +895,16 @@ struct Ui {
     theme_override: Option<bool>,
     ui_family: String,
     page: Page,
+    /// 独立卸载器（安装根目录里的 `Uninstall DLZ-SRF.exe`）：只显示卸载任务。
+    only_uninstall: bool,
     hover: Option<Hit>,
     edit_install: HWND,
     edit_brush: HBRUSH,
     focus_field: Option<usize>,
     opt_open_settings: bool,
-    opt_start_engine: bool,
+    opt_desktop: bool,
+    opt_start_menu: bool,
+    opt_autostart: bool,
     opt_keep_data: bool,
     installed: Option<InstalledInfo>,
     info_rows: Vec<(String, String)>,
@@ -812,6 +918,11 @@ struct Ui {
 }
 
 impl Ui {
+    /// 独立卸载器没有安装载荷，导航里只留「卸载」。
+    fn nav_visible(&self, nav: Nav) -> bool {
+        !self.only_uninstall || nav == Nav::Uninstall
+    }
+
     fn palette(&self) -> Palette {
         if self.dark {
             Palette::dark()
@@ -843,7 +954,7 @@ enum PageGeom {
         fields: [RECT; 1],
         browse: [RECT; 1],
         opt_card: RECT,
-        opt_rows: [RECT; 2],
+        opt_rows: [RECT; 4],
     },
     Repair {
         warning: Option<RECT>,
@@ -1048,7 +1159,7 @@ impl Layout {
         if !running {
             let item_h = p(40.0);
             let mut y = p(TITLE_H) + p(48.0);
-            for nav in Nav::ALL {
+            for nav in Nav::ALL.into_iter().filter(|nav| st.nav_visible(*nav)) {
                 let r = rect(p(10.0), y, p(NAV_W) - p(10.0), y + item_h);
                 parts.push((Hit::Nav(nav), r));
                 y += item_h + p(2.0);
@@ -1121,9 +1232,9 @@ impl Layout {
                 edits = Some(edit_rects);
                 y += row_h + preview_h + p(14.0);
                 let opt_row_h = p(52.0);
-                let opt_card = rect(card_left, y, card_left + card_w, y + 2 * opt_row_h);
-                let mut opt_rows = [RECT::default(); 2];
-                for i in 0..2 {
+                let opt_card = rect(card_left, y, card_left + card_w, y + 4 * opt_row_h);
+                let mut opt_rows = [RECT::default(); 4];
+                for i in 0..4 {
                     let top = y + i as i32 * opt_row_h;
                     opt_rows[i] = rect(card_left, top, card_left + card_w, top + opt_row_h);
                     let sw = p(40.0);
@@ -1135,12 +1246,7 @@ impl Layout {
                         sw_right,
                         top + (opt_row_h - sh) / 2 + sh,
                     );
-                    let id = if i == 0 {
-                        SwitchId::OpenSettings
-                    } else {
-                        SwitchId::StartEngine
-                    };
-                    parts.push((Hit::Switch(id), sw_rect));
+                    parts.push((Hit::Switch(opt_switch_id(i)), sw_rect));
                 }
                 parts.push((
                     Hit::ResetDir,
@@ -1543,6 +1649,9 @@ unsafe fn paint(hdc: HDC, st: &Ui) {
         draw_nav(&pt, st, &l);
         draw_footer(&pt, st, &l);
         draw_content(&pt, st, &l);
+        // 最外圈 1 像素描边：无边框窗口贴着桌面或白色文档时，靠这条线分边界。
+        // 圆角和 Win11 的 DWM 圆角对齐，Win10 上就是一圈方角细线。
+        pt.stroke(&rect(0, 0, w, h), pt.p(8.0), pal.frame(), 1);
         let _ = BitBlt(hdc, 0, 0, w, h, Some(mem), 0, 0, SRCCOPY);
         SelectObject(mem, old_bmp);
         let _ = DeleteObject(HGDIOBJ(bmp.0));
@@ -1660,7 +1769,7 @@ unsafe fn draw_nav(pt: &Painter, st: &Ui, l: &Layout) {
 
         let item_h = pt.p(40.0);
         let mut y = nav.top + pt.p(40.0);
-        for n in Nav::ALL {
+        for n in Nav::ALL.into_iter().filter(|n| st.nav_visible(*n)) {
             let r = rect(pt.p(10.0), y, pt.p(NAV_W) - pt.p(10.0), y + item_h);
             let active = n == active_nav;
             let hovered = !running && st.hover == Some(Hit::Nav(n));
@@ -2010,16 +2119,30 @@ const INSTALL_LABEL: (&str, &str) = (
     "程序装在 bin\\，配置、主词库与用户词库按相对路径放在这个目录下",
 );
 
-const OPT_LABELS: [(&str, &str); 2] = [
+const OPT_LABELS: [(&str, &str); 4] = [
     (
         "安装完成后打开设置",
-        "安装成功后直接打开设置窗口，马上调整外观和快捷键",
+        "安装成功后打开设置窗口，马上调整外观和快捷键；向导会随后自动关闭",
     ),
     (
-        "安装完成后启动引擎",
-        "立即在后台运行引擎，第一次切换输入法时不用等待",
+        "创建桌面快捷方式",
+        "在桌面放一个启动器，双击即启动引擎与托盘",
+    ),
+    ("添加到开始菜单", "开始菜单里放一份快捷方式，方便随时启动"),
+    (
+        "开机自动启动",
+        "登录 Windows 后自动拉起引擎与托盘，开机就能直接打字",
     ),
 ];
+
+fn opt_switch_id(i: usize) -> SwitchId {
+    match i {
+        0 => SwitchId::OpenSettings,
+        1 => SwitchId::DesktopShortcut,
+        2 => SwitchId::StartMenuShortcut,
+        _ => SwitchId::Autostart,
+    }
+}
 
 #[allow(clippy::too_many_arguments)]
 unsafe fn draw_install(
@@ -2032,7 +2155,7 @@ unsafe fn draw_install(
     fields: &[RECT; 1],
     browse: &[RECT; 1],
     opt_card: &RECT,
-    opt_rows: &[RECT; 2],
+    opt_rows: &[RECT; 4],
 ) {
     let pal = pt.pal;
     unsafe {
@@ -2150,7 +2273,7 @@ unsafe fn draw_install(
         }
 
         pt.panel(opt_card, pt.p(9.0), pal.card, pal.card_border);
-        for i in 0..2 {
+        for i in 0..4 {
             let row = &opt_rows[i];
             if i > 0 {
                 pt.line(
@@ -2166,15 +2289,13 @@ unsafe fn draw_install(
             let tx = row.left + pt.p(18.0);
             pt.text(title, tx, row.top + pt.p(9.0), pt.f.h2, pal.txt1);
             pt.text(desc, tx, row.top + pt.p(29.0), pt.f.small, pal.txt2);
-            let id = if i == 0 {
-                SwitchId::OpenSettings
-            } else {
-                SwitchId::StartEngine
-            };
-            let on = if i == 0 {
-                st.opt_open_settings
-            } else {
-                st.opt_start_engine
+            let id = opt_switch_id(i);
+            let on = match id {
+                SwitchId::OpenSettings => st.opt_open_settings,
+                SwitchId::DesktopShortcut => st.opt_desktop,
+                SwitchId::StartMenuShortcut => st.opt_start_menu,
+                SwitchId::Autostart => st.opt_autostart,
+                SwitchId::KeepData => st.opt_keep_data,
             };
             if let Some(sw) = l.part(Hit::Switch(id)) {
                 draw_switch(pt, &sw, on, false);
@@ -2260,7 +2381,7 @@ unsafe fn draw_repair(
             );
             let lines = wrap_lines(
                 pt.hdc,
-                "重新复制 srf.exe、TIP DLL 与词库并重新注册输入法；配置、用户词库与学习记录保持不变，正在运行的引擎会先退出并在修复后重新启动。",
+                "重新复制 DLZ-SRF.exe、TIP DLL 与词库并重新注册输入法；配置、用户词库与学习记录保持不变，正在运行的引擎会先退出并在修复后重新启动。",
                 pt.f.small,
                 note_card.right - tx - pt.p(18.0),
             );
@@ -2280,7 +2401,7 @@ unsafe fn draw_repair(
 const REMOVE_ITEMS: [&str; 4] = [
     "输入法注册项（TSF 语言配置与 COM 注册）",
     "开机自启项，以及后台引擎、托盘与设置窗口",
-    "程序文件：srf.exe 与 srf-tip DLL",
+    "程序文件：DLZ-SRF.exe 与 srf-tip DLL",
     "已复制的词库与语言模型",
 ];
 
@@ -2708,7 +2829,8 @@ unsafe fn style_caption(hwnd: HWND, dark: bool) {
         };
         let bgr = pal.window.colorref().0 as i32;
         set(CAPTION_COLOR, &bgr);
-        set(BORDER_COLOR, &bgr);
+        // 边框比窗口底色深一档，和无边框窗口自己画的那圈描边同色。
+        set(BORDER_COLOR, &(pal.frame().colorref().0 as i32));
         set(TEXT_COLOR, &(pal.txt1.colorref().0 as i32));
     }
 }
@@ -2860,8 +2982,19 @@ fn version_of(exe: &Path) -> Option<String> {
     Some(line.split_whitespace().last().unwrap_or(line).to_string())
 }
 
+fn installed_exe() -> PathBuf {
+    let bin = Settings::root_dir().join("bin");
+    for name in ["DLZ-SRF.exe", "srf.exe"] {
+        let path = bin.join(name);
+        if path.is_file() {
+            return path;
+        }
+    }
+    bin.join("DLZ-SRF.exe")
+}
+
 fn detect_installed() -> Option<InstalledInfo> {
-    let exe = Settings::root_dir().join("bin").join("srf.exe");
+    let exe = installed_exe();
     if !exe.is_file() {
         return None;
     }
@@ -3070,8 +3203,40 @@ fn start_job(st: &mut Ui, job: Job) {
     invalidate(st);
 }
 
+/// 独立卸载器卸载完把自己删掉。
+///
+/// `bin\DLZ-SRF.exe uninstall` 删不掉正在运行的卸载器（映像被占着），所以派一个
+/// 后台 PowerShell 等本进程退出后再删。只有文件名以 `Uninstall` 开头时才这么做，
+/// 避免把安装包本体删掉。
+fn schedule_self_delete() {
+    let Ok(me) = std::env::current_exe() else {
+        return;
+    };
+    let name = me
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned();
+    if !name.starts_with("Uninstall") {
+        return;
+    }
+    let pid = std::process::id();
+    let path = me.display().to_string().replace('\'', "''");
+    let script = format!(
+        "try {{ (Get-Process -Id {pid} -ErrorAction Stop).WaitForExit() }} catch {{}}; \
+         Remove-Item -LiteralPath '{path}' -Force -ErrorAction SilentlyContinue"
+    );
+    let _ = Command::new("powershell.exe")
+        .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &script])
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
+}
+
 fn open_settings_window() {
-    let exe = Settings::root_dir().join("bin").join("srf.exe");
+    let exe = installed_exe();
     if !exe.is_file() {
         return;
     }
@@ -3118,7 +3283,10 @@ fn primary_click(st: &mut Ui) {
                 dict_dir: None,
                 user_dir: None,
                 stage_only: st.stage_only,
-                start_engine: st.opt_start_engine,
+                start_engine: true,
+                desktop_shortcut: st.opt_desktop,
+                start_menu_shortcut: st.opt_start_menu,
+                autostart: st.opt_autostart,
                 keep_data: true,
             };
             start_job(st, job);
@@ -3140,7 +3308,10 @@ fn primary_click(st: &mut Ui) {
                 dict_dir: None,
                 user_dir: None,
                 stage_only: st.stage_only,
-                start_engine: st.opt_start_engine,
+                start_engine: true,
+                desktop_shortcut: st.opt_desktop,
+                start_menu_shortcut: st.opt_start_menu,
+                autostart: st.opt_autostart,
                 keep_data: true,
             };
             start_job(st, job);
@@ -3162,6 +3333,9 @@ fn primary_click(st: &mut Ui) {
                 user_dir: None,
                 stage_only: false,
                 start_engine: false,
+                desktop_shortcut: false,
+                start_menu_shortcut: false,
+                autostart: false,
                 keep_data: st.opt_keep_data,
             };
             start_job(st, job);
@@ -3236,7 +3410,9 @@ unsafe fn handle_hit(st: &mut Ui, hit: Hit) {
         Hit::Switch(id) => {
             match id {
                 SwitchId::OpenSettings => st.opt_open_settings = !st.opt_open_settings,
-                SwitchId::StartEngine => st.opt_start_engine = !st.opt_start_engine,
+                SwitchId::DesktopShortcut => st.opt_desktop = !st.opt_desktop,
+                SwitchId::StartMenuShortcut => st.opt_start_menu = !st.opt_start_menu,
+                SwitchId::Autostart => st.opt_autostart = !st.opt_autostart,
                 SwitchId::KeepData => st.opt_keep_data = !st.opt_keep_data,
             }
             invalidate(st);
@@ -3424,6 +3600,11 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                         sync_edits(st);
                         if ok && op == Op::Install && st.opt_open_settings {
                             open_settings_window();
+                            // 设置窗已经起来了，向导自己退场，别让用户手动关两次。
+                            let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+                        }
+                        if ok && op == Op::Uninstall {
+                            schedule_self_delete();
                         }
                     }
                     let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(hwnd), None, false);
@@ -3665,12 +3846,18 @@ fn run_gui(args: &Args) -> Result<(), String> {
         theme_override: None,
         ui_family,
         page: Page::Setup(nav_of_op(args.op())),
+        // 独立卸载器没有安装载荷，导航只留卸载
+        only_uninstall: !has_payload() && args.op() == Op::Uninstall,
         hover: None,
         edit_install: HWND::default(),
         edit_brush: HBRUSH::default(),
         focus_field: None,
-        opt_open_settings: args.op() == Op::Install,
-        opt_start_engine: true,
+        // 「打开设置」默认不勾：多数人装完就想直接打字；勾了就打开设置并关掉向导。
+        opt_open_settings: false,
+        // 快捷方式和自启默认都建：装完就能从桌面/开始菜单找到，登录后就能打字。
+        opt_desktop: true,
+        opt_start_menu: true,
+        opt_autostart: true,
         opt_keep_data: true,
         installed,
         info_rows,
@@ -3685,10 +3872,15 @@ fn run_gui(args: &Args) -> Result<(), String> {
     let state_ptr = Box::into_raw(Box::new(state));
 
     let hwnd = unsafe {
+        let title = if args.op() == Op::Uninstall {
+            w!("DLZ-SRF 卸载向导")
+        } else {
+            w!("DLZ-SRF 安装向导")
+        };
         CreateWindowExW(
             WS_EX_APPWINDOW,
             CLASS_NAME,
-            w!("DLZ-SRF 安装向导"),
+            title,
             WINDOW_STYLE(WS_POPUP.0 | WS_MINIMIZEBOX.0 | WS_SYSMENU.0 | WS_CLIPCHILDREN.0),
             0,
             0,
@@ -3744,4 +3936,16 @@ fn run_gui(args: &Args) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 测试程序本身没有尾部载荷；安装根目录里的 `Uninstall DLZ-SRF.exe` 就是这种
+    /// 情况，卸载时据此改用已安装的 `bin\DLZ-SRF.exe`。
+    #[test]
+    fn plain_binary_has_no_payload() {
+        assert!(!has_payload());
+    }
 }

@@ -1,4 +1,4 @@
-//! 把 `assets/icon.ico` 嵌进 `srf.exe` 与 `srf-setup.exe` 的资源里。
+//! 把 `assets/icon.ico` 嵌进 `DLZ-SRF.exe` 与 `srf-setup.exe` 的资源里。
 //!
 //! 安装向导的标题栏、任务栏和资源管理器里显示的图标来自 exe 资源；不发图标资源时
 //! 系统会给一个通用的默认程序图标。和 `srf-tip` 的 build.rs 用同一枚图标。
@@ -50,7 +50,7 @@ fn main() {
         return;
     }
     let Some(rc) = find_rc() else {
-        println!("cargo:warning=找不到 rc.exe，srf.exe / srf-setup.exe 不嵌图标资源");
+        println!("cargo:warning=找不到 rc.exe，DLZ-SRF.exe / srf-setup.exe 不嵌图标资源");
         return;
     };
     let out = PathBuf::from(std::env::var("OUT_DIR").unwrap());

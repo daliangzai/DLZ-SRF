@@ -17,8 +17,8 @@
 | 词级语言模型（Rime octagram `.gram`）| 完成（39 MB，整句搭配）|
 | 逐字组词：段落候选 + 拼音内光标 + 音节分隔显示 | 完成 |
 | 拼音与候选分窗显示（拼音走独立小窗）| 完成（可开关）|
-| 输入统计（每日字数、上屏次数、打字速度）| 完成（`srf stats`，只存本地）|
-| 仓库账号同步（GitHub / Gitee / GitLab / Gitea，配置、用户词库、学习、统计、自建词库双向合并）| 完成（`srf sync`，令牌 DPAPI 加密）|
+| 输入统计（每日字数、上屏次数、打字速度）| 完成（`DLZ-SRF stats`，只存本地）|
+| 仓库账号同步（GitHub / Gitee / GitLab / Gitea，配置、用户词库、学习、统计、自建词库双向合并）| 完成（`DLZ-SRF sync`，令牌 DPAPI 加密）|
 | 候选横排 / 竖排 | 完成（竖排一行一词）|
 | 时间感知排序（早上先出「早上」，深夜先出「晚安」）| 完成（可开关）|
 | 自造词（全拼选了词库外的词，下次它就成了候选）| 完成（读音要核得上才学）|
@@ -30,7 +30,7 @@
 | 以词定字（组字中 `[` 取首字、`]` 取末字）| 完成 |
 | 中文标点成对自动补全（`【】`、`（）`、`“”` 等，含 Chromium/Electron 宿主光标补正）| 完成 |
 | 中文输入下的原样英文候选 | 完成 |
-| 命令行试打 `srf type` | 完成 |
+| 命令行试打 `DLZ-SRF type` | 完成 |
 | 搜狗文本规则解析（模糊音/纠错/标点表）| 完成 |
 | 配置模型（外观/引擎/云/词库/统计/热键）| 完成 |
 | 跨进程共享内存 IPC | 完成（0.3 ms 往返）|
@@ -44,10 +44,17 @@
 
 到 GitHub Releases 下载：
 
-- `DLZ-SRF-Setup-v0.2.0.exe`：单文件图形安装向导，内嵌 `srf.exe`、TIP DLL、主词库和语言模型；
+- `DLZ-SRF-Setup-v0.3.0.exe`：单文件图形安装向导，内嵌 `DLZ-SRF.exe`、TIP DLL、主词库和语言模型；
   界面与设置窗口同源（自绘标题栏、左侧任务导航、卡片、深浅色切换），支持安装、修复与卸载，
   双击后在向导里选一个安装目录（默认 `%LOCALAPPDATA%\DLZ-SRF`）点「开始安装」，会弹 UAC 提权注册。
-- `DLZ-SRF-v0.2.0-win-x64.zip`：便携包，解压后双击 `install.cmd` 走命令行向导。
+  安装页四个开关：安装完成后打开设置（默认关）、创建桌面快捷方式、添加到开始菜单、开机自动启动。
+- `DLZ-SRF-v0.3.0-win-x64.zip`：便携包，解压后双击 `install.cmd` 走命令行向导。
+
+安装目录根上会放一份可以直接双击的 `DLZ-SRF.exe`（无参数 = 起引擎 + 托盘）、`icon.ico`、
+`Uninstall DLZ-SRF.exe`（卸载向导），快捷方式指向启动器，工作目录就是安装目录。
+安装成功后会在「设置 → 应用 → 已安装的应用」和 Geek Uninstaller 这类工具里出现
+「DLZ-SRF 中文输入法」，卸载入口就是安装目录里的卸载向导。`bin\DLZ-SRF.exe` 是完整的命令行
+入口（`serve`、`tray`、`panel`、`settings`、`sync` 等）。
 
 详细说明、默认目录、卸载与常见问题见 [`docs/INSTALL.md`](docs/INSTALL.md)。
 
@@ -61,15 +68,16 @@ pwsh -File scripts/package-release.ps1 -Publish   # 再打 tag 并发布 GitHub 
 ```
 
 装完 `Win+Space` 选「DLZ-SRF 中文输入法」。第一次切过去引擎要读词库和语言模型，
-约一秒半后出候选；这期间拼音照常进文档，只是没候选。
+约一秒半后出候选；这期间拼音照常进文档，只是没候选。安装时默认勾选「开机自动启动」：
+登录 Windows 后引擎与托盘就在跑，开机第一次切输入法就能打字，不用先双击任何东西。
 
 设置：右键通知区里的「中」图标 →「设置」。托盘图标常驻，跟着输入法一起起来；
-也可以直接跑 `"%LOCALAPPDATA%\DLZ-SRF\bin\srf.exe" settings`。
+也可以直接跑 `"%LOCALAPPDATA%\DLZ-SRF\bin\DLZ-SRF.exe" settings`。
 
 游戏里面 TSF 进不去（独占全屏、DirectInput、反作弊），用粘贴板面板：
 
 ```powershell
-"%LOCALAPPDATA%\DLZ-SRF\bin\srf.exe" panel   # 常驻，注册全局热键
+"%LOCALAPPDATA%\DLZ-SRF\bin\DLZ-SRF.exe" panel   # 常驻，注册全局热键
 ```
 
 按 `Ctrl+Alt+Space` 弹出面板，正常打拼音，回车把整段文字放进剪贴板，回游戏按
@@ -87,8 +95,8 @@ cargo run -p srf-cli --release -- type woxihuannizuodecai --grammar-weight 0   #
 看输入统计（打多少字、多快，只存本机 `user\stats.tsv`）：
 
 ```powershell
-"%LOCALAPPDATA%\DLZ-SRF\bin\srf.exe" stats            # 今日 + 总计 + 最近 7 天
-"%LOCALAPPDATA%\DLZ-SRF\bin\srf.exe" stats --days 30  # 看最近 30 天
+"%LOCALAPPDATA%\DLZ-SRF\bin\DLZ-SRF.exe" stats            # 今日 + 总计 + 最近 7 天
+"%LOCALAPPDATA%\DLZ-SRF\bin\DLZ-SRF.exe" stats --days 30  # 看最近 30 天
 ```
 
 统计开关在设置界面「输入统计（只在本地）」。关掉之后 TIP 不再上报，文件原样留着；
@@ -107,7 +115,7 @@ crates/
   srf-sync/     仓库同步：DPAPI 令牌、三方合并、多 git 源 API（GitHub/Gitee/GitLab/Gitea，走 curl.exe）
   srf-ui/       候选窗、拼音条、托盘图标、设置窗、粘贴板面板（GDI）
   srf-tip/      TSF TIP：按键、组字编辑会话、中英文隔间、注册
-  srf-cli/      srf 命令行：导入词库、试打、引擎 serve/probe、安装；srf-setup 图形安装向导
+  srf-cli/      DLZ-SRF 命令行：导入词库、试打、引擎 serve/probe、安装；srf-setup 图形安装向导
 data/
   fixtures/     搜狗 13.10.0.8469 安装目录与个人目录快照（不入库）
   lexicon-src/  rime-ice 词典原件（不入库，脚本拉取）
@@ -133,7 +141,7 @@ TIP 是薄层，词库在引擎进程里：
 记事本/浏览器/编辑器
   └ srf_tip.dll（TSF TIP，每进程一份）
         │ 共享内存 + 命名事件，一次往返 0.3 ms
-        └ srf.exe serve（进程一份，持 55 万词条）
+        └ DLZ-SRF.exe serve（进程一份，持 85 万词条）
 ```
 
 把 147 MB 词库塞进每个正在打字的进程是浪费。TIP 只做三件事：接键、管组字、
@@ -266,14 +274,14 @@ srf phrase path / srf plugin path                # 打印文件所在路径
 3. 保存令牌并同步：
 
 ```powershell
-srf sync login --token <TOKEN> --repo owner/repo --enable   # 默认 GitHub；校验令牌后用 DPAPI 加密存本机
-srf sync login --provider gitee --repo owner/repo --enable  # 切到 Gitee（令牌也可用 GITEE_TOKEN 环境变量）
-srf sync login --provider gitlab --repo owner/repo --enable # 切到 GitLab
-srf sync login --provider gitea --api-base https://git.example.com/api/v1 --repo owner/repo --enable
-srf sync status                                             # 看服务商、API 地址、仓库、分支、账号与待同步文件
-srf sync now                                                # 立即同步一次
-srf sync set --provider gitea --api-base https://git.example.com/api/v1 --branch main --device 公司电脑 --enabled true
-srf sync logout                                             # 只删本机令牌，不动仓库
+DLZ-SRF sync login --token <TOKEN> --repo owner/repo --enable   # 默认 GitHub；校验令牌后用 DPAPI 加密存本机
+DLZ-SRF sync login --provider gitee --repo owner/repo --enable  # 切到 Gitee（令牌也可用 GITEE_TOKEN 环境变量）
+DLZ-SRF sync login --provider gitlab --repo owner/repo --enable # 切到 GitLab
+DLZ-SRF sync login --provider gitea --api-base https://git.example.com/api/v1 --repo owner/repo --enable
+DLZ-SRF sync status                                             # 看服务商、API 地址、仓库、分支、账号与待同步文件
+DLZ-SRF sync now                                                # 立即同步一次
+DLZ-SRF sync set --provider gitea --api-base https://git.example.com/api/v1 --branch main --device 公司电脑 --enabled true
+DLZ-SRF sync logout                                             # 只删本机令牌，不动仓库
 ```
 
 也可以在设置窗「词库与同步」页 →「账号同步」里选服务商、填 API 根地址（留空用默认地址）、

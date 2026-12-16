@@ -11,7 +11,7 @@ pub use srf_client::{EngineHandle, SourceRef, wait_for_engine};
 
 /// 把 `srf-client` 的日志接到 TIP 的文件日志上。
 ///
-/// 引擎拉不起来时那几行是唯一线索（「找不到 srf.exe」「词库路径不对」），
+/// 引擎拉不起来时那几行是唯一线索（「找不到 DLZ-SRF.exe」「词库路径不对」），
 /// 丢了就只能看到「候选一直是空的」。
 pub fn install_logger() {
     fn emit(msg: &str) {

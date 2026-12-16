@@ -18,7 +18,7 @@ pub use panel::{PastePanel, copy_to_clipboard};
 
 /// 关掉所有常驻窗口（托盘、面板宿主、设置窗口）。
 ///
-/// 卸载时用：这几个进程各自握着 `srf.exe` 的映像，不退出就删不掉文件。
+/// 卸载时用：这几个进程各自握着 `DLZ-SRF.exe` 的映像，不退出就删不掉文件。
 /// 发 `WM_CLOSE` 让它们走正常的收尾路径（托盘图标会自己摘掉），比 `taskkill`
 /// 温和，也不会把正在写的配置文件截成半个。
 pub fn close_all_windows() {

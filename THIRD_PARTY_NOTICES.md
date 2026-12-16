@@ -14,6 +14,6 @@ DLZ-SRF 的程序代码以 MIT 许可发布（见 `LICENSE`）。
 - `data/grammars/zh-hans-t-essay-bgw.gram` 原样取自 rime-octagram-data，按 LGPL-3.0 许可分发；
   完整许可文本见 `licenses/LGPL-3.0.txt`。
 - 拆字表 `data/radicals.txt` 与英文补全词表 `data/en_dict.txt` 由 `scripts/build-plugin-data.py`
-  从 rime-ice 生成，已编译进 `srf.exe`，同样随 GPL-3.0 来源声明。
+  从 rime-ice 生成，已编译进 `DLZ-SRF.exe`，同样随 GPL-3.0 来源声明。
 
 程序本身不内嵌搜狗输入法的任何二进制文件；`data/fixtures/` 下的本机实测快照不随发布包分发。

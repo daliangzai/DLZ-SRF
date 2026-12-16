@@ -1,4 +1,4 @@
-# 便携包/命令行安装：调用同目录 srf.exe install，需要时自动提权。
+# 便携包/命令行安装：调用同目录 DLZ-SRF.exe install，需要时自动提权。
 # 只询问一个安装目录（默认 %LOCALAPPDATA%\DLZ-SRF），配置、词库与用户数据按相对路径派生，
 # 直接回车用默认值；也可以把参数原样传进来，例如 -Yes 或 --install-dir D:\SRF。
 
@@ -6,7 +6,7 @@ $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [Text.Encoding]::UTF8
 
 $root = $PSScriptRoot
-$exe = Join-Path $root 'srf.exe'
+$exe = Join-Path $root 'DLZ-SRF.exe'
 $dict = Join-Path $root 'data\lexicon.txt'
 if (-not (Test-Path $exe)) { throw "找不到 $exe，请先完整解压发布包。" }
 if (-not (Test-Path $dict)) { throw "找不到 $dict，请先完整解压发布包。" }

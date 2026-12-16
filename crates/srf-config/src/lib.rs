@@ -514,7 +514,9 @@ pub struct App {
 impl Default for App {
     fn default() -> Self {
         Self {
-            autostart: false,
+            // 默认登录自启：TSF 只在宿主进程激活输入法时才拉起引擎，
+            // 登录后到第一次点进文本框之间有一段「切得过去但打不出字」的空窗。
+            autostart: true,
             tray_icon: true,
             log_level: "info".into(),
             blocklist: Vec::new(),
@@ -1058,7 +1060,7 @@ mod tests {
         assert!(!s.cloud.next_word);
         assert_eq!(s.cloud.provider, CloudProvider::None);
         assert!(!s.dict.cell_subscribe, "UseCellDict=0");
-        assert!(!s.app.autostart);
+        assert!(s.app.autostart, "默认登录自启：开局就能打字");
     }
 
     #[test]

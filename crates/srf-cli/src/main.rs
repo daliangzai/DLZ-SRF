@@ -5,6 +5,7 @@
 //! 做回归对比都靠它，所以先把它跑通。
 
 mod install;
+mod shortcut;
 
 /// 往 stdout 写一行，写不出去就算了。
 ///
@@ -31,18 +32,20 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 #[derive(Parser)]
-#[command(name = "srf", version, about = "DLZ-SRF 输入法工具链")]
+#[command(name = "DLZ-SRF", version, about = "DLZ-SRF 输入法工具链")]
 struct Cli {
     /// 日志级别（off/error/warn/info/debug/trace）
     #[arg(long, global = true, default_value = "warn")]
     log: String,
 
     #[command(subcommand)]
-    command: Command,
+    command: Option<Command>,
 }
 
 #[derive(Subcommand)]
 enum Command {
+    /// 启动引擎与托盘（双击安装目录里的 DLZ-SRF.exe 时默认执行）
+    Launch,
     /// 词库操作
     Dict {
         #[command(subcommand)]
@@ -110,6 +113,15 @@ enum Command {
         /// 只复制文件，不注册
         #[arg(long)]
         stage_only: bool,
+        /// 创建桌面快捷方式
+        #[arg(long)]
+        desktop_shortcut: bool,
+        /// 不创建开始菜单快捷方式
+        #[arg(long)]
+        no_start_menu_shortcut: bool,
+        /// 开机自动启动：`--autostart true/false`。省略时沿用配置
+        #[arg(long, action = clap::ArgAction::Set)]
+        autostart: Option<bool>,
         /// 安装目录：程序装在 <目录>\bin，配置、词库与用户数据都在它下面
         #[arg(long)]
         install_dir: Option<PathBuf>,
@@ -146,7 +158,7 @@ enum Command {
     Tray,
     /// 常驻运行粘贴板面板：注册全局热键，给游戏等 TSF 进不去的地方用
     Panel {
-        /// 安装目录（找 `bin\srf.exe` 和 `data\lexicon.txt`）。省略时按配置路径推断
+        /// 安装目录（找 `bin\DLZ-SRF.exe` 和 `data\lexicon.txt`）。省略时按配置路径推断
         #[arg(long)]
         dir: Option<PathBuf>,
     },
@@ -401,7 +413,13 @@ fn main() -> Result<()> {
     let cli = Cli::parse();
     init_logging(&cli.log);
 
-    match cli.command {
+    let Some(command) = cli.command else {
+        // 双击安装目录里的启动器：没有子命令时起引擎与托盘，自己立刻退出。
+        return launch();
+    };
+
+    match command {
+        Command::Launch => launch(),
         Command::Dict { action } => match action {
             DictAction::Import {
                 files,
@@ -476,6 +494,9 @@ fn main() -> Result<()> {
         Command::Install {
             dict,
             stage_only,
+            desktop_shortcut,
+            no_start_menu_shortcut,
+            autostart,
             install_dir,
             config_dir,
             dict_dir,
@@ -484,6 +505,9 @@ fn main() -> Result<()> {
         } => install(
             &dict,
             stage_only,
+            desktop_shortcut,
+            !no_start_menu_shortcut,
+            autostart,
             install_dir,
             config_dir,
             dict_dir,
@@ -890,6 +914,34 @@ fn sync_command(action: SyncAction) -> Result<()> {
     Ok(())
 }
 
+/// 启动器：把引擎和托盘拉起来，自己立刻退出。
+///
+/// 安装根目录里的 `DLZ-SRF.exe`、登录自启、开始菜单快捷方式都走这条。
+/// 两个子进程各自带单实例锁，重复双击只会多出两个立刻退出的进程。
+fn launch() -> Result<()> {
+    hide_console();
+    let root = Settings::root_dir();
+    let exe = [
+        root.join("bin").join(install::EXE_NAME),
+        root.join(install::LAUNCHER_NAME),
+    ]
+    .into_iter()
+    .find(|p| p.is_file())
+    .or_else(|| std::env::current_exe().ok())
+    .unwrap_or_else(|| PathBuf::from(install::EXE_NAME));
+
+    let engine_up = srf_ipc::shm::Channel::connect()
+        .map(|c| c.engine_alive())
+        .unwrap_or(false);
+    if !engine_up {
+        srf_client::spawn_detached(&exe, "serve --idle-exit 0");
+    }
+    if srf_ipc::shm::InstanceGuard::try_acquire_named("tray").is_some() {
+        srf_client::spawn_detached(&exe, "tray");
+    }
+    Ok(())
+}
+
 /// 常驻托盘。单实例锁由托盘进程自己拿：第二个进程直接退出，
 /// 否则通知区里会叠出两个一模一样的图标。
 fn tray() -> Result<()> {
@@ -983,6 +1035,9 @@ fn hide_console() {
 fn install(
     dict: &Path,
     stage_only: bool,
+    desktop_shortcut: bool,
+    start_menu_shortcut: bool,
+    autostart: Option<bool>,
     install_dir: Option<PathBuf>,
     config_dir: Option<PathBuf>,
     dict_dir: Option<PathBuf>,
@@ -1038,6 +1093,10 @@ fn install(
     }
     settings.dict.dir = dict_dir.clone();
     settings.dict.user_dir = user_dir.clone();
+    // 安装向导里那个「开机自动启动」开关带下来，落在配置里
+    if let Some(on) = autostart {
+        settings.app.autostart = on;
+    }
     // 先记下安装根，后续程序文件、日志与 TSF 进程都按它定位
     Settings::set_install_root(&root)
         .with_context(|| format!("记录安装目录失败（{}）", root.display()))?;
@@ -1053,14 +1112,42 @@ fn install(
         return Ok(());
     }
     install::register(&dll)?;
+    install::register_arp(&root);
+    let shortcuts = install::apply_shortcuts(&root, desktop_shortcut, start_menu_shortcut);
+    install::apply_autostart(&settings);
+
+    // 装完就把引擎和托盘拉起来：不用等用户切到输入法，也不用再点一次启动器。
+    let exe = root.join("bin").join(install::EXE_NAME);
+    let engine_up = srf_ipc::shm::Channel::connect()
+        .map(|c| c.engine_alive())
+        .unwrap_or(false);
+    if !engine_up {
+        srf_client::spawn_detached(&exe, "serve --idle-exit 0");
+    }
+    if srf_ipc::shm::InstanceGuard::try_acquire_named("tray").is_some() {
+        srf_client::spawn_detached(&exe, "tray");
+    }
+
     println!();
     println!("已安装。按 Win+Space（或点任务栏输入法图标）选「DLZ-SRF 中文输入法」。");
-    println!("第一次切过去时引擎要读词库，约 1 秒后开始出候选。");
+    println!("首次切过去时引擎要读词库，约 1 秒后开始出候选。");
     println!("安装目录：{}", root.display());
+    println!("启动器  ：{}", root.join(install::LAUNCHER_NAME).display());
     println!("配置文件：{}", config_path.display());
     println!("主词库  ：{}", dict_dir.display());
     println!("用户词库：{}", user_dir.display());
-    println!("设置：右键通知区里的输入法图标 → 设置（也可以直接跑 `srf settings`）。");
+    for path in &shortcuts {
+        println!("快捷方式：{}", path.display());
+    }
+    println!(
+        "开机自启：{}",
+        if settings.app.autostart {
+            "已开启"
+        } else {
+            "未开启"
+        }
+    );
+    println!("设置：右键通知区里的输入法图标 → 设置（或双击启动器后从托盘进入）。");
     Ok(())
 }
 
