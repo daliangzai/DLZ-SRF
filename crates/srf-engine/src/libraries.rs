@@ -42,7 +42,7 @@ pub struct LibraryMeta {
     pub id: String,
     /// 界面上显示的名字。
     pub name: String,
-    /// `rime-ice` / `scel` / `text`。
+    /// `rime-ice` / `scel` / `text` / `bdict` / `thuocl` / `english`。
     pub kind: String,
     /// 来源：本地文件路径或仓库地址。
     pub source: String,
@@ -87,6 +87,9 @@ impl LibraryMeta {
             "rime-ice" => "雾凇拼音",
             "scel" => "细胞词库",
             "kvd" => "KVD 文本",
+            "bdict" => "百度词库",
+            "thuocl" => "THUOCL 词库",
+            "english" => "英文词库",
             _ => "文本词库",
         }
     }
@@ -479,9 +482,24 @@ pub fn import_file(
     path: &Path,
 ) -> Result<(LibraryMeta, ImportReport), String> {
     let data = std::fs::read(path).map_err(|e| format!("读取 {} 失败：{e}", path.display()))?;
+    let bdict = data.starts_with(b"biptbdsw");
+    if bdict {
+        return import_baidu_with_parser(user_dir, table, path, &data);
+    }
+    if let Some(words) = parse_english_weighted(&data) {
+        return import_english_words(user_dir, path, &data, &words);
+    }
     let is_scel =
         data.len() >= 4 && u32::from_le_bytes([data[0], data[1], data[2], data[3]]) == 0x1540;
-    let dict = crate::scel::read_file(path)?;
+    let thuocl_source = is_thuocl_word_list(&data);
+    let dict = if thuocl_source {
+        read_thuocl_text(&data, path)?
+    } else {
+        crate::scel::read_file(path)?
+    };
+    if thuocl_source {
+        return import_thuocl_file(user_dir, path, &data, dict);
+    }
     let mut report = ImportReport::default();
     let mut seen = HashSet::new();
     let mut kvd = String::from("# srf-lexicon v1\n");
@@ -537,7 +555,12 @@ pub fn import_file(
 
     let dir = library_dir(user_dir, &id);
     std::fs::create_dir_all(&dir).map_err(|e| format!("创建 {} 失败：{e}", dir.display()))?;
-    save_dict(user_dir, &id, &kvd)?;
+    if report.kept > 0 {
+        save_dict(user_dir, &id, &kvd)?;
+    } else {
+        std::fs::write(library_dir(user_dir, &id).join(DICT_FILE), "")
+            .map_err(|e| format!("写入空词库失败：{e}"))?;
+    }
 
     let ext = path
         .extension()
@@ -566,12 +589,309 @@ pub fn import_file(
     Ok((meta, report))
 }
 
+/// 英文词表格式：每行 `ASCII 单词<Tab>正整数权重`，允许 # 注释与空行。
+/// 只接受纯字母单词，避免把 THUOCL 词频或普通中文文本误识别为英文词库。
+pub fn parse_english_weighted(data: &[u8]) -> Option<Vec<(String, u32)>> {
+    let text = std::str::from_utf8(data.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(data)).ok()?;
+    let mut words = Vec::new();
+    let mut seen = HashSet::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let (word, weight) = line.split_once('\t')?;
+        let weight: u32 = weight.trim().parse().ok()?;
+        if word.is_empty() || !word.bytes().all(|c| c.is_ascii_alphabetic()) || weight == 0 {
+            return None;
+        }
+        if seen.insert(word.to_ascii_lowercase()) {
+            words.push((word.to_string(), weight));
+        }
+    }
+    (!words.is_empty()).then_some(words)
+}
+
+fn import_english_words(
+    user_dir: &Path,
+    path: &Path,
+    data: &[u8],
+    words: &[(String, u32)],
+) -> Result<(LibraryMeta, ImportReport), String> {
+    let title = path
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "英文词库".into());
+    let id = choose_id(user_dir, &slug_id(&title), "english", path);
+    let old = read_meta(user_dir, &id).ok();
+    let dir = library_dir(user_dir, &id);
+    std::fs::create_dir_all(&dir).map_err(|e| format!("创建 {} 失败：{e}", dir.display()))?;
+    let text = words
+        .iter()
+        .map(|(word, weight)| format!("{word}\t{weight}\n"))
+        .collect::<String>();
+    save_dict(user_dir, &id, &text)?;
+    let raw_file = "original.txt";
+    std::fs::write(dir.join(raw_file), data).map_err(|e| format!("保存英文原文件失败：{e}"))?;
+    let meta = LibraryMeta {
+        id,
+        name: title,
+        kind: "english".into(),
+        source: path.display().to_string(),
+        updated_at: now_string(),
+        entries: words.len(),
+        enabled: old.as_ref().map(|m| m.enabled).unwrap_or(true),
+        weight_scale: old.as_ref().map(|m| m.weight_scale).unwrap_or(1.0),
+        raw_file: raw_file.into(),
+        note: "英文前缀补全（词条权重见 dict.txt）".into(),
+        ..Default::default()
+    };
+    save_meta(user_dir, &meta)?;
+    Ok((
+        meta,
+        ImportReport {
+            kept: words.len(),
+            ..Default::default()
+        },
+    ))
+}
+
+/// Validate a Baidu dictionary and return its parsed entry count without writing files.
+pub fn inspect_bdict(data: &[u8]) -> Result<usize, String> {
+    cidian::bdict::parse(data)
+        .map(|dict| dict.entries.len())
+        .map_err(|e| e.to_string())
+}
+
+fn import_baidu_with_parser(
+    user_dir: &Path,
+    table: &SyllableTable,
+    path: &Path,
+    data: &[u8],
+) -> Result<(LibraryMeta, ImportReport), String> {
+    let parsed = cidian::bdict::parse(data)
+        .map_err(|e| format!("解析百度 bdict {} 失败：{e}", path.display()))?;
+    if parsed.entries.is_empty() {
+        return Err(format!(
+            "{} 没有词条记录，保留现有用户词库不变",
+            path.display()
+        ));
+    }
+    let title = parsed
+        .metadata
+        .name
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| {
+            path.file_stem()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "百度词库".into())
+        });
+    let mut report = ImportReport::default();
+    let mut seen = HashSet::new();
+    let mut kvd = String::from("# srf-lexicon v1\n");
+    let mut english = Vec::new();
+    for (order, entry) in parsed.entries.iter().enumerate() {
+        if entry.word.len() > 1 && entry.word.bytes().all(|b| b.is_ascii_alphabetic()) {
+            if seen.insert(entry.word.to_ascii_lowercase()) {
+                english.push(entry.word.clone());
+            } else {
+                report.skipped_duplicate += 1;
+            }
+            continue;
+        }
+        if entry.word.chars().any(|c| c.is_ascii()) {
+            report.skipped_ascii += 1;
+            continue;
+        }
+        let syllables = if entry.code.len() == entry.word.chars().count() {
+            entry.code.clone()
+        } else if entry.code.len() == 1 {
+            entry.code[0].split('\'').map(str::to_string).collect()
+        } else {
+            report.skipped_len += 1;
+            continue;
+        };
+        if syllables.len() != entry.word.chars().count() {
+            report.skipped_len += 1;
+            continue;
+        }
+        if !syllables
+            .iter()
+            .all(|s| !s.is_empty() && table.lookup(s).is_some())
+        {
+            report.skipped_syllable += 1;
+            continue;
+        }
+        if !seen.insert(entry.word.clone()) {
+            report.skipped_duplicate += 1;
+            continue;
+        }
+        let weight = entry
+            .weight
+            .unwrap_or_else(|| 600u32.saturating_sub(order as u32).max(20));
+        kvd.push_str(&format!(
+            "{}\t{}\t{}\n",
+            entry.word,
+            syllables.join(" "),
+            weight
+        ));
+        report.kept += 1;
+    }
+    if report.kept == 0 && english.is_empty() {
+        return Err(format!(
+            "{} 解析成功，但没有可用于中文候选或英文补全的词条",
+            path.display()
+        ));
+    }
+    let kind = "bdict";
+    let id = choose_id(user_dir, &slug_id(&title), kind, path);
+    let old = read_meta(user_dir, &id).ok();
+    let dir = library_dir(user_dir, &id);
+    std::fs::create_dir_all(&dir).map_err(|e| format!("创建 {} 失败：{e}", dir.display()))?;
+    save_dict(user_dir, &id, &kvd)?;
+    std::fs::write(dir.join("english.txt"), english.join("\n"))
+        .map_err(|e| format!("写入英文词库失败：{e}"))?;
+    let raw_file = "original.bdict";
+    std::fs::write(dir.join(raw_file), data).map_err(|e| format!("保存原文件失败：{e}"))?;
+    let meta = LibraryMeta {
+        id: id.clone(),
+        name: title,
+        kind: kind.into(),
+        source: path.display().to_string(),
+        updated_at: now_string(),
+        entries: report.kept + english.len(),
+        enabled: old.as_ref().map(|m| m.enabled).unwrap_or(true),
+        weight_scale: old.as_ref().map(|m| m.weight_scale).unwrap_or(1.0),
+        commit: String::new(),
+        raw_file: raw_file.into(),
+        note: format!(
+            "百度 bdict；中文 {} 条，英文 {} 条",
+            report.kept,
+            english.len()
+        ),
+    };
+    save_meta(user_dir, &meta)?;
+    Ok((meta, report))
+}
+
+fn read_thuocl_text(data: &[u8], path: &Path) -> Result<crate::scel::DictFile, String> {
+    let text = String::from_utf8_lossy(data.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(data));
+    let entries = text
+        .lines()
+        .filter_map(|line| {
+            let word = line.split('\t').next()?.trim();
+            (!word.is_empty()).then(|| crate::scel::ScelEntry {
+                word: word.to_string(),
+                syllables: Vec::new(),
+                order: 0,
+            })
+        })
+        .collect::<Vec<_>>();
+    if entries.is_empty() {
+        return Err(format!("{} 里没有识别出词条", path.display()));
+    }
+    Ok(crate::scel::DictFile {
+        title: path
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+        entries,
+    })
+}
+
+/// 识别 THUOCL 原始「词 + Tab + 频次」格式。
+pub fn is_thuocl_word_list(data: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(data.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(data));
+    let lines: Vec<_> = text
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .take(20)
+        .collect();
+    !lines.is_empty()
+        && lines.iter().all(|line| {
+            let cols: Vec<_> = line.split('\t').collect();
+            cols.len() >= 2
+                && !cols[0].trim().is_empty()
+                && cols.get(1).is_some_and(|c| c.trim().parse::<u64>().is_ok())
+        })
+}
+
+/// 存档无拼音的原始词条，等待用户提供拼音来源。
+fn import_thuocl_file(
+    user_dir: &Path,
+    path: &Path,
+    data: &[u8],
+    dict: crate::scel::DictFile,
+) -> Result<(LibraryMeta, ImportReport), String> {
+    let mut seen = HashSet::new();
+    let mut words = Vec::new();
+    for entry in dict.entries {
+        let word = entry.word.trim();
+        if word.is_empty() {
+            continue;
+        }
+        if !seen.insert(word.to_ascii_lowercase()) {
+            continue;
+        }
+        words.push(format!("{word}\t\t{}", entry.order));
+    }
+    if words.is_empty() {
+        return Err(format!("{} 里没有可用词条", path.display()));
+    }
+    let title = if dict.title.trim().is_empty()
+        || dict.title == path.file_name().unwrap_or_default().to_string_lossy()
+    {
+        path.file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "THUOCL 词库".into())
+    } else {
+        strip_known_ext(dict.title.trim()).to_string()
+    };
+    let kind = "thuocl";
+    let id = choose_id(user_dir, &slug_id(&title), kind, path);
+    let old = read_meta(user_dir, &id).ok();
+    let dir = library_dir(user_dir, &id);
+    std::fs::create_dir_all(&dir).map_err(|e| format!("创建 {} 失败：{e}", dir.display()))?;
+    let dict_path = library_dir(user_dir, &id).join(DICT_FILE);
+    let mut text = String::from("# srf-lexicon v1\n");
+    for line in &words {
+        text.push_str(line);
+        text.push('\n');
+    }
+    std::fs::write(&dict_path, text)
+        .map_err(|e| format!("写入 {} 失败：{e}", dict_path.display()))?;
+    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("dat");
+    let raw_file = format!("original.{}", ext.to_ascii_lowercase());
+    std::fs::write(dir.join(&raw_file), data).map_err(|e| format!("保存原始文件失败：{e}"))?;
+    let meta = LibraryMeta {
+        id: id.clone(),
+        name: title,
+        kind: kind.into(),
+        source: path.display().to_string(),
+        updated_at: now_string(),
+        entries: words.len(),
+        enabled: false,
+        weight_scale: old.as_ref().map(|m| m.weight_scale).unwrap_or(1.0),
+        commit: String::new(),
+        raw_file,
+        note: "THUOCL IT 中文词条，需拼音后供中文候选使用".into(),
+    };
+    save_meta(user_dir, &meta)?;
+    Ok((
+        meta,
+        ImportReport {
+            kept: words.len(),
+            ..ImportReport::default()
+        },
+    ))
+}
+
 /// 批量导入时认的词库文件扩展名。
-const IMPORTABLE_EXTS: &[&str] = &["scel", "txt", "dict", "kvd"];
+const IMPORTABLE_EXTS: &[&str] = &["scel", "txt", "dict", "kvd", "bdict"];
 
 /// 收集文件夹（含子文件夹，最多下钻 8 层）里可批量导入的词库文件，按路径排序。
 ///
-/// 只按扩展名筛：`.scel`、`.txt`、`.dict`、`.kvd`。读不出来的文件留给
+/// 只按扩展名筛：`.scel`、`.txt`、`.dict`、`.bdict`、`.kvd`。读不出来的文件留给
 /// [`import_folder`] 记成失败项，不影响其他文件。
 pub fn collect_import_files(dir: &Path) -> Result<Vec<PathBuf>, String> {
     if !dir.is_dir() {
@@ -633,7 +953,7 @@ pub fn import_folder(
     let files = collect_import_files(dir)?;
     if files.is_empty() {
         return Err(format!(
-            "{} 里没有找到词库文件（支持 .scel / .txt / .dict / .kvd）",
+            "{} 里没有找到词库文件（支持 .scel / .txt / .dict / .bdict / .kvd）",
             dir.display()
         ));
     }
@@ -679,11 +999,42 @@ pub fn load_enabled(
     user_dir: &Path,
 ) -> Vec<LoadedLibrary> {
     let mut out = Vec::new();
+    let mut english_sources = Vec::new();
     for meta in list(user_dir) {
-        if !meta.enabled {
+        if !meta.enabled || meta.kind == "thuocl" {
             continue;
         }
         let path = dict_path(user_dir, &meta.id);
+        if matches!(meta.kind.as_str(), "english") {
+            if let Ok(text) = std::fs::read_to_string(&path) {
+                english_sources.push(text);
+                out.push(LoadedLibrary {
+                    meta,
+                    added: 0,
+                    merged: 0,
+                    skipped: 0,
+                });
+            } else {
+                tracing::warn!(id = %meta.id, "英文词库读不出来，已跳过");
+            }
+            continue;
+        }
+        if meta.kind == "bdict" {
+            if let Ok(text) = std::fs::read_to_string(&path) {
+                let (added, merged, skipped) =
+                    lex.load_library_str(&text, table, meta.weight_scale);
+                if let Ok(english) = std::fs::read_to_string(path.with_file_name("english.txt")) {
+                    english_sources.push(english);
+                }
+                out.push(LoadedLibrary {
+                    meta,
+                    added,
+                    merged,
+                    skipped,
+                });
+            }
+            continue;
+        }
         match lex.load_library_file(&path, table, meta.weight_scale) {
             Ok((added, merged, skipped)) => out.push(LoadedLibrary {
                 meta,
@@ -696,12 +1047,201 @@ pub fn load_enabled(
             }
         }
     }
+    crate::en_dict::load_user_words(&english_sources.join("\n"));
     out
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    static LOAD_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn weighted_english_file_imports_and_is_used_for_completion() {
+        let _guard = LOAD_LOCK.lock().unwrap();
+        let user = temp_user("english-weighted");
+        let source = user.join("english.txt");
+        std::fs::write(
+            &source,
+            "# test\nzzqalpha\t3\nzzqbeta\t1\nzzqgamma\t3\nzzqalpha\t9\n",
+        )
+        .unwrap();
+        let (meta, report) = import_file(&user, &table(), &source).unwrap();
+        assert_eq!(meta.kind, "english");
+        assert_eq!(report.kept, 3);
+        assert_eq!(
+            std::fs::read_to_string(dict_path(&user, &meta.id)).unwrap(),
+            "zzqalpha\t3\nzzqbeta\t1\nzzqgamma\t3\n"
+        );
+        load_enabled(&mut Lexicon::new(), &table(), &user);
+        let candidates = crate::en_dict::prefix_candidates("zzq", 10);
+        assert_eq!(candidates, ["zzqalpha", "zzqgamma", "zzqbeta"]);
+        std::fs::remove_dir_all(user).unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires SRF_BDICT_SAMPLES pointing to local Baidu samples"]
+    fn local_baidu_samples_are_validated_without_touching_user_data() {
+        let samples =
+            PathBuf::from(std::env::var_os("SRF_BDICT_SAMPLES").expect("sample directory"));
+        let user = temp_user("local-baidu");
+        for name in [
+            "dict_file_6972_20160330010440_1.0.2.bdict",
+            "dict_file_6973_20160330010549_1.0.1.bdict",
+            "dict_file_3050_20131112231702_1.0.0.bdict",
+        ] {
+            let result = import_file(&user, &table(), &samples.join(name));
+            println!("{name}: {result:?}");
+            assert!(
+                result.is_err(),
+                "sample support changed: review expected result"
+            );
+        }
+        assert!(list(&user).is_empty());
+        assert!(!dicts_dir(&user).exists());
+        std::fs::remove_dir_all(user).unwrap();
+    }
+
+    fn baidu_fixture(words: &[&str]) -> Vec<u8> {
+        let mut data = vec![0; 0x350];
+        data[..8].copy_from_slice(b"biptbdsw");
+        data[8..12].copy_from_slice(&1u32.to_le_bytes());
+        // Regular entry: ni + hao, followed by two UTF-16 characters.
+        data.extend_from_slice(&[2, 0, 100, 0, 11, 29, 5, 13]);
+        for unit in "你好".encode_utf16() {
+            data.extend_from_slice(&unit.to_le_bytes());
+        }
+        let english_offset = data.len() as u32;
+        for word in words {
+            data.extend_from_slice(&(word.len() as u16).to_le_bytes());
+            data.extend_from_slice(&100u16.to_le_bytes());
+            data.extend_from_slice(word.as_bytes());
+        }
+        let english_size = data.len() as u32 - english_offset;
+        for (at, value) in [
+            (0x40, 0x350u32),
+            (0x44, 12),
+            (0x70, 1),
+            (0x50, english_offset),
+            (0x54, english_size),
+            (0x74, words.len() as u32),
+        ] {
+            data[at..at + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        data
+    }
+
+    #[test]
+    fn baidu_roundtrip_filters_deduplicates_and_clears_old_english() {
+        let _guard = LOAD_LOCK.lock().unwrap();
+        let user = temp_user("baidu");
+        let src = user.join("sample.bdict");
+        let t = table();
+        std::fs::write(&src, baidu_fixture(&["ZzqAlpha", "zzqalpha", "two words"])).unwrap();
+        let (meta, report) = import_file(&user, &t, &src).unwrap();
+        assert_eq!(report.kept, 1);
+        assert_eq!(report.skipped_duplicate, 1);
+        assert_eq!(report.skipped_ascii, 1);
+        assert_eq!(meta.entries, 2);
+        let mut lex = Lexicon::new();
+        load_enabled(&mut lex, &t, &user);
+        let ids = lex.by_syls(&[t.lookup("ni").unwrap(), t.lookup("hao").unwrap()]);
+        assert_eq!(lex.word(ids[0]).text, "你好");
+        assert_eq!(crate::en_dict::prefix_candidates("zzq", 10), ["ZzqAlpha"]);
+        set_enabled(&user, &meta.id, false).unwrap();
+        std::fs::write(&src, baidu_fixture(&[])).unwrap();
+        let (again, _) = import_file(&user, &t, &src).unwrap();
+        assert!(!again.enabled);
+        assert_eq!(again.entries, 1);
+        assert_eq!(
+            std::fs::read_to_string(library_dir(&user, &meta.id).join("english.txt")).unwrap(),
+            ""
+        );
+        load_enabled(&mut Lexicon::new(), &t, &user);
+        assert!(crate::en_dict::prefix_candidates("zzq", 10).is_empty());
+        std::fs::remove_dir_all(user).unwrap();
+    }
+
+    #[test]
+    fn invalid_baidu_preserves_existing_library_and_rejects_empty() {
+        let user = temp_user("baidu-invalid");
+        let src = user.join("sample.bdict");
+        let t = table();
+        std::fs::write(&src, baidu_fixture(&["ZzqAlpha"])).unwrap();
+        let (meta, _) = import_file(&user, &t, &src).unwrap();
+        let before = std::fs::read(dict_path(&user, &meta.id)).unwrap();
+        let old_meta = std::fs::read(meta_path(&user, &meta.id)).unwrap();
+        std::fs::write(&src, b"biptbdsw").unwrap();
+        assert!(import_file(&user, &t, &src).is_err());
+        assert_eq!(std::fs::read(dict_path(&user, &meta.id)).unwrap(), before);
+        assert_eq!(std::fs::read(meta_path(&user, &meta.id)).unwrap(), old_meta);
+        let mut empty = vec![0; 0x350];
+        empty[..8].copy_from_slice(b"biptbdsw");
+        empty[8..12].copy_from_slice(&1u32.to_le_bytes());
+        let empty_src = user.join("empty.bdict");
+        std::fs::write(&empty_src, empty).unwrap();
+        assert!(import_file(&user, &t, &empty_src).is_err());
+        assert_eq!(list(&user).len(), 1);
+        std::fs::remove_dir_all(user).unwrap();
+    }
+
+    #[test]
+    fn enabled_english_libraries_are_aggregated_and_disabled_words_removed() {
+        let _guard = LOAD_LOCK.lock().unwrap();
+        let user = temp_user("english-many");
+        for (id, kind, word) in [("one", "english", "ZzqAlpha"), ("two", "bdict", "ZzqBeta")] {
+            save_dict(
+                &user,
+                id,
+                if kind == "english" {
+                    word
+                } else {
+                    "# srf-lexicon v1\n"
+                },
+            )
+            .unwrap();
+            if kind == "bdict" {
+                std::fs::write(library_dir(&user, id).join("english.txt"), word).unwrap();
+            }
+            save_meta(
+                &user,
+                &LibraryMeta {
+                    id: id.into(),
+                    kind: kind.into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        }
+        let t = table();
+        load_enabled(&mut Lexicon::new(), &t, &user);
+        let hits = crate::en_dict::prefix_candidates("zzq", 10);
+        assert!(hits.contains(&"ZzqAlpha".to_string()) && hits.contains(&"ZzqBeta".to_string()));
+        set_enabled(&user, "one", false).unwrap();
+        load_enabled(&mut Lexicon::new(), &t, &user);
+        assert_eq!(crate::en_dict::prefix_candidates("zzq", 10), ["ZzqBeta"]);
+        set_enabled(&user, "two", false).unwrap();
+        load_enabled(&mut Lexicon::new(), &t, &user);
+        assert!(crate::en_dict::prefix_candidates("zzq", 10).is_empty());
+        std::fs::remove_dir_all(user).unwrap();
+    }
+
+    #[test]
+    fn thuocl_is_archived_without_entering_candidates() {
+        let _guard = LOAD_LOCK.lock().unwrap();
+        let user = temp_user("thuocl");
+        let src = user.join("THUOCL_it.txt");
+        std::fs::write(&src, "数据库\t100\nIPv6\t50\n").unwrap();
+        let t = table();
+        let (meta, _) = import_file(&user, &t, &src).unwrap();
+        assert_eq!(meta.kind, "thuocl");
+        assert_eq!(meta.entries, 2);
+        assert!(!meta.enabled);
+        set_enabled(&user, &meta.id, true).unwrap();
+        assert!(load_enabled(&mut Lexicon::new(), &t, &user).is_empty());
+        std::fs::remove_dir_all(user).unwrap();
+    }
 
     fn table() -> SyllableTable {
         SyllableTable::new(&[])
@@ -732,6 +1272,7 @@ mod tests {
 
     #[test]
     fn import_text_creates_managed_library_and_roundtrips() {
+        let _guard = LOAD_LOCK.lock().unwrap();
         let user = temp_user("import");
         let src = user.join("sample.txt");
         std::fs::write(
@@ -793,6 +1334,7 @@ mod tests {
 
     #[test]
     fn library_entries_merge_weight_with_main_lexicon() {
+        let _guard = LOAD_LOCK.lock().unwrap();
         let user = temp_user("merge");
         let t = table();
         let dir = library_dir(&user, "extra");

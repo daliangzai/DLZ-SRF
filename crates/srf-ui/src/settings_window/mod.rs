@@ -49,9 +49,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow, SetTimer, SetWindowLongPtrW,
     SetWindowPos, ShowWindow, TranslateMessage, WINDOW_STYLE, WM_CHAR, WM_CLOSE, WM_CREATE,
     WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST, WM_PAINT, WM_PRINTCLIENT, WM_SIZE,
-    WM_TIMER, WNDCLASSW, WS_EX_APPWINDOW, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU,
-    WS_THICKFRAME,
+    WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST, WM_PAINT, WM_PRINTCLIENT,
+    WM_SETTINGCHANGE, WM_SIZE, WM_THEMECHANGED, WM_TIMER, WNDCLASSW, WS_EX_APPWINDOW,
+    WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
 };
 use windows::core::{PCWSTR, Result, w};
 
@@ -69,6 +69,8 @@ const TIMER_TOAST: usize = 1;
 /// 后台线程不直接碰窗口也不 `PostMessage`：窗口随时可能被销毁，轮询只发生在
 /// 窗口自己的消息循环里，收消息的通道随 `WindowState` 一起释放。
 const TIMER_JOB: usize = 2;
+/// 系统主题变化的兜底检查：部分 Windows 主题工具只改注册表，不广播设置消息。
+const TIMER_SYSTEM_THEME: usize = 3;
 
 /// 自检消息：`wparam` = `Id` 的序号，`lparam` = 新值（布尔取 0/1，整数直接用）。
 ///
@@ -275,13 +277,15 @@ impl WindowState {
     }
 
     fn recompute_dark(&mut self) {
-        let a = &self.settings.appearance;
-        self.dark = if a.follow_system_theme {
-            self.runtime.system_dark
-        } else {
-            // 没有显式选择时按深色处理：和旧版「不跟随就固定深色」一致
-            a.fixed_dark.unwrap_or(true)
-        };
+        self.dark = resolve_dark(&self.settings.appearance, self.runtime.system_dark);
+    }
+
+    /// 系统颜色改变时更新快照；手动指定主题仍以用户设置为准。
+    fn refresh_system_theme(&mut self) -> bool {
+        self.runtime.system_dark = theme::system_dark();
+        let previous = self.dark;
+        self.recompute_dark();
+        previous != self.dark
     }
 
     /// 全局字体改了就把整组界面字体重建一遍。
@@ -307,6 +311,15 @@ impl WindowState {
         unsafe {
             SetTimer(Some(self.hwnd), TIMER_TOAST, 2600, None);
         }
+    }
+}
+
+fn resolve_dark(appearance: &srf_config::Appearance, system_dark: bool) -> bool {
+    if appearance.follow_system_theme {
+        system_dark
+    } else {
+        // 没有显式选择时按深色处理：和旧版「不跟随就固定深色」一致
+        appearance.fixed_dark.unwrap_or(true)
     }
 }
 
@@ -483,6 +496,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                         ));
                         st.recompute_dark();
                         style_caption(hwnd, st.dark);
+                        let _ = SetTimer(Some(hwnd), TIMER_SYSTEM_THEME, 1500, None);
                     }
                 }
                 LRESULT(0)
@@ -504,6 +518,15 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                 LRESULT(0)
             }
             WM_ERASEBKGND => LRESULT(1),
+            WM_SETTINGCHANGE | WM_THEMECHANGED => {
+                if let Some(st) = state_of(hwnd) {
+                    if st.refresh_system_theme() {
+                        style_caption(hwnd, st.dark);
+                        let _ = InvalidateRect(Some(hwnd), None, false);
+                    }
+                }
+                LRESULT(0)
+            }
             WM_TIMER => {
                 if wparam.0 == TIMER_TOAST {
                     if let Some(st) = state_of(hwnd) {
@@ -513,6 +536,14 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                     }
                 } else if wparam.0 == TIMER_JOB {
                     poll_job(hwnd);
+                } else if wparam.0 == TIMER_SYSTEM_THEME {
+                    if let Some(st) = state_of(hwnd)
+                        && st.settings.appearance.follow_system_theme
+                        && st.refresh_system_theme()
+                    {
+                        style_caption(hwnd, st.dark);
+                        let _ = InvalidateRect(Some(hwnd), None, false);
+                    }
                 }
                 LRESULT(0)
             }
@@ -932,6 +963,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                 }
                 let _ = KillTimer(Some(hwnd), TIMER_TOAST);
                 let _ = KillTimer(Some(hwnd), TIMER_JOB);
+                let _ = KillTimer(Some(hwnd), TIMER_SYSTEM_THEME);
                 PostQuitMessage(0);
                 LRESULT(0)
             }
@@ -1138,7 +1170,11 @@ unsafe fn on_click(hwnd: HWND, pt: POINT) {
             }
         }
         // 任何点击都可能改变配色（主题、主题色）与布局（级联禁用）
+        let old_dark = st.dark;
         st.recompute_dark();
+        if st.dark != old_dark {
+            style_caption(hwnd, st.dark);
+        }
         // 「全局字体」换了要立刻重建设置窗自己的字体，所见即所得
         st.sync_ui_font();
         let _ = InvalidateRect(Some(hwnd), None, false);
@@ -1518,6 +1554,7 @@ fn run_action(st: &mut WindowState, action: Action) {
         Action::OpenUserDir => open_path(&st.runtime.user_dir),
         Action::OpenConfig => open_path(&st.path),
         Action::OpenStats => open_path(&st.runtime.stats_path),
+        Action::OpenGitHub => open_path(std::path::Path::new(spec::GITHUB_URL)),
         Action::PickConfigDir => pick_config_dir(st),
         Action::PickDictDir => pick_dict_dir(st),
         Action::PickUserDir => pick_user_dir(st),
@@ -2493,7 +2530,7 @@ fn pick_dict_file(hwnd: HWND) -> Option<String> {
         GetOpenFileNameW, OFN_FILEMUSTEXIST, OFN_HIDEREADONLY, OFN_PATHMUSTEXIST, OPENFILENAMEW,
     };
     let filter: Vec<u16> =
-        "词库文件 (*.scel;*.txt;*.dict)\0*.scel;*.txt;*.dict\0所有文件 (*.*)\0*.*\0\0"
+        "词库文件 (*.scel;*.txt;*.dict;*.bdict)\0*.scel;*.txt;*.dict;*.bdict\0所有文件 (*.*)\0*.*\0\0"
             .encode_utf16()
             .collect();
     let mut buf = [0u16; 4096];
@@ -2790,5 +2827,18 @@ mod tests {
         assert!(ChipEdit::parse("zh=z1").is_err(), "含数字");
         assert!(ChipEdit::parse("z=z").is_err(), "两侧相同");
         assert!(ChipEdit::parse("abcdefg=z").is_err(), "超过 5 个字母");
+    }
+
+    #[test]
+    fn follow_system_theme_uses_live_system_color_and_fixed_mode_stays_fixed() {
+        let mut appearance = Settings::default().appearance;
+        appearance.follow_system_theme = true;
+        appearance.fixed_dark = Some(true);
+        assert!(!resolve_dark(&appearance, false));
+        assert!(resolve_dark(&appearance, true));
+        appearance.follow_system_theme = false;
+        assert!(resolve_dark(&appearance, false));
+        appearance.fixed_dark = Some(false);
+        assert!(!resolve_dark(&appearance, true));
     }
 }

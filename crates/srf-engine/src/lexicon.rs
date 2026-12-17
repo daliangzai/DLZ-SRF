@@ -21,7 +21,7 @@ use std::path::Path;
 pub struct Word {
     pub text: String,
     /// 音节序列。长度即"词跨几个音节"。
-    pub syls: Vec<Syl>,
+    pub syls: Box<[Syl]>,
     /// 权重，取对数前的原始分。
     pub weight: f32,
     /// 该词是否来自用户层（用于 UI 标记）。
@@ -35,9 +35,11 @@ type InitialKey = String;
 pub struct Lexicon {
     words: Vec<Word>,
     /// `Vec<Syl>` → 词条下标。用 `Vec<u16>` 直接做 HashMap 键，比打包成 u64 省事。
-    by_syllables: HashMap<Vec<Syl>, Vec<u32>>,
+    by_syllables: HashMap<Box<[Syl]>, Vec<u32>>,
     /// 简拼 → 词条下标。
     by_initials: HashMap<InitialKey, Vec<u32>>,
+    /// 九字以上自造句的完整拼音索引。
+    by_long_pinyin: HashMap<String, Vec<u32>>,
     /// 混拼 → 词条下标：前面几个音节打全拼，后面的只打首字母。
     ///
     /// `中国` → `zhongg`、`zhongguo`；`北京大学` → `beijdx`、`beijingdx`、
@@ -127,7 +129,7 @@ impl Lexicon {
         }
         let w = weight.max(0.0) as f64;
         if merge {
-            let existing = self.by_syllables.get(&syls).and_then(|ids| {
+            let existing = self.by_syllables.get(syls.as_slice()).and_then(|ids| {
                 ids.iter()
                     .copied()
                     .find(|&id| self.words[id as usize].text == text)
@@ -149,11 +151,20 @@ impl Lexicon {
         let id = self.words.len() as u32;
         let initials: String = syllables.iter().filter_map(|s| s.chars().next()).collect();
 
-        self.by_syllables.entry(syls.clone()).or_default().push(id);
+        self.by_syllables
+            .entry(syls.clone().into_boxed_slice())
+            .or_default()
+            .push(id);
         // 单字不建简拼索引：一个字母对应几百个字，查了也没意义
         if syllables.len() > 1 {
             self.by_initials.entry(initials).or_default().push(id);
             self.index_mixed(id, syllables);
+            if user && syllables.len() > 8 {
+                self.by_long_pinyin
+                    .entry(syllables.concat())
+                    .or_default()
+                    .push(id);
+            }
         }
         self.total_weight += w;
         for &syl in &syls {
@@ -164,7 +175,7 @@ impl Lexicon {
         }
         self.words.push(Word {
             text: text.to_string(),
-            syls,
+            syls: syls.into_boxed_slice(),
             weight,
             user,
         });
@@ -195,6 +206,13 @@ impl Lexicon {
     pub fn by_initials(&self, initials: &str) -> &[u32] {
         self.by_initials
             .get(initials)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
+    pub fn by_long_pinyin(&self, pinyin: &str) -> &[u32] {
+        self.by_long_pinyin
+            .get(pinyin)
             .map(Vec::as_slice)
             .unwrap_or(&[])
     }

@@ -112,11 +112,8 @@ const MAX_SPANS: usize = 96;
 /// 一个词最多跨几个音节。与导入器默认的 `max_syllables` 对齐，否则长词导进来也永远用不上。
 const MAX_WORD_SYLLABLES: usize = 12;
 
-/// 自造词最多几个汉字。
-///
-/// 与混拼索引的上限（8 个音节）对齐：再长的词用户只会整串打，学到也用不上，
-/// 却会一直占着学习文件。
-const MAX_PHRASE_CHARS: usize = 8;
+/// 自造长句最多 16 字；输入串最多 96 字母，足够容纳常见的整句读音。
+const MAX_PHRASE_CHARS: usize = 16;
 /// 一个音节最多几个字母（`zhuang` 六个）。
 const MAX_SYLLABLE_LEN: usize = 6;
 /// 自造词入库时的权重。词库中位数约 1900、九十分位约 26000，所以 800 让新词
@@ -163,7 +160,7 @@ fn is_sentence_final(c: char) -> bool {
 }
 
 /// 输入串长度上限（字母数）。超过就是误触或粘贴，直接交还应用。
-pub const MAX_INPUT: usize = 64;
+pub const MAX_INPUT: usize = 96;
 
 #[derive(Debug, Clone)]
 struct State {
@@ -646,6 +643,16 @@ impl Engine {
                 merge_unique(&mut out, extra, limit);
             }
         }
+        // 长句的全拼/简拼走精确用户索引；常规搜索的句子跨度及混拼枚举有更低上限。
+        let extra = self.learned_phrase_candidates(&normalized, limit);
+        for cand in extra.into_iter().rev() {
+            if !out
+                .iter()
+                .any(|old| old.text == cand.text && old.consumed == cand.consumed)
+            {
+                out.insert(0, cand);
+            }
+        }
         // 通用混拼：每个音节都可以全拼或只打首字母，全拼不必集中在开头。
         // `zmyangl` = z + m + yang + l → 怎么样了；`zmyang` 里的 `yang`
         // 是完整音节，按旧索引（全拼前缀 + 首字母后缀）查不到。
@@ -846,9 +853,8 @@ impl Engine {
     /// 选中哪一组就只上屏那一组，后面的继续组字。三字词不在词库里时，
     /// 这是唯一能逐字挑出一条新词组的路子。
     ///
-    /// 返回两组：`front` 是第一个音节的候选（单字，插在整句候选之后、最显眼的位置），
-    /// `back` 是更长前缀的候选（放在末尾，够得着但不挤占整句的位置）。
-    /// 只有两个音节时第一个音节也归到 `back`——两个字直接分两段打更快。
+    /// 返回两组：`front` 是第一个音节的候选（单字，插在整句候选之后），
+    /// `back` 是更长前缀的候选（放在末尾）。
     ///
     /// `top` 是整句首选，第一个音节里跟它同头的那张字会被提到最前面：
     /// `beijingdaxue` 首选「北京大学」，那「北」就该排在「被」「备」之前——
@@ -859,6 +865,7 @@ impl Engine {
         cuts: &[usize],
         top: Option<&str>,
     ) -> (Vec<Candidate>, Vec<Candidate>) {
+        const FIRST_CUT: usize = 128;
         const PER_CUT: usize = 2;
         let head_char = top.and_then(|t| t.chars().next());
         let n = input.len();
@@ -866,7 +873,6 @@ impl Engine {
         let mut back = Vec::new();
         // 升序：最短前缀先给。三个音节以上时第一个音节必须能单独挑出来，
         // 否则三字词不在词库时用户第一步就卡住。
-        let multi = cuts.len() >= 2;
         for (i, &cut) in cuts.iter().enumerate() {
             if cut == 0 || cut >= n {
                 continue;
@@ -885,8 +891,9 @@ impl Engine {
             for cand in &mut cands {
                 cand.consumed = consumed;
             }
-            if i == 0 && multi {
-                // 和整句首选同头的字提到最前，然后再截前三个
+            if i == 0 {
+                // 第一音节保留常用的 16 个字，保证像 `tuozhu` 里的「拓」
+                // 能从整句候选中选出来；其他切点仍只取少量以控制长句候选规模。
                 if let Some(c) = head_char
                     && let Some(pos) = cands
                         .iter()
@@ -895,7 +902,7 @@ impl Engine {
                     let hit = cands.remove(pos);
                     cands.insert(0, hit);
                 }
-                cands.truncate(3);
+                cands.truncate(FIRST_CUT);
                 append_unique(&mut front, cands);
             } else {
                 cands.truncate(PER_CUT);
@@ -959,6 +966,40 @@ impl Engine {
                 }
             })
             .collect()
+    }
+
+    /// 长句按已学习的规范读音核对整串全拼或逐字首字母。
+    fn learned_phrase_candidates(&self, input: &str, limit: usize) -> Vec<Candidate> {
+        if !input.bytes().all(|b| b.is_ascii_lowercase()) {
+            return Vec::new();
+        }
+        let mut hits = Vec::new();
+        let ln_total = self.lexicon.ln_total_weight();
+        let mut seen = std::collections::HashSet::new();
+        for &id in self
+            .lexicon
+            .by_long_pinyin(input)
+            .iter()
+            .chain(self.lexicon.by_initials(input))
+        {
+            if !seen.insert(id) {
+                continue;
+            }
+            let word = self.lexicon.word(id);
+            if !word.user || word.syls.len() <= 8 || word.syls.len() > MAX_PHRASE_CHARS {
+                continue;
+            }
+            let score = ln_prob(word.weight, ln_total) + self.learning.boost(&word.text);
+            hits.push(Candidate {
+                text: word.text.clone(),
+                score,
+                kind: CandidateKind::User,
+                consumed: input.len(),
+            });
+        }
+        hits.sort_by(|a, b| b.score.total_cmp(&a.score));
+        hits.truncate(limit);
+        hits
     }
 
     /// 通用混拼查询：输入里的每个音节可以是完整音节，也可以只打首字母，
@@ -1399,6 +1440,99 @@ mod tests {
     use super::*;
     use srf_config::Engine as EngineConfig;
 
+    #[test]
+    fn real_dict_tuozhu_offers_tuo_char_for_composition() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/lexicon.txt");
+        let table = SyllableTable::new(&[]);
+        let mut lex = Lexicon::new();
+        lex.load_file(&path, &table).unwrap();
+        let engine = Engine::new(
+            table,
+            lex,
+            Bigram::new(),
+            Learning::new(),
+            EngineConfig::default(),
+        );
+        let single = engine.candidates("tuo", 128);
+        assert!(single.iter().any(|c| c.text == "拓"));
+        let combined = engine.candidates("tuozhu", 64);
+        let candidates: Vec<_> = combined
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| c.text == "拓")
+            .collect();
+        assert!(
+            candidates.iter().any(|(_, c)| c.consumed == 3),
+            "拓: {candidates:?}; tuozhu: {:?}",
+            combined
+                .iter()
+                .take(40)
+                .map(|c| (&c.text, c.consumed))
+                .collect::<Vec<_>>()
+        );
+        let mut engine = engine;
+        let mut session = crate::session::Session::new(9);
+        for ch in "tuozhu".chars() {
+            session.handle(crate::session::Key::Char(ch), &mut engine);
+        }
+        let mut found = false;
+        for _ in 0..8 {
+            if let Some(idx) = session
+                .page_candidates()
+                .iter()
+                .position(|c| c.text == "拓")
+            {
+                assert_eq!(
+                    session.commit_candidate(idx, &mut engine),
+                    crate::session::Outcome::CommitPartial {
+                        text: "拓".into(),
+                        rest: "zhu".into()
+                    }
+                );
+                found = true;
+                break;
+            }
+            if session.handle(crate::session::Key::PageDown, &mut engine)
+                != crate::session::Outcome::Updated
+            {
+                break;
+            }
+        }
+        assert!(found, "拓应能从分页候选中选出");
+        assert!(
+            session.candidates().iter().any(|c| c.text == "竹"),
+            "剩余 zhu 应能选竹"
+        );
+        let mut bamboo = None;
+        for _ in 0..8 {
+            if let Some(idx) = session
+                .page_candidates()
+                .iter()
+                .position(|c| c.text == "竹")
+            {
+                bamboo = Some(idx);
+                break;
+            }
+            if session.handle(crate::session::Key::PageDown, &mut engine)
+                != crate::session::Outcome::Updated
+            {
+                break;
+            }
+        }
+        let bamboo = bamboo.expect("竹应能从后续页选出");
+        assert_eq!(
+            session.commit_candidate(bamboo, &mut engine),
+            crate::session::Outcome::Commit("竹".into())
+        );
+        assert_eq!(session.last_committed(), Some("拓竹"));
+        assert!(
+            engine
+                .candidates("tuozhu", 32)
+                .iter()
+                .any(|c| c.text == "拓竹")
+        );
+    }
+
     fn build() -> Engine {
         build_with(Learning::new())
     }
@@ -1473,6 +1607,54 @@ mod tests {
                 .any(|c| c.text == "你耗"),
             "重启后候选里还得有"
         );
+    }
+
+    #[test]
+    fn composed_long_phrase_reappears_by_full_pinyin_and_initials_after_restart() {
+        let mut e = build();
+        let table = SyllableTable::new(&[]);
+        for (ch, syl) in [
+            ("我", "wo"),
+            ("们", "men"),
+            ("一", "yi"),
+            ("起", "qi"),
+            ("学", "xue"),
+            ("习", "xi"),
+            ("中", "zhong"),
+            ("文", "wen"),
+            ("输", "shu"),
+            ("入", "ru"),
+        ] {
+            e.lexicon.insert(ch, &[syl], 50.0, &table);
+        }
+        let text = "我们一起学习中文输入";
+        let pinyin = "womenyiqixuexizhongwenshuru";
+        assert!(e.learn_phrase(text, pinyin));
+        for key in [pinyin, "wmyqxxzwsr"] {
+            assert!(e.candidates(key, 9).iter().any(|c| c.text == text), "{key}");
+        }
+        let mut fresh = build_with(e.learning().clone());
+        for (ch, syl) in [
+            ("我", "wo"),
+            ("们", "men"),
+            ("一", "yi"),
+            ("起", "qi"),
+            ("学", "xue"),
+            ("习", "xi"),
+            ("中", "zhong"),
+            ("文", "wen"),
+            ("输", "shu"),
+            ("入", "ru"),
+        ] {
+            fresh.lexicon.insert(ch, &[syl], 50.0, &table);
+        }
+        assert_eq!(fresh.restore_phrases(), 1);
+        for key in [pinyin, "wmyqxxzwsr"] {
+            assert!(
+                fresh.candidates(key, 9).iter().any(|c| c.text == text),
+                "重启后 {key}"
+            );
+        }
     }
 
     #[test]

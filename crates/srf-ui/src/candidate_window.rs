@@ -384,18 +384,16 @@ impl CandidateWindow {
         unsafe {
             let st = &mut *self.state;
             let mut x = caret_x;
-            let mut y = caret_y + caret_h + gap;
+            let mut y = caret_y.saturating_add(caret_h).saturating_add(gap);
             // 贴右边就左移，贴底就翻到光标上方。边界按**光标所在那块屏幕**算：
             // 多屏下用主屏尺寸会把副屏上的候选窗硬拽回主屏。
             let work = work_area(caret_x, caret_y);
-            if x + st.width > work.right {
-                x = (work.right - st.width).max(work.left);
-            }
-            if y + st.height > work.bottom {
+            if y.saturating_add(st.height) > work.bottom {
                 // 翻到光标上方，同样留一道缩放后的缝
                 let above = (4.0 * crate::dpi::scale(self.hwnd)).round() as i32;
-                y = (caret_y - st.height - above).max(work.top);
+                y = caret_y.saturating_sub(st.height).saturating_sub(above);
             }
+            (x, y) = clamp_to_work_area(x, y, st.width, st.height, &work);
             let rect = RECT {
                 left: x,
                 top: y,
@@ -415,7 +413,7 @@ impl CandidateWindow {
                 // SWP_NOZORDER 省掉一次跨进程的窗口管理器操作。
                 // 没显示时无条件调一次：建窗用的是 240×40 的占位尺寸，
                 // 必须保证「变成可见的那一帧」已经是排版后的尺寸。
-                let _ = SetWindowPos(
+                if let Err(err) = SetWindowPos(
                     self.hwnd,
                     None,
                     x,
@@ -423,8 +421,9 @@ impl CandidateWindow {
                     st.width,
                     st.height,
                     SWP_NOACTIVATE | SWP_NOZORDER,
-                );
-                st.pos = rect;
+                ) {
+                    tracing::warn!("候选窗定位失败：{err}");
+                }
             }
             if !st.visible {
                 let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
@@ -438,7 +437,7 @@ impl CandidateWindow {
                     && ((actual.right - actual.left) != st.width
                         || (actual.bottom - actual.top) != st.height)
                 {
-                    let _ = SetWindowPos(
+                    if let Err(err) = SetWindowPos(
                         self.hwnd,
                         None,
                         x,
@@ -446,9 +445,54 @@ impl CandidateWindow {
                         st.width,
                         st.height,
                         SWP_NOACTIVATE | SWP_NOZORDER,
-                    );
-                    st.pos = rect;
+                    ) {
+                        tracing::warn!("候选窗纠正首次尺寸失败：{err}");
+                    }
                 }
+            }
+            // DPI 切换或 ShowWindow 后，系统可能把实际矩形调整成另一套尺寸。
+            // 以当前线程看到的 GetWindowRect 和 MonitorFromPoint 为同一坐标系复核，
+            // 避免缓存“应当在此处”却实际已离屏，后续每键跳过 SetWindowPos。
+            let mut actual = RECT::default();
+            if GetWindowRect(self.hwnd, &mut actual).is_ok() {
+                let bounds = work_area(actual.left, actual.top);
+                let (fixed_x, fixed_y) = clamp_to_work_area(
+                    actual.left,
+                    actual.top,
+                    actual.right.saturating_sub(actual.left),
+                    actual.bottom.saturating_sub(actual.top),
+                    &bounds,
+                );
+                if fixed_x != actual.left || fixed_y != actual.top {
+                    tracing::warn!(
+                        "候选窗实际位置超出工作区：({},{})-({},{})，工作区 ({},{})-({},{})，纠正到 ({},{})",
+                        actual.left,
+                        actual.top,
+                        actual.right,
+                        actual.bottom,
+                        bounds.left,
+                        bounds.top,
+                        bounds.right,
+                        bounds.bottom,
+                        fixed_x,
+                        fixed_y
+                    );
+                    if let Err(err) = SetWindowPos(
+                        self.hwnd,
+                        None,
+                        fixed_x,
+                        fixed_y,
+                        st.width,
+                        st.height,
+                        SWP_NOACTIVATE | SWP_NOZORDER,
+                    ) {
+                        tracing::warn!("候选窗越界纠正失败：{err}");
+                    }
+                    let _ = GetWindowRect(self.hwnd, &mut actual);
+                }
+                st.pos = actual;
+            } else {
+                st.pos = rect;
             }
             let _ = InvalidateRect(Some(self.hwnd), None, false);
         }
@@ -466,6 +510,15 @@ impl CandidateWindow {
             }
         }
     }
+}
+
+/// 光标、候选窗和工作区必须在同一个调用线程的窗口坐标系中比较。
+/// 候选窗比工作区宽时靠左对齐，至少保证前半部分可见。
+fn clamp_to_work_area(x: i32, y: i32, width: i32, height: i32, work: &RECT) -> (i32, i32) {
+    (
+        x.clamp(work.left, work.right.saturating_sub(width).max(work.left)),
+        y.clamp(work.top, work.bottom.saturating_sub(height).max(work.top)),
+    )
 }
 
 impl Drop for CandidateWindow {
@@ -1085,5 +1138,28 @@ mod tests {
         assert!(items.contains(&(ID_MENU_WORD_LOWER as i32)), "{items:?}");
         assert!(items.contains(&(ID_MENU_SETTINGS as i32)), "{items:?}");
         assert!(items.contains(&(ID_MENU_ABOUT as i32)), "{items:?}");
+    }
+
+    #[test]
+    fn candidate_stays_on_screen_near_edges() {
+        let work = RECT {
+            left: 0,
+            top: 0,
+            right: 3200,
+            bottom: 1950,
+        };
+        assert_eq!(clamp_to_work_area(3000, 1900, 900, 54, &work), (2300, 1896));
+        assert_eq!(clamp_to_work_area(-100, -20, 900, 54, &work), (0, 0));
+        // 比工作区更宽时保留起始部分；负坐标的副屏不被拉回主屏。
+        let secondary = RECT {
+            left: -1920,
+            top: 0,
+            right: 0,
+            bottom: 1080,
+        };
+        assert_eq!(
+            clamp_to_work_area(-30, 1000, 2100, 100, &secondary),
+            (-1920, 980)
+        );
     }
 }

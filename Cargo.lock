@@ -106,6 +106,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
 
 [[package]]
+name = "cidian-rs"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ecde208830a8a391868eb36042e0c680a4790608364bfe771aeaef90e4ad7d7d"
+dependencies = [
+ "thiserror",
+ "zlib-rs",
+]
+
+[[package]]
 name = "clap"
 version = "4.6.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -521,7 +531,7 @@ checksum = "3244542535d5de959d90ec55d1b5ff0fd2bb7b1310223907d5f11932847f7b59"
 
 [[package]]
 name = "srf-cli"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "anyhow",
  "bytemuck",
@@ -542,7 +552,7 @@ dependencies = [
 
 [[package]]
 name = "srf-client"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "srf-engine",
  "srf-ipc",
@@ -551,7 +561,7 @@ dependencies = [
 
 [[package]]
 name = "srf-config"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "dirs",
  "serde",
@@ -563,7 +573,7 @@ dependencies = [
 
 [[package]]
 name = "srf-data"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "bytemuck",
  "memmap2",
@@ -573,8 +583,9 @@ dependencies = [
 
 [[package]]
 name = "srf-engine"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
+ "cidian-rs",
  "parking_lot",
  "serde",
  "smallvec",
@@ -588,7 +599,7 @@ dependencies = [
 
 [[package]]
 name = "srf-ipc"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "bytemuck",
  "parking_lot",
@@ -598,7 +609,7 @@ dependencies = [
 
 [[package]]
 name = "srf-stats"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "tracing",
  "windows",
@@ -606,7 +617,7 @@ dependencies = [
 
 [[package]]
 name = "srf-sync"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -619,7 +630,7 @@ dependencies = [
 
 [[package]]
 name = "srf-tip"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "bytemuck",
  "srf-client",
@@ -635,7 +646,7 @@ dependencies = [
 
 [[package]]
 name = "srf-ui"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "srf-client",
  "srf-config",
@@ -1017,6 +1028,12 @@ name = "winnow"
 version = "1.0.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8c3b93199df0ab874cdf0c6a94f0a0dc3423fe41f1cafb62b8bd7b1deb277aef"
+
+[[package]]
+name = "zlib-rs"
+version = "0.6.10"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7e4ed0bf7436019eef56a2c8f4a7a7b420b63852ef94040b93a82877682feb14"
 
 [[package]]
 name = "zmij"

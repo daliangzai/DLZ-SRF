@@ -99,7 +99,7 @@ cargo run -p srf-cli --release -- type woxihuannizuodecai --grammar-weight 0   #
 "%LOCALAPPDATA%\DLZ-SRF\bin\DLZ-SRF.exe" stats --days 30  # 看最近 30 天
 ```
 
-统计开关在设置界面「输入统计（只在本地）」。关掉之后 TIP 不再上报，文件原样留着；
+统计开关在设置界面「输入统计（只在本地）」。文件原样留着；
 再打开是接着累加，不会清零。
 
 ## 目录

@@ -359,9 +359,9 @@ enum DictAction {
         /// 要删的词
         word: String,
     },
-    /// 导入搜狗细胞词库（.scel）或「词 + 音节」文本，保存为可管理的独立词库
+    /// 导入搜狗细胞词库（.scel）、百度词库（.bdict）或词表文本，保存为可管理的独立词库
     ImportScel {
-        /// 一个或多个词库文件或文件夹；文件夹会递归收集其中的 .scel / .txt / .dict / .kvd
+        /// 一个或多个词库文件或文件夹；文件夹会递归收集其中的 .scel / .txt / .dict / .bdict / .kvd
         #[arg(required = true)]
         files: Vec<PathBuf>,
         /// 只看看会读到什么，不写词库
@@ -1483,7 +1483,7 @@ fn dict_import_scel(files: &[PathBuf], dry_run: bool) -> Result<()> {
         if item.is_dir() {
             match srf_engine::libraries::collect_import_files(item) {
                 Ok(list) if list.is_empty() => eprintln!(
-                    "{}：没有找到词库文件（支持 .scel / .txt / .dict / .kvd）",
+                    "{}：没有找到词库文件（支持 .scel / .txt / .dict / .bdict / .kvd）",
                     item.display()
                 ),
                 Ok(list) => {
@@ -1502,7 +1502,44 @@ fn dict_import_scel(files: &[PathBuf], dry_run: bool) -> Result<()> {
     }
     if dry_run {
         let mut resolved = 0usize;
+        let mut baidu_parsed = 0usize;
+        let mut failed = 0usize;
         for file in files {
+            let bytes = std::fs::read(file)?;
+            if bytes.starts_with(b"biptbdsw") {
+                match srf_engine::libraries::inspect_bdict(&bytes) {
+                    Ok(entries) if entries > 0 => {
+                        baidu_parsed += entries;
+                        println!(
+                            "{}：百度 bdict，解析到 {} 条，导入时还会过滤与去重（--dry-run 未写入）",
+                            file.display(),
+                            entries
+                        );
+                    }
+                    Ok(_) => {
+                        failed += 1;
+                        println!(
+                            "{}：百度 bdict 没有词条记录（--dry-run 未写入）",
+                            file.display()
+                        );
+                    }
+                    Err(err) => {
+                        failed += 1;
+                        println!(
+                            "{}：百度 bdict 解析失败：{err}（--dry-run 未写入）",
+                            file.display()
+                        );
+                    }
+                }
+                continue;
+            }
+            if srf_engine::libraries::is_thuocl_word_list(&bytes) {
+                println!(
+                    "{}：THUOCL 词频文本，仅存档，等待拼音来源后接入中文候选（--dry-run 未写入）",
+                    file.display()
+                );
+                continue;
+            }
             let dict = scel::read_file(file).map_err(anyhow::Error::msg)?;
             let valid = dict
                 .entries
@@ -1521,7 +1558,10 @@ fn dict_import_scel(files: &[PathBuf], dry_run: bool) -> Result<()> {
             );
             resolved += valid;
         }
-        println!("\n共可导入 {resolved} 条。");
+        println!("\n文本/搜狗可导入 {resolved} 条；百度解析到 {baidu_parsed} 条（未过滤）。");
+        if failed > 0 {
+            anyhow::bail!("{failed} 个百度词库未通过导入检查，未写入任何词库");
+        }
         return Ok(());
     }
 

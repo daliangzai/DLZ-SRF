@@ -10,6 +10,8 @@ use srf_config::{BackdropMode, CloudProvider, Hotkey, Settings};
 
 use crate::settings_window::theme::{ACCENT_SWATCHES, Rgb};
 
+pub const GITHUB_URL: &str = "https://github.com/daliangzai/DLZ-SRF";
+
 /// 界面上可交互的每一个字段。`Id` 是配置字段的界面别名，也是自动化接口的键。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Id {
@@ -412,6 +414,7 @@ pub enum Action {
     OpenUserDir,
     OpenConfig,
     OpenStats,
+    OpenGitHub,
     /// 选目录：把配置文件搬过去（写指针，所有进程跟随）。
     PickConfigDir,
     /// 选目录：主词库目录（lexicon.txt / grammar.gram 一并复制过去）。
@@ -1237,7 +1240,7 @@ pub fn panes_with_draft(s: &Settings, rt: &Runtime, draft: Option<&Draft>) -> Ve
                             id: None,
                             gate: None,
                             title: "导入第三方词库".into(),
-                            desc: "支持搜狗细胞词库 .scel 与「词 + 音节」文本；可选单个文件，或选文件夹批量导入其中的词库（含子文件夹）"
+                            desc: "支持搜狗 .scel、百度 .bdict 与「词 + 音节」文本；THUOCL 词频文本仅存档，待提供拼音后用于候选。可选文件或文件夹批量导入（含子文件夹）"
                                 .into(),
                             kind: Kind::Buttons {
                                 buttons: vec![
@@ -1468,6 +1471,19 @@ pub fn panes_with_draft(s: &Settings, rt: &Runtime, draft: Option<&Draft>) -> Ve
                 title: String::new(),
                 note: String::new(),
                 rows: vec![
+                    Row {
+                        id: None,
+                        gate: None,
+                        title: "项目介绍".into(),
+                        desc: "本机优先的 Windows 中文输入法，支持用户词库与自有 Git 仓库同步。".into(),
+                        kind: Kind::Path {
+                            text: GITHUB_URL.into(),
+                            buttons: vec![("打开 GitHub", Action::OpenGitHub)],
+                        },
+                        enabled: true,
+                        value: Value::None,
+                        gate_value: Value::None,
+                    },
                     Row {
                         id: None,
                         gate: None,
@@ -1851,7 +1867,7 @@ fn offline_library_group(rt: &Runtime) -> Group {
             title: String::new(),
             desc: String::new(),
             kind: Kind::Note {
-                text: "还没有离线词库。点上方「导入第三方词库」的「选择文件…」导入单个词库，或「选择文件夹…」批量导入文件夹里的 .scel / .txt / .dict / .kvd；每本词库都能单独启用、禁用、导出和删除。"
+                text: "还没有离线词库。点上方「导入第三方词库」的「选择文件…」导入单个词库，或「选择文件夹…」批量导入文件夹里的 .scel / .txt / .dict / .bdict / .kvd；每本词库都能单独启用、禁用、导出和删除。"
                     .into(),
             },
             enabled: true,
@@ -2090,6 +2106,22 @@ fn sync_group(s: &Settings, rt: &Runtime) -> Group {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn about_pane_includes_project_introduction_and_repository_link() {
+        let panes = panes(&Settings::default(), &Runtime::default());
+        let about = panes.last().unwrap();
+        let rows = &about.groups[0].rows;
+        let intro = rows.iter().find(|row| row.title == "项目介绍").unwrap();
+        assert!(intro.desc.contains("Windows 中文输入法"));
+        match &intro.kind {
+            Kind::Path { text, buttons } => {
+                assert_eq!(text, "https://github.com/daliangzai/DLZ-SRF");
+                assert!(buttons.contains(&("打开 GitHub", Action::OpenGitHub)));
+            }
+            _ => panic!("项目介绍应包含可打开的 GitHub 链接"),
+        }
+    }
 
     #[test]
     fn every_id_roundtrips_through_defaults() {

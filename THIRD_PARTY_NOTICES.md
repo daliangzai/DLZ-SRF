@@ -17,3 +17,26 @@ DLZ-SRF 的程序代码以 MIT 许可发布（见 `LICENSE`）。
   从 rime-ice 生成，已编译进 `DLZ-SRF.exe`，同样随 GPL-3.0 来源声明。
 
 程序本身不内嵌搜狗输入法的任何二进制文件；`data/fixtures/` 下的本机实测快照不随发布包分发。
+# cidian-rs
+
+Copyright (c) 2026 Hao Cheng (Yousa-Mirage)
+
+MIT License. Source: https://github.com/Yousa-Mirage/cidian-rs
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.

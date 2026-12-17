@@ -1923,6 +1923,31 @@ unsafe fn draw_nav(pt: &Painter, st: &WindowState, l: &Layout) {
             );
         }
 
+        let summary_top = pt.p(TITLE_H + 10.0 + NAV_TITLES.len() as f32 * 40.0 + 18.0);
+        let summary_bottom = nav.bottom - pt.p(48.0);
+        if summary_bottom >= summary_top + pt.p(136.0) {
+            pt.line(
+                pt.p(18.0),
+                summary_top,
+                nav.right - pt.p(18.0),
+                summary_top,
+                pal.line,
+                1,
+            );
+            let last_sync = st.runtime.sync.last_sync.as_deref().unwrap_or("暂无");
+            let sync_value = last_sync.to_string();
+            let summaries = [
+                ("上次同步", sync_value),
+                ("累计已打字数", format!("{} 字", st.runtime.stats_total)),
+                ("自定义词库", format!("{} 本", st.runtime.libraries.len())),
+            ];
+            for (index, (label, value)) in summaries.iter().enumerate() {
+                let y = summary_top + pt.p(13.0 + index as f32 * 39.0);
+                pt.text(label, pt.p(22.0), y, pt.f.small, pal.txt3);
+                pt.text(value, pt.p(22.0), y + pt.p(16.0), pt.f.body, pal.txt2);
+            }
+        }
+
         // 页脚：版本与词库大小
         let foot_top = l.content.bottom - pt.p(48.0);
         let size = if st.runtime.dict_size >= 1024 * 1024 {

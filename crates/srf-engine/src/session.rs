@@ -60,6 +60,14 @@ pub trait CandidateSource {
     /// 记录一次上屏。跨进程实现发一条 `Learn` 消息给引擎。
     fn observe(&mut self, text: &str, previous: Option<&str>);
 
+    /// 以词定字是一次明确的单字选择：给单字三次词频学习，搭配只记录一次。
+    fn observe_picked_char(&mut self, text: &str, previous: Option<&str>) {
+        self.observe(text, previous);
+        for _ in 0..2 {
+            self.observe(text, None);
+        }
+    }
+
     /// 记录一次上屏，同时带上「这串字是用哪段拼音打出来的」。
     ///
     /// 引擎靠它自造词。默认实现退回 [`observe`]：不学自造词的来源（测试用的
@@ -103,6 +111,8 @@ pub struct Session {
     /// 本次组字里已经逐段上屏的文字。整串上屏时把它和最后一段合起来
     /// 记成一个词组——自造词组的权重来自这里。
     committed: String,
+    /// 已逐段选定文字对应的拼音，按音节边界保留各段。
+    committed_pinyin: String,
     /// 逐段上屏开始前的 `last_committed`，整串学习时用它算搭配。
     phrase_prev: Option<String>,
     /// 引擎已经把候选给完了。翻到最后一页时不再重复请求。
@@ -121,6 +131,7 @@ impl Session {
             page_size: page_size.clamp(1, 9),
             last_committed: None,
             committed: String::new(),
+            committed_pinyin: String::new(),
             phrase_prev: None,
             exhausted: false,
             highlight: 0,
@@ -376,8 +387,10 @@ impl Session {
             return Outcome::Updated;
         };
         let text = ch.to_string();
+        let previous = self.last_committed.clone();
         self.reset();
-        self.record(&text, source);
+        source.observe_picked_char(&text, previous.as_deref());
+        self.last_committed = Some(text.clone());
         Outcome::Commit(text)
     }
 
@@ -461,9 +474,13 @@ impl Session {
             if self.committed.is_empty() {
                 self.phrase_prev = self.last_committed.clone();
             }
-            self.committed.push_str(&cand.text);
             // 这一段吃掉的拼音是 `input[..consumed]`，自造词用它当读音
             let pinyin = self.input[..cand.consumed].to_string();
+            self.committed.push_str(&cand.text);
+            if !self.committed_pinyin.is_empty() {
+                self.committed_pinyin.push('\'');
+            }
+            self.committed_pinyin.push_str(&pinyin);
             self.record_phrase(&cand.text, &pinyin, source);
             self.input = rest;
             // 光标落在剩下的拼音末尾：上屏一段后立刻能看到下一段的候选
@@ -478,8 +495,8 @@ impl Session {
         // 每段已经各自记过一次，这里补的是「这几段合起来是一个词」。
         if !self.committed.is_empty() {
             let phrase = format!("{}{}", std::mem::take(&mut self.committed), cand.text);
-            // 整串拼音就是组字区里的全部内容：这正是自造词最该学的情形
-            source.observe_phrase(&phrase, &self.input, self.phrase_prev.as_deref());
+            let pinyin = format!("{}'{}", self.committed_pinyin, self.input);
+            source.observe_phrase(&phrase, &pinyin, self.phrase_prev.as_deref());
             self.last_committed = Some(phrase);
             self.reset();
             return Outcome::Commit(cand.text);
@@ -577,6 +594,7 @@ impl Session {
         self.candidates.clear();
         self.page = 0;
         self.committed.clear();
+        self.committed_pinyin.clear();
         self.phrase_prev = None;
         self.exhausted = false;
         self.highlight = 0;
@@ -683,6 +701,110 @@ mod tests {
             "上屏时要带上打这段字用的拼音: {:?}",
             rec.seen
         );
+    }
+
+    #[test]
+    fn partial_selections_remember_the_whole_reading() {
+        let mut eng = engine();
+        let mut sess = Session::new(9);
+        type_str("nihao", &mut sess, &mut eng);
+        for _ in 0..3 {
+            sess.handle(Key::Left, &mut eng);
+        }
+        let first = sess
+            .page_candidates()
+            .iter()
+            .position(|c| c.text == "你")
+            .unwrap();
+        assert!(matches!(
+            sess.commit_candidate(first, &mut eng),
+            Outcome::CommitPartial { .. }
+        ));
+        let last = sess
+            .page_candidates()
+            .iter()
+            .position(|c| c.text == "好")
+            .unwrap();
+        assert_eq!(
+            sess.commit_candidate(last, &mut eng),
+            Outcome::Commit("好".into())
+        );
+        assert_eq!(sess.last_committed(), Some("你好"));
+
+        let mut rec = Recorder {
+            engine: engine(),
+            seen: Vec::new(),
+        };
+        let mut sess = Session::new(9);
+        type_str("nihao", &mut sess, &mut rec.engine);
+        for _ in 0..3 {
+            sess.handle(Key::Left, &mut rec);
+        }
+        let first = sess
+            .page_candidates()
+            .iter()
+            .position(|c| c.text == "你")
+            .unwrap();
+        sess.commit_candidate(first, &mut rec);
+        let last = sess
+            .page_candidates()
+            .iter()
+            .position(|c| c.text == "好")
+            .unwrap();
+        sess.commit_candidate(last, &mut rec);
+        assert_eq!(
+            rec.seen.last().map(|(t, p)| (t.as_str(), p.as_str())),
+            Some(("你好", "ni'hao"))
+        );
+    }
+
+    #[test]
+    fn selected_characters_form_a_reusable_phrase() {
+        let mut eng = engine();
+        let mut sess = Session::new(9);
+        type_str("nihaohao", &mut sess, &mut eng);
+        for _ in 0..6 {
+            sess.handle(Key::Left, &mut eng);
+        }
+        assert_eq!(sess.caret(), 2);
+        let first = sess
+            .page_candidates()
+            .iter()
+            .position(|c| c.text == "你")
+            .unwrap();
+        assert!(matches!(
+            sess.commit_candidate(first, &mut eng),
+            Outcome::CommitPartial { .. }
+        ));
+        for _ in 0..3 {
+            sess.handle(Key::Left, &mut eng);
+        }
+        let second = sess
+            .page_candidates()
+            .iter()
+            .position(|c| c.text == "好")
+            .unwrap();
+        assert!(matches!(
+            sess.commit_candidate(second, &mut eng),
+            Outcome::CommitPartial { .. }
+        ));
+        let third = sess
+            .page_candidates()
+            .iter()
+            .position(|c| c.text == "好")
+            .unwrap();
+        assert_eq!(
+            sess.commit_candidate(third, &mut eng),
+            Outcome::Commit("好".into())
+        );
+        assert_eq!(sess.last_committed(), Some("你好好"));
+        assert!(eng.learning().has_phrase("你好好"));
+        for key in ["nihaohao", "nhh"] {
+            assert!(
+                eng.candidates(key, 20).iter().any(|c| c.text == "你好好"),
+                "{key}"
+            );
+        }
     }
 
     #[test]
@@ -1134,17 +1256,60 @@ mod tests {
     fn word_to_char_picks_first_and_last_char() {
         let mut eng = engine();
         let mut sess = Session::new(9);
+        let before_first = eng.learning().boost("你");
+        let before_candidate = eng
+            .candidates("ni", 9)
+            .iter()
+            .find(|c| c.text == "你")
+            .unwrap()
+            .score;
         type_str("nihao", &mut sess, &mut eng);
         assert_eq!(sess.page_candidates()[0].text, "你好");
         assert_eq!(
             sess.handle(Key::PickFirst, &mut eng),
             Outcome::Commit("你".into())
         );
+        assert!(eng.learning().boost("你") > before_first);
+        assert_eq!(
+            eng.learning().boost("你"),
+            (4.0f32).ln(),
+            "以词定字计三次单字学习"
+        );
+        let after_candidate = eng
+            .candidates("ni", 9)
+            .iter()
+            .find(|c| c.text == "你")
+            .unwrap()
+            .score;
+        assert!(
+            after_candidate > before_candidate,
+            "单字候选的排序分应随选择增加"
+        );
         assert!(!sess.is_active());
+        let before_last = eng.learning().boost("好");
         type_str("nihao", &mut sess, &mut eng);
         assert_eq!(
             sess.handle(Key::PickLast, &mut eng),
             Outcome::Commit("好".into())
         );
+        assert!(eng.learning().boost("好") > before_last);
+        assert_eq!(eng.learning().boost("好"), (4.0f32).ln());
+        let saved = eng.learning().to_text();
+        let restored = Learning::parse(&saved);
+        assert_eq!(restored.boost("你"), eng.learning().boost("你"));
+        assert_eq!(restored.boost("好"), eng.learning().boost("好"));
+    }
+
+    #[test]
+    fn picked_char_respects_learning_switch() {
+        let mut eng = engine();
+        eng.config_mut().enable_learning = false;
+        let mut sess = Session::new(9);
+        type_str("nihao", &mut sess, &mut eng);
+        assert_eq!(
+            sess.handle(Key::PickFirst, &mut eng),
+            Outcome::Commit("你".into())
+        );
+        assert_eq!(eng.learning().boost("你"), 0.0);
     }
 }
