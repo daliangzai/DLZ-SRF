@@ -145,6 +145,9 @@ pub enum TextField {
 /// 后台任务的最终结果。所有耗时步骤（下载、转换、解析、同步）都在工作线程里跑，
 /// 主线程只在完成后做提示、刷新列表和让引擎重载。
 enum JobOutcome {
+    SaveReload {
+        started: bool,
+    },
     RimeIce {
         result: std::result::Result<
             (
@@ -2156,6 +2159,11 @@ unsafe fn poll_job(hwnd: HWND) {
 /// 通知引擎退出重载，所以这里不用再等或阻塞。
 fn finish_job(st: &mut WindowState, outcome: JobOutcome) {
     match outcome {
+        JobOutcome::SaveReload { started } => st.toast(if started {
+            "已保存，引擎已自动重新启动"
+        } else {
+            "已保存，引擎未能自动重启；请手动启动后生效"
+        }),
         JobOutcome::RimeIce { result, restarted } => match result {
             Ok((meta, _stats)) => {
                 let short: String = meta.commit.chars().take(8).collect();
@@ -2626,6 +2634,9 @@ unsafe fn request_close(hwnd: HWND) {
 }
 
 fn save(hwnd: HWND, st: &mut WindowState) {
+    if !ensure_idle(st) {
+        return;
+    }
     // 规则输入框里可能还留着没按回车的规则，保存前先收下。
     commit_chip(st, true);
     st.text_edit = None;
@@ -2645,7 +2656,6 @@ fn save(hwnd: HWND, st: &mut WindowState) {
     match st.settings.save(&st.path) {
         Ok(()) => {
             st.saved = st.settings.clone();
-            let restarted = srf_ipc::shm::request_shutdown();
             apply_autostart(
                 st.settings.app.autostart,
                 st.settings.hotkeys.paste_panel_enabled,
@@ -2656,10 +2666,33 @@ fn save(hwnd: HWND, st: &mut WindowState) {
                 system_dark: st.runtime.system_dark,
                 ..spec::Runtime::load(&st.settings)
             };
-            st.toast(if restarted {
-                "已保存，引擎正在重启"
-            } else {
-                "已保存，下一次按键生效"
+            // 等旧引擎落盘退出后再启动，避免旧进程覆盖新状态或抢占 IPC。
+            // 词库加载可能较慢，不能在设置窗 UI 线程上等待。
+            start_job(hwnd, st, "正在重新启动引擎…", move |_tx| {
+                let was_alive =
+                    srf_ipc::shm::Channel::connect().is_ok_and(|channel| channel.engine_alive());
+                let stopped =
+                    srf_ipc::shm::request_shutdown_and_wait(std::time::Duration::from_secs(8));
+                if was_alive && !stopped {
+                    return JobOutcome::SaveReload { started: false };
+                }
+                if srf_ipc::shm::Channel::connect().is_ok_and(|channel| channel.engine_alive()) {
+                    return JobOutcome::SaveReload { started: true };
+                }
+                if !srf_client::spawn_detached(&srf_exe(), "serve --idle-exit 0") {
+                    return JobOutcome::SaveReload { started: false };
+                }
+                let deadline = Instant::now() + std::time::Duration::from_secs(10);
+                loop {
+                    if srf_ipc::shm::Channel::connect().is_ok_and(|channel| channel.engine_alive())
+                    {
+                        return JobOutcome::SaveReload { started: true };
+                    }
+                    if Instant::now() >= deadline {
+                        return JobOutcome::SaveReload { started: false };
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                }
             });
         }
         Err(err) => {

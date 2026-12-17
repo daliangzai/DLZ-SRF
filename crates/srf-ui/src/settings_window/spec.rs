@@ -1516,7 +1516,7 @@ pub fn panes_with_draft(s: &Settings, rt: &Runtime, draft: Option<&Draft>) -> Ve
                         id: None,
                         gate: None,
                         title: "重启引擎".into(),
-                        desc: "修改词库或配置后需要重启才会重新加载".into(),
+                        desc: "保存设置后自动重载；也可在此手动重启引擎".into(),
                         kind: Kind::Button {
                             label: "立即重启",
                             action: Action::RestartEngine,

@@ -463,7 +463,7 @@ fn spawn_engine(exe: &Path, install_dir: &Path) {
 /// 用 `CreateProcessW` 而不是 `std::process::Command`：后者创建子进程时允许句柄继承，
 /// 子进程会顺带拿到宿主进程的 stdout 管道和一堆 COM 相关句柄。管道握在子进程手里，
 /// 宿主那边就永远等不到 EOF（命令行测试卡住、父进程退出变慢）。
-pub fn spawn_detached(exe: &Path, args: &str) {
+pub fn spawn_detached(exe: &Path, args: &str) -> bool {
     use windows::Win32::Foundation::CloseHandle;
     use windows::Win32::System::Threading::{
         CREATE_NO_WINDOW, CreateProcessW, PROCESS_INFORMATION, STARTUPINFOW, STARTUPINFOW_FLAGS,
@@ -501,8 +501,10 @@ pub fn spawn_detached(exe: &Path, args: &str) {
             // 子进程独立运行，句柄留着只会泄漏
             let _ = CloseHandle(info.hProcess);
             let _ = CloseHandle(info.hThread);
+            true
         } else {
             log(format!("CreateProcessW 失败：{:?}", ok));
+            false
         }
     }
 }
