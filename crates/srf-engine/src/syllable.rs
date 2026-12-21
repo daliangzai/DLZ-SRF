@@ -181,6 +181,23 @@ impl SyllableTable {
                 classes.insert(names[syl.0 as usize].to_string(), group.clone());
             }
         }
+        // v=u 启用时，允许用 v 键输入词库里以 u 拼写的音节（yv -> yu、
+        // yvan -> yuan）。已有的规范音节优先使用上面的等价类。
+        if rules
+            .iter()
+            .any(|(expand, shrink)| expand == "v" && shrink == "u")
+        {
+            for &name in &names {
+                if name.contains('u') {
+                    let alias = name.replace('u', "v");
+                    if !by_text.contains_key(&alias) && !classes.contains_key(&alias) {
+                        if let Some(group) = classes.get(name).cloned() {
+                            classes.insert(alias, group);
+                        }
+                    }
+                }
+            }
+        }
 
         Self {
             by_text,
@@ -729,6 +746,22 @@ fn compress(s: &str, rules: &[(String, String)]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn v_u_fuzzy_rule_matches_umlaut_spelling() {
+        let table = SyllableTable::new(&[("v".into(), "u".into())]);
+        let nv = table.lookup("nv").unwrap();
+        let nu = table.lookup("nu").unwrap();
+        assert!(table.variants("nu").contains(&nv));
+        assert!(table.variants("nv").contains(&nu));
+        let yu = table.lookup("yu").unwrap();
+        let yuan = table.lookup("yuan").unwrap();
+        assert!(table.variants("yv").contains(&yu));
+        assert!(table.variants("yvan").contains(&yuan));
+        assert!(table.split("yvlan").complete);
+        assert!(table.split("yvan").complete);
+        assert!(SyllableTable::new(&[]).variants("yv").is_empty());
+    }
 
     fn table() -> SyllableTable {
         SyllableTable::new(&[])

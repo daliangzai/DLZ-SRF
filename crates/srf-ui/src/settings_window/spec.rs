@@ -32,6 +32,9 @@ pub enum Id {
     Backdrop,
     Opacity,
     BlurRadius,
+    GlassBlur,
+    GlassRefraction,
+    GlassHighlight,
     Corner,
     Border,
     Separator,
@@ -69,7 +72,7 @@ pub enum Id {
 }
 
 impl Id {
-    pub const ALL: [Id; 51] = [
+    pub const ALL: [Id; 54] = [
         Id::PageSize,
         Id::MixedEn,
         Id::FullWidth,
@@ -87,6 +90,9 @@ impl Id {
         Id::Backdrop,
         Id::Opacity,
         Id::BlurRadius,
+        Id::GlassBlur,
+        Id::GlassRefraction,
+        Id::GlassHighlight,
         Id::Corner,
         Id::Border,
         Id::Separator,
@@ -636,12 +642,17 @@ pub fn get(s: &Settings, id: Id) -> Value {
                 2
             } else if s.appearance.mode == BackdropMode::Acrylic {
                 1
+            } else if s.appearance.mode == BackdropMode::Refraction {
+                3
             } else {
                 0
             },
         ),
         Id::Opacity => Int((s.appearance.opacity * 100.0).round() as i64),
         Id::BlurRadius => Int(s.appearance.blur_radius.round() as i64),
+        Id::GlassBlur => Int(s.appearance.glass_blur_radius.round() as i64),
+        Id::GlassRefraction => Int(s.appearance.glass_refraction.round() as i64),
+        Id::GlassHighlight => Int(s.appearance.glass_highlight.round() as i64),
         Id::Corner => Int(s.appearance.corner_radius.round() as i64),
         Id::Border => Bool(s.appearance.border),
         Id::Separator => Bool(s.appearance.separator),
@@ -731,12 +742,17 @@ pub fn set(s: &mut Settings, id: Id, value: Value) {
             s.appearance.mode = match v {
                 1 => BackdropMode::Acrylic,
                 2 => BackdropMode::Solid,
+                3 => BackdropMode::Refraction,
                 _ => BackdropMode::Blur,
             };
             s.appearance.enable_blur = v != 2;
+            s.appearance.enable_refraction = v == 3;
         }
         (Id::Opacity, Int(v)) => s.appearance.opacity = v.clamp(40, 100) as f32 / 100.0,
         (Id::BlurRadius, Int(v)) => s.appearance.blur_radius = v.clamp(0, 48) as f32,
+        (Id::GlassBlur, Int(v)) => s.appearance.glass_blur_radius = v.clamp(0, 16) as f32,
+        (Id::GlassRefraction, Int(v)) => s.appearance.glass_refraction = v.clamp(0, 20) as f32,
+        (Id::GlassHighlight, Int(v)) => s.appearance.glass_highlight = v.clamp(0, 100) as f32,
         (Id::Corner, Int(v)) => s.appearance.corner_radius = v.clamp(0, 24) as f32,
         (Id::Border, Bool(v)) => s.appearance.border = v,
         (Id::Separator, Bool(v)) => s.appearance.separator = v,
@@ -1071,11 +1087,35 @@ pub fn panes_with_draft(s: &Settings, rt: &Runtime, draft: Option<&Draft>) -> Ve
                     rows: vec![
                         row(
                             Id::Backdrop,
-                            "背景样式",
-                            "模糊需要系统合成器支持，纯色最省电",
-                            Kind::Seg(vec!["模糊", "亚克力", "纯色"]),
+                            "模糊类型",
+                            "液态玻璃沿边缘折射桌面并叠加柔和高光；纯色最省电",
+                            Kind::Seg(vec!["常规模糊", "亚克力", "纯色", "液态玻璃"]),
                             s,
                             true,
+                        ),
+                        row(
+                            Id::GlassBlur,
+                            "玻璃柔化",
+                            "保留背景纹理，同时降低折射后的杂色",
+                            Kind::Slider { min: 0, max: 16, step: 1, suffix: " px" },
+                            s,
+                            s.appearance.mode == BackdropMode::Refraction,
+                        ),
+                        row(
+                            Id::GlassRefraction,
+                            "折射强度",
+                            "边缘向内采样的距离；0 关闭折射",
+                            Kind::Slider { min: 0, max: 20, step: 1, suffix: " px" },
+                            s,
+                            s.appearance.mode == BackdropMode::Refraction,
+                        ),
+                        row(
+                            Id::GlassHighlight,
+                            "边缘高光",
+                            "上侧与左侧提亮，下侧与右侧压暗",
+                            Kind::Slider { min: 0, max: 100, step: 1, suffix: "%" },
+                            s,
+                            s.appearance.mode == BackdropMode::Refraction,
                         ),
                         row(
                             Id::Opacity,
@@ -1101,7 +1141,7 @@ pub fn panes_with_draft(s: &Settings, rt: &Runtime, draft: Option<&Draft>) -> Ve
                                 suffix: " px",
                             },
                             s,
-                            true,
+                            s.appearance.mode == BackdropMode::Blur,
                         ),
                         row(
                             Id::Corner,
@@ -1130,7 +1170,16 @@ pub fn panes_with_draft(s: &Settings, rt: &Runtime, draft: Option<&Draft>) -> Ve
                             "相邻候选之间画一条浅色竖线，上下留白，不顶到边缘",
                             true,
                         ),
-                    ],
+                    ]
+                    .into_iter()
+                    .filter(|r| match r.id {
+                        Some(Id::BlurRadius) => s.appearance.mode == BackdropMode::Blur,
+                        Some(Id::GlassBlur | Id::GlassRefraction | Id::GlassHighlight) => {
+                            s.appearance.mode == BackdropMode::Refraction
+                        }
+                        _ => true,
+                    })
+                    .collect(),
                 },
                 Group {
                     title: "字体与布局".into(),
@@ -2456,16 +2505,19 @@ mod tests {
     fn panes_cover_every_adjustable_field() {
         let s = Settings::default();
         let rt = Runtime::default();
-        let panes = panes(&s, &rt);
         let mut seen = Vec::new();
-        for p in &panes {
-            for g in &p.groups {
-                for r in &g.rows {
-                    if let Some(id) = r.id {
-                        seen.push(id);
-                    }
-                    if let Some(gate) = r.gate {
-                        seen.push(gate);
+        for mode in [BackdropMode::Blur, BackdropMode::Refraction] {
+            let mut settings = s.clone();
+            settings.appearance.mode = mode;
+            for p in panes(&settings, &rt) {
+                for g in p.groups {
+                    for r in g.rows {
+                        if let Some(id) = r.id {
+                            seen.push(id);
+                        }
+                        if let Some(gate) = r.gate {
+                            seen.push(gate);
+                        }
                     }
                 }
             }
@@ -2473,5 +2525,25 @@ mod tests {
         for id in Id::ALL {
             assert!(seen.contains(&id), "{id:?} 在界面上没有入口");
         }
+    }
+
+    #[test]
+    fn blur_type_switch_keeps_independent_parameters() {
+        let mut s = Settings::default();
+        let rt = Runtime::default();
+        set(&mut s, Id::BlurRadius, Value::Int(37));
+        set(&mut s, Id::Backdrop, Value::Index(3));
+        set(&mut s, Id::GlassBlur, Value::Int(4));
+        set(&mut s, Id::GlassRefraction, Value::Int(12));
+        set(&mut s, Id::GlassHighlight, Value::Int(70));
+        let rows = &panes(&s, &rt)[1].groups[2].rows;
+        assert!(rows.iter().any(|r| r.id == Some(Id::GlassRefraction)));
+        assert!(!rows.iter().any(|r| r.id == Some(Id::BlurRadius)));
+        set(&mut s, Id::Backdrop, Value::Index(0));
+        assert_eq!(get(&s, Id::BlurRadius), Value::Int(37));
+        assert_eq!(get(&s, Id::GlassRefraction), Value::Int(12));
+        let rows = &panes(&s, &rt)[1].groups[2].rows;
+        assert!(rows.iter().any(|r| r.id == Some(Id::BlurRadius)));
+        assert!(!rows.iter().any(|r| r.id == Some(Id::GlassRefraction)));
     }
 }

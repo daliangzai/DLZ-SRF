@@ -1,7 +1,7 @@
 //! 候选窗：一个不抢焦点的置顶小窗，先保证"看得见、跟得上光标"。
 //!
 //! 用 GDI 画，是因为这条路径零依赖、启动快，在任何进程里都不会因为没显卡而失败。
-//! 模糊、液态玻璃这类效果需要 GPU 和逐像素合成，留给后面的独立 UI 进程；
+//! 背景模糊和液态玻璃通过排除自身后抓屏，再在 DIB 像素上合成；
 //! 那时候换掉 `paint` 就够，窗口属性和布局逻辑不用动。
 //!
 //! 点击候选靠一个同线程回调：候选窗与 TIP 在同一个消息循环里，没必要为一次点击
@@ -136,6 +136,8 @@ struct WindowState {
     blur_wanted: bool,
     /// 按 DPI 换算过的模糊半径（物理像素）
     blur_radius: i32,
+    backdrop_mode: BackdropMode,
+    glass: (i32, i32, i32),
     /// 这台机器上模糊到底能不能用（截图排除成功与否），`update` 里再叠上配置开关
     blur_allowed: bool,
     /// 蒙在模糊层上的底色，alpha 就是不透明度
@@ -190,6 +192,8 @@ impl CandidateWindow {
                 backdrop: Default::default(),
                 blur_wanted: false,
                 blur_radius: 0,
+                backdrop_mode: BackdropMode::Solid,
+                glass: (3, 8, 50),
                 blur_allowed: false,
                 tint: Color::rgba(28, 28, 30, 0.9),
             }));
@@ -335,7 +339,11 @@ impl CandidateWindow {
             // 固定的下限——那样「调透明」就失效了。系数 0.7 是为了给背后的
             // 模糊留出可见的余地（主题里的 0.85 原本是给实色路径挡内容用的）。
             let mut tint = bg;
-            tint.a = (bg.a * 0.7).clamp(0.0, 0.75);
+            tint.a = if appearance.effective_mode(st.blur_allowed) == BackdropMode::Refraction {
+                (bg.a * 0.28).clamp(0.0, 0.35)
+            } else {
+                (bg.a * 0.7).clamp(0.0, 0.75)
+            };
             st.tint = tint;
             st.fg = theme.foreground.unwrap_or_else(|| {
                 if theme.is_dark() {
@@ -364,9 +372,14 @@ impl CandidateWindow {
             }
             // 模糊开关：配置里开着、窗口又能把自己排除出截图，才真的糊。
             // 半径按 DPI 换算成物理像素——抓屏抓的是物理像素。
-            st.blur_wanted =
-                appearance.effective_mode(false) != BackdropMode::Solid && st.blur_allowed;
+            st.backdrop_mode = appearance.effective_mode(st.blur_allowed);
+            st.blur_wanted = st.backdrop_mode != BackdropMode::Solid && st.blur_allowed;
             st.blur_radius = (appearance.blur_radius * dpi_scale).round().max(0.0) as i32;
+            st.glass = (
+                (appearance.glass_blur_radius * dpi_scale).round() as i32,
+                (appearance.glass_refraction * dpi_scale).round() as i32,
+                appearance.glass_highlight.round() as i32,
+            );
             layout(self.hwnd);
         }
     }
@@ -405,7 +418,8 @@ impl CandidateWindow {
             // 背后原来的画面；因为窗口已把自己排除出截图，就算它此刻正压在那儿，
             // 抓到也不会是自己。
             if st.blur_wanted {
-                st.backdrop.refresh(&rect, st.blur_radius, st.tint);
+                st.backdrop
+                    .refresh(&rect, st.blur_radius, st.tint, st.backdrop_mode, st.glass);
             } else if st.backdrop.is_active() {
                 st.backdrop.release();
             }

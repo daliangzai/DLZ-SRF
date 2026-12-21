@@ -345,4 +345,3 @@ score = Σ ln(p(词)) + bigram(前词→当前词) + 学习加分 + 语言模型
   只读，快照在 `data/fixtures/`，不入库。
 - rime-ice 词典，commit `fbcc4a4`，仅用于本机生成词库。
 - rime-octagram-data 语言模型，commit `f8ce3b5`，仅用于本机整句排序。
-- 项目自身只用于个人机器，不发布。

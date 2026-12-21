@@ -16,22 +16,22 @@ use std::path::{Path, PathBuf};
 pub enum BackdropMode {
     /// 纯色填充，零 GPU 开销。低配/远程桌面用。
     Solid,
-    /// 抓取候选窗背后的屏幕区域，GPU 高斯模糊。默认，开销 1–2 ms。
+    /// 抓取候选窗背后的屏幕区域，在 CPU 上柔化背景。
     #[default]
     Blur,
     /// DWM 原生磨砂。开销最低，但在 build 26200 上可能被系统削弱。
     Acrylic,
-    /// 位移采样折射（液态玻璃）。尚未实现，选它会自动降级到 blur。
+    /// 候选窗桌面快照的边缘位移采样与高光（液态玻璃）。
     Refraction,
 }
 
 impl BackdropMode {
-    /// 该模式是否消耗 GPU。只有 solid 完全不走合成管线。
+    /// 该模式是否需要背景合成。只有 solid 直接绘制纯色。
     pub const fn uses_gpu(self) -> bool {
         !matches!(self, Self::Solid)
     }
 
-    /// 未实现或不可用时实际生效的模式。
+    /// 折射不可用时实际生效的模式。
     pub const fn effective(self, refraction_available: bool) -> Self {
         match self {
             Self::Refraction if !refraction_available => Self::Blur,
@@ -112,9 +112,18 @@ pub struct Appearance {
     pub opacity: f32,
     /// 高斯模糊半径（像素）。0 表示不模糊。
     pub blur_radius: f32,
+    /// 液态玻璃背景的柔化半径，与常规模糊分别保存。
+    #[serde(default = "default_glass_blur")]
+    pub glass_blur_radius: f32,
+    /// 液态玻璃边缘折射强度（像素）。
+    #[serde(default = "default_glass_refraction")]
+    pub glass_refraction: f32,
+    /// 液态玻璃边缘高光强度（百分比）。
+    #[serde(default = "default_glass_highlight")]
+    pub glass_highlight: f32,
     /// 模糊效果总开关。关掉后即使 mode = blur 也按 solid 渲染。
     pub enable_blur: bool,
-    /// 液态玻璃折射效果开关。未实现时无效。
+    /// 液态玻璃折射效果开关。
     pub enable_refraction: bool,
     pub corner_radius: f32,
     /// 候选框里候选文字的字体。空串表示**跟随全局字体**，这是默认状态——
@@ -145,6 +154,16 @@ pub fn default_ui_family() -> String {
 /// 究竟是用户选的还是当年自动填的。
 pub const LEGACY_FONT_FAMILY: &str = "Microsoft YaHei UI";
 
+fn default_glass_blur() -> f32 {
+    3.0
+}
+fn default_glass_refraction() -> f32 {
+    8.0
+}
+fn default_glass_highlight() -> f32 {
+    50.0
+}
+
 impl Default for Appearance {
     fn default() -> Self {
         Self {
@@ -153,6 +172,9 @@ impl Default for Appearance {
             fixed_dark: None,
             opacity: 1.0,
             blur_radius: 24.0,
+            glass_blur_radius: default_glass_blur(),
+            glass_refraction: default_glass_refraction(),
+            glass_highlight: default_glass_highlight(),
             enable_blur: true,
             enable_refraction: false,
             corner_radius: 10.0,
@@ -270,6 +292,7 @@ impl Default for Engine {
                 "ing=in".into(),
                 "ang=an".into(),
                 "eng=en".into(),
+                "v=u".into(),
             ],
             enable_fuzzy: true,
             correction: vec![
@@ -971,9 +994,26 @@ impl Settings {
 
     /// 启动时校验，把"看起来能配但实际会出问题"的组合纠正掉。
     pub fn sanitize(&mut self) {
+        // 旧配置曾把 ü 的规则存为 u=v；统一为 v=u，避免两种方向
+        // 同时存在时依次替换又改回去。保留用户的其他模糊音规则与顺序。
+        if self.engine.fuzzy.iter().any(|rule| rule.trim() == "u=v") {
+            let has_canonical = self.engine.fuzzy.iter().any(|rule| rule.trim() == "v=u");
+            if has_canonical {
+                self.engine.fuzzy.retain(|rule| rule.trim() != "u=v");
+            } else {
+                for rule in &mut self.engine.fuzzy {
+                    if rule.trim() == "u=v" {
+                        *rule = "v=u".into();
+                    }
+                }
+            }
+        }
         self.engine.page_size = self.engine.page_size.clamp(1, 20);
         self.appearance.opacity = self.appearance.opacity.clamp(0.0, 1.0);
         self.appearance.blur_radius = self.appearance.blur_radius.clamp(0.0, 80.0);
+        self.appearance.glass_blur_radius = self.appearance.glass_blur_radius.clamp(0.0, 16.0);
+        self.appearance.glass_refraction = self.appearance.glass_refraction.clamp(0.0, 20.0);
+        self.appearance.glass_highlight = self.appearance.glass_highlight.clamp(0.0, 100.0);
         self.appearance.font_size = self.appearance.font_size.clamp(10.0, 48.0);
         self.appearance.corner_radius = self.appearance.corner_radius.clamp(0.0, 28.0);
         // 空字族名会让 GDI 挑一个不可预期的替代字体，给回默认值。
@@ -1054,8 +1094,9 @@ mod tests {
         let s = Settings::default();
         assert_eq!(s.engine.page_size, 9, "搜狗 env.ini 的 PageSize=9");
         assert!(s.engine.enable_learning, "LearnFreq=1");
-        assert!(s.engine.enable_fuzzy, "本机启用了 6 条模糊音");
-        assert_eq!(s.engine.fuzzy.len(), 6);
+        assert!(s.engine.enable_fuzzy, "默认启用模糊音");
+        assert_eq!(s.engine.fuzzy.len(), 7);
+        assert!(s.engine.fuzzy.contains(&"v=u".to_string()));
         assert!(!s.cloud.pinyin, "EnableCloudRequest=0");
         assert!(!s.cloud.next_word);
         assert_eq!(s.cloud.provider, CloudProvider::None);
@@ -1242,6 +1283,40 @@ mod tests {
     }
 
     #[test]
+    fn legacy_umlaut_fuzzy_rule_is_normalized_once() {
+        let mut s = Settings::default();
+        s.engine.fuzzy = vec!["zh=z".into(), "u=v".into(), "v=u".into()];
+        s.sanitize();
+        assert_eq!(s.engine.fuzzy, ["zh=z", "v=u"]);
+        s.sanitize();
+        assert_eq!(s.engine.fuzzy, ["zh=z", "v=u"]);
+
+        s.engine.fuzzy = vec!["u=v".into(), "ch=c".into()];
+        s.sanitize();
+        assert_eq!(s.engine.fuzzy, ["v=u", "ch=c"]);
+    }
+
+    #[test]
+    fn glass_settings_load_from_older_configs_and_roundtrip() {
+        let old: Settings = toml::from_str(
+            "[appearance]\nmode = 'refraction'\nenable_refraction = true\nblur_radius = 37\n",
+        )
+        .unwrap();
+        assert_eq!(old.appearance.glass_blur_radius, 3.0);
+        assert_eq!(old.appearance.glass_refraction, 8.0);
+        assert_eq!(old.appearance.glass_highlight, 50.0);
+        let mut configured = old;
+        configured.appearance.glass_blur_radius = 5.0;
+        configured.appearance.glass_refraction = 12.0;
+        configured.appearance.glass_highlight = 72.0;
+        let restored: Settings = toml::from_str(&toml::to_string(&configured).unwrap()).unwrap();
+        assert_eq!(restored.appearance.blur_radius, 37.0);
+        assert_eq!(restored.appearance.glass_blur_radius, 5.0);
+        assert_eq!(restored.appearance.glass_refraction, 12.0);
+        assert_eq!(restored.appearance.glass_highlight, 72.0);
+    }
+
+    #[test]
     fn refraction_degrades_when_unavailable() {
         let mut s = Settings::default();
         s.appearance.mode = BackdropMode::Refraction;
@@ -1249,7 +1324,7 @@ mod tests {
         assert_eq!(
             s.appearance.effective_mode(false),
             BackdropMode::Blur,
-            "液态玻璃未实现时必须降级"
+            "抓屏不可用时折射配置应退回模糊"
         );
         assert_eq!(s.appearance.effective_mode(true), BackdropMode::Refraction);
         s.appearance.enable_refraction = false;

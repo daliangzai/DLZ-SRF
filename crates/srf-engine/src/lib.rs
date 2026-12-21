@@ -684,6 +684,27 @@ impl Engine {
                 }
             }
         }
+        if !lattice.complete && lattice.prefix_len > 0 {
+            // `tes` has a complete `te` syllable followed by an unfinished `s`.
+            // Keep the single-character choices for the completed prefix available
+            // even when mixed-prefix search already returned longer words.
+            let prefix_len = lattice.prefix_len.min(n);
+            if normalized.is_char_boundary(prefix_len) {
+                let head = &normalized[..prefix_len];
+                let head_lattice = self.table.split(head);
+                if head_lattice.complete {
+                    let mut singles: Vec<_> = self
+                        .search(head, &head_lattice)
+                        .into_iter()
+                        .filter(|cand| cand.text.chars().count() == 1)
+                        .collect();
+                    for cand in &mut singles {
+                        cand.consumed = n;
+                    }
+                    append_unique(&mut out, singles);
+                }
+            }
+        }
         if out.is_empty() && !lattice.complete && !lattice.separator_beyond_prefix() {
             // 尾部音节还没打完（`nih`、`chongx`）：候选退到最长完整前缀。
             // 搜狗就是这个行为——候选跟着打全的部分走，组字里仍显示整串拼音。
@@ -778,11 +799,20 @@ impl Engine {
         if self.config.enable_en_dict {
             // 英文词库留出末尾最多 3 个名额：中文候选常把整页填满，不预留的话
             // 英文单词永远挤不进第一屏，这个开关就等于没开。
-            let words: Vec<String> = en_dict::prefix_candidates(input, 3)
+            let words: Vec<String> = self
+                .learning
+                .english_prefix(input, 3)
                 .into_iter()
+                .chain(en_dict::prefix_candidates(input, 3))
                 .filter(|w| !out.iter().any(|c| c.text.eq_ignore_ascii_case(w)))
                 .collect();
             if !words.is_empty() {
+                let mut seen = std::collections::HashSet::new();
+                let words: Vec<_> = words
+                    .into_iter()
+                    .filter(|w| seen.insert(w.to_ascii_lowercase()))
+                    .take(3)
+                    .collect();
                 let keep = limit.saturating_sub(words.len());
                 out.truncate(keep);
                 for word in words {
@@ -1760,6 +1790,22 @@ mod tests {
     }
 
     #[test]
+    fn v_u_fuzzy_input_finds_yu_lan_word() {
+        let mut cfg = EngineConfig::default();
+        cfg.enable_fuzzy = true;
+        let table = SyllableTable::new(&cfg.fuzzy_pairs());
+        let mut lex = Lexicon::new();
+        assert!(lex.insert("预览", &["yu", "lan"], 1000.0, &table));
+        let engine = Engine::new(table, lex, Bigram::new(), Learning::new(), cfg);
+        for input in ["yulan", "yvlan"] {
+            assert!(
+                engine.candidates(input, 9).iter().any(|c| c.text == "预览"),
+                "{input} should find 预览"
+            );
+        }
+    }
+
+    #[test]
     fn phrase_when_no_whole_word() {
         let e = build();
         let c = e.candidates("dajiahao", 9);
@@ -1841,6 +1887,28 @@ mod tests {
             c.iter().any(|x| x.text == "你好"),
             "应把尾部 h 展开成音节给出「你好」: {c:?}"
         );
+    }
+
+    #[test]
+    fn half_typed_tail_keeps_single_char_from_completed_syllable() {
+        let table = SyllableTable::new(&[]);
+        let mut lex = Lexicon::new();
+        lex.insert("特", &["te"], 900.0, &table);
+        lex.insert("测试", &["ce", "shi"], 800.0, &table);
+        let eng = Engine::new(
+            table,
+            lex,
+            Bigram::new(),
+            Learning::new(),
+            EngineConfig::default(),
+        );
+
+        let c = eng.candidates("tes", 9);
+        let special = c
+            .iter()
+            .find(|candidate| candidate.text == "特")
+            .unwrap_or_else(|| panic!("`tes` 应保留 `te` 的单字候选: {c:?}"));
+        assert_eq!(special.consumed, 3, "选择单字后应继续消费输入中的尾字母");
     }
 
     #[test]

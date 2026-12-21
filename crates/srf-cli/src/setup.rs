@@ -289,6 +289,18 @@ impl Drop for TempDir {
     }
 }
 
+/// 解包目录由此对象持有；直到载荷程序运行结束后才清理临时文件。
+struct PreparedPayload {
+    _temp: TempDir,
+    dir: PathBuf,
+}
+
+impl PreparedPayload {
+    fn exe(&self) -> PathBuf {
+        payload_exe(&self.dir)
+    }
+}
+
 /// 把自己的 exe 尾巴上的 zip 载荷复制到 `dst`。
 fn extract_embedded_zip(dst: &Path) -> Result<(), String> {
     let exe = std::env::current_exe().map_err(|e| format!("找不到当前程序：{e}"))?;
@@ -357,7 +369,7 @@ fn has_payload() -> bool {
 fn prepare_payload(
     log: &mut dyn FnMut(&str),
     progress: &mut dyn FnMut(f32, &str),
-) -> Result<(TempDir, PathBuf), String> {
+) -> Result<PreparedPayload, String> {
     progress(0.04, "正在解压安装组件（约 65 MB）…");
     log("正在解压安装组件（约 65 MB）…");
     let temp_path = std::env::temp_dir().join(format!("DLZ-SRF-setup-{}", std::process::id()));
@@ -399,7 +411,10 @@ fn prepare_payload(
     }
     log("安装组件已解压");
     progress(0.28, "安装组件已解压");
-    Ok((temp, payload))
+    Ok(PreparedPayload {
+        _temp: temp,
+        dir: payload,
+    })
 }
 
 /// 载荷里的主程序：新包叫 `DLZ-SRF.exe`，旧包叫 `srf.exe`，两种都认。
@@ -456,9 +471,9 @@ fn run_job(
         return run_uninstall(job, log, progress);
     }
 
-    let (_temp, payload) = prepare_payload(log, progress)?;
-    let srf = payload_exe(&payload);
-    let dict = payload.join("data").join("lexicon.txt");
+    let payload = prepare_payload(log, progress)?;
+    let srf = payload.exe();
+    let dict = payload.dir.join("data").join("lexicon.txt");
 
     match job.op {
         Op::Install | Op::Repair => {
@@ -558,9 +573,13 @@ fn run_uninstall(
     log: &mut dyn FnMut(&str),
     progress: &mut dyn FnMut(f32, &str),
 ) -> Result<Report, String> {
-    let srf = if has_payload() {
-        let (_temp, payload) = prepare_payload(log, progress)?;
-        payload_exe(&payload)
+    let payload = if has_payload() {
+        Some(prepare_payload(log, progress)?)
+    } else {
+        None
+    };
+    let srf = if let Some(payload) = &payload {
+        payload.exe()
     } else {
         log("独立卸载器：使用安装目录里的 DLZ-SRF.exe");
         let exe = installed_exe();
@@ -3941,6 +3960,26 @@ fn run_gui(args: &Args) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prepared_payload_keeps_executable_until_command_finishes() {
+        let path = std::env::temp_dir().join(format!(
+            "DLZ-SRF-setup-lifetime-test-{}",
+            std::process::id()
+        ));
+        let payload_dir = path.join("payload");
+        fs::create_dir_all(&payload_dir).unwrap();
+        let exe = payload_dir.join("DLZ-SRF.exe");
+        fs::write(&exe, b"test executable").unwrap();
+        let payload = PreparedPayload {
+            _temp: TempDir(path.clone()),
+            dir: payload_dir,
+        };
+
+        assert!(payload.exe().is_file(), "卸载时必须能访问解包后的主程序");
+        drop(payload);
+        assert!(!path.exists(), "卸载命令结束后应清理临时目录");
+    }
 
     /// 测试程序本身没有尾部载荷；安装根目录里的 `Uninstall DLZ-SRF.exe` 就是这种
     /// 情况，卸载时据此改用已安装的 `bin\DLZ-SRF.exe`。

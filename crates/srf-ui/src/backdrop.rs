@@ -19,6 +19,7 @@
 //! 一团黑影。`WDA_EXCLUDEFROMCAPTURE` 就是干这个的（Win10 2004+）。拿不到这个
 //! 能力时退回实色绘制：宁可没有模糊，也不要糊出鬼影。
 
+use srf_config::BackdropMode;
 use srf_config::color::Color;
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::Graphics::Gdi::{
@@ -62,7 +63,14 @@ impl Backdrop {
     ///
     /// `radius` 是已经按 DPI 换算过的物理像素。位置、尺寸、半径、底色都没变时
     /// 复用上一张。
-    pub fn refresh(&mut self, rect: &RECT, radius: i32, tint: Color) -> bool {
+    pub fn refresh(
+        &mut self,
+        rect: &RECT,
+        radius: i32,
+        tint: Color,
+        mode: BackdropMode,
+        glass: (i32, i32, i32),
+    ) -> bool {
         if self.unavailable {
             return false;
         }
@@ -70,12 +78,14 @@ impl Backdrop {
             && shot.rect == *rect
             && shot.radius == radius
             && shot.tint == tint
+            && shot.mode == mode
+            && shot.glass == glass
         {
             return true;
         }
         // 先清掉旧图：抓失败时不能留着上一张还在别的位置的图
         self.shot = None;
-        match Shot::grab(rect, radius, tint) {
+        match Shot::grab(rect, radius, tint, mode, glass) {
             Some(shot) => {
                 self.shot = Some(shot);
                 true
@@ -141,6 +151,8 @@ struct Shot {
     rect: RECT,
     radius: i32,
     tint: Color,
+    mode: BackdropMode,
+    glass: (i32, i32, i32),
     dc: HDC,
     bmp: HBITMAP,
     old: HGDIOBJ,
@@ -150,7 +162,13 @@ struct Shot {
 }
 
 impl Shot {
-    fn grab(rect: &RECT, radius: i32, tint: Color) -> Option<Self> {
+    fn grab(
+        rect: &RECT,
+        radius: i32,
+        tint: Color,
+        mode: BackdropMode,
+        glass: (i32, i32, i32),
+    ) -> Option<Self> {
         let width = rect.right - rect.left;
         let height = rect.bottom - rect.top;
         if width <= 0 || height <= 0 {
@@ -207,12 +225,21 @@ impl Shot {
                 std::slice::from_raw_parts_mut(bits as *mut u32, (width * height) as usize);
             // 半径不能超过窗口短边的三分之一，否则糊得只剩一个平色，看不出是背景
             let r = radius.clamp(0, width.min(height) / 3);
-            blur(pixels, width as usize, height as usize, r as usize);
-            tint_over(pixels, tint);
+            process_pixels(
+                pixels,
+                width as usize,
+                height as usize,
+                r,
+                tint,
+                mode,
+                glass,
+            );
             Some(Self {
                 rect: *rect,
                 radius,
                 tint,
+                mode,
+                glass,
                 dc,
                 bmp,
                 old,
@@ -220,6 +247,82 @@ impl Shot {
                 width,
                 height,
             })
+        }
+    }
+}
+
+/// 候选窗和设置页预览共用一套材质处理。
+pub(crate) fn process_pixels(
+    pixels: &mut [u32],
+    w: usize,
+    h: usize,
+    radius: i32,
+    tint: Color,
+    mode: BackdropMode,
+    glass: (i32, i32, i32),
+) {
+    let blur_radius = if mode == BackdropMode::Refraction {
+        glass.0.clamp(0, 16)
+    } else {
+        radius.max(0)
+    };
+    blur(pixels, w, h, blur_radius as usize);
+    if mode == BackdropMode::Refraction {
+        refract(pixels, w, h, glass.1.clamp(0, 40) as usize);
+    }
+    tint_over(pixels, tint);
+    if mode == BackdropMode::Refraction {
+        glass_highlight(pixels, w, h, glass.2.clamp(0, 100) as usize);
+    }
+}
+
+/// 玻璃边缘的法线产生向内的背景位移，窗口中央保持原图。
+fn refract(px: &mut [u32], w: usize, h: usize, strength: usize) {
+    if w < 3 || h < 3 {
+        return;
+    }
+    let original = px.to_vec();
+    let band = (w.min(h) / 3).clamp(4, 28);
+    let strength = strength.min(40);
+    for y in 0..h {
+        for x in 0..w {
+            let left = x.min(band);
+            let right = (w - 1 - x).min(band);
+            let top = y.min(band);
+            let bottom = (h - 1 - y).min(band);
+            let shift = |d: usize| -> usize { strength * (band - d) / band };
+            let sx = (x as isize + shift(left) as isize - shift(right) as isize)
+                .clamp(0, (w - 1) as isize) as usize;
+            let sy = (y as isize + shift(top) as isize - shift(bottom) as isize)
+                .clamp(0, (h - 1) as isize) as usize;
+            px[y * w + x] = original[sy * w + sx];
+        }
+    }
+}
+
+fn glass_highlight(px: &mut [u32], w: usize, h: usize, amount: usize) {
+    if w < 3 || h < 3 {
+        return;
+    }
+    let band = (w.min(h) / 7).clamp(2, 10);
+    for y in 0..h {
+        for x in 0..w {
+            let top = band.saturating_sub(y);
+            let left = band.saturating_sub(x);
+            let bottom = band.saturating_sub(h - 1 - y);
+            let right = band.saturating_sub(w - 1 - x);
+            let light = (top.max(left) * 60 * amount / band / 100) as u32;
+            let shade = (bottom.max(right) * 24 * amount / band / 100) as u32;
+            if light == 0 && shade == 0 {
+                continue;
+            }
+            let p = px[y * w + x];
+            let channel = |shift: u32| -> u32 {
+                (((p >> shift) & 255) + light)
+                    .min(255)
+                    .saturating_sub(shade)
+            };
+            px[y * w + x] = 0xFF00_0000 | channel(16) << 16 | channel(8) << 8 | channel(0);
         }
     }
 }
@@ -410,6 +513,63 @@ mod tests {
         let mut px = vec![0xFF40_3020u32; w * h];
         blur(&mut px, w, h, 4);
         assert!(px.iter().all(|p| *p == 0xFF40_3020));
+    }
+
+    #[test]
+    fn refraction_displaces_edges_but_preserves_center() {
+        let (w, h) = (64, 40);
+        let original: Vec<u32> = (0..w * h)
+            .map(|idx| 0xFF00_0000 | ((idx % w) as u32) << 16 | ((idx / w) as u32) << 8)
+            .collect();
+        let mut refracted = original.clone();
+        refract(&mut refracted, w, h, 24);
+        assert_ne!(refracted[20 * w + 1], original[20 * w + 1]);
+        assert_ne!(refracted[w + 30], original[w + 30]);
+        assert_eq!(refracted[20 * w + 30], original[20 * w + 30]);
+        assert!(refracted.iter().all(|pixel| pixel >> 24 == 0xFF));
+    }
+
+    #[test]
+    fn glass_highlight_lights_top_and_shades_bottom() {
+        let (w, h) = (64, 40);
+        let mut px = vec![0xFF80_8080; w * h];
+        glass_highlight(&mut px, w, h, 50);
+        assert!(r_of(px[2 * w + 30]) > 128);
+        assert!(r_of(px[(h - 3) * w + 30]) < 128);
+        assert_eq!(px[20 * w + 30], 0xFF80_8080);
+    }
+
+    #[test]
+    fn glass_parameters_change_material_independently_of_regular_blur() {
+        let (w, h) = (96, 48);
+        let base: Vec<u32> = (0..w * h)
+            .map(|i| 0xFF00_0000 | ((i % w * 2) as u32) << 16 | ((i / w * 4) as u32) << 8)
+            .collect();
+        let tint = Color::rgba(28, 28, 30, 0.18);
+        let mut regular = base.clone();
+        process_pixels(&mut regular, w, h, 24, tint, BackdropMode::Blur, (2, 8, 50));
+        let mut glass = base.clone();
+        process_pixels(
+            &mut glass,
+            w,
+            h,
+            24,
+            tint,
+            BackdropMode::Refraction,
+            (2, 8, 50),
+        );
+        assert_ne!(regular, glass);
+        let mut stronger = base;
+        process_pixels(
+            &mut stronger,
+            w,
+            h,
+            24,
+            tint,
+            BackdropMode::Refraction,
+            (2, 16, 80),
+        );
+        assert_ne!(glass, stronger);
     }
 
     #[test]

@@ -49,6 +49,30 @@ impl Learning {
         self.words.len()
     }
 
+    /// 已上屏至少三次的英文词，供英文前缀补全使用。
+    pub fn english_prefix(&self, prefix: &str, limit: usize) -> Vec<String> {
+        if prefix.len() < 2 || limit == 0 || !prefix.bytes().all(|b| b.is_ascii_alphabetic()) {
+            return Vec::new();
+        }
+        let prefix = prefix.to_ascii_lowercase();
+        let mut matches: Vec<_> = self
+            .words
+            .iter()
+            .filter(|(word, count)| {
+                **count >= 3
+                    && word.len() >= 2
+                    && word.bytes().all(|b| b.is_ascii_alphabetic())
+                    && word.to_ascii_lowercase().starts_with(&prefix)
+            })
+            .collect();
+        matches.sort_by(|a, b| b.1.cmp(a.1).then_with(|| a.0.cmp(b.0)));
+        matches
+            .into_iter()
+            .take(limit)
+            .map(|(word, _)| word.clone())
+            .collect()
+    }
+
     pub fn pair_count(&self) -> usize {
         self.pairs.len()
     }

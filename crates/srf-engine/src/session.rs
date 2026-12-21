@@ -248,6 +248,9 @@ impl Session {
                 } else {
                     let raw = std::mem::take(&mut self.input);
                     self.reset();
+                    if raw.len() >= 2 && raw.bytes().all(|b| b.is_ascii_alphabetic()) {
+                        self.record(&raw, source);
+                    }
                     Outcome::Commit(raw)
                 }
             }
@@ -463,6 +466,9 @@ impl Session {
                 // 有输入但没有候选：原样上屏字母，像英文那样
                 let raw = std::mem::take(&mut self.input);
                 self.reset();
+                if raw.len() >= 2 && raw.bytes().all(|b| b.is_ascii_alphabetic()) {
+                    self.record(&raw, source);
+                }
                 Outcome::Commit(raw)
             };
         };
@@ -649,6 +655,39 @@ mod tests {
             Learning::new(),
             EngineConfig::default(),
         )
+    }
+
+    #[test]
+    fn typed_english_is_learned_after_three_commits_and_restored() {
+        let mut eng = engine();
+        let mut sess = Session::new(9);
+        for attempt in 1..=3 {
+            for ch in "prefetch".chars() {
+                sess.handle(Key::Char(ch), &mut eng);
+            }
+            assert_eq!(
+                sess.handle(Key::Enter, &mut eng),
+                Outcome::Commit("prefetch".into())
+            );
+            assert_eq!(
+                eng.candidates("pref", 9)
+                    .iter()
+                    .any(|c| c.text == "prefetch"),
+                attempt == 3,
+                "英文词应在第三次上屏后进入候选"
+            );
+        }
+        let saved = eng.learning().to_text();
+        assert!(saved.contains("w\tprefetch\t3"), "{saved}");
+        let mut restored = engine();
+        *restored.learning_mut() = Learning::parse(&saved);
+        let candidates = restored.candidates("pref", 9);
+        assert!(
+            candidates
+                .iter()
+                .any(|c| c.text == "prefetch" && c.kind == crate::CandidateKind::English),
+            "{candidates:?}"
+        );
     }
 
     fn type_str(s: &str, sess: &mut Session, eng: &mut Engine) -> Outcome {

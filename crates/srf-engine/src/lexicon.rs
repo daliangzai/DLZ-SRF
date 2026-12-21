@@ -28,16 +28,62 @@ pub struct Word {
     pub user: bool,
 }
 
-/// 简拼索引键：每个音节的首字母，例如 `nihao` → `"nh"`。
-type InitialKey = String;
+/// 最多 12 个字母的简拼编码到 u64；更长的自造句保留字符串索引。
+fn pack_initials(input: &str) -> Option<u64> {
+    if input.len() > 12 {
+        return None;
+    }
+    let mut key = 1u64;
+    for byte in input.bytes() {
+        if !byte.is_ascii_lowercase() {
+            return None;
+        }
+        key = (key << 5) | u64::from(byte - b'a' + 1);
+    }
+    Some(key)
+}
+
+/// 小写拼音字母每个占 5 位，开头的 1 区分 `a` 与 `aa` 等不同长度的键。
+/// 25 字母时最高位在第 125 位，仍能装入 u128。
+fn pack_mixed_key(input: &str) -> Option<u128> {
+    if input.len() > 25 {
+        return None;
+    }
+    let mut key = 1u128;
+    for byte in input.bytes() {
+        if !byte.is_ascii_lowercase() {
+            return None;
+        }
+        key = (key << 5) | u128::from(byte - b'a' + 1);
+    }
+    Some(key)
+}
+
+/// 常见短词的音节序列直接装进整数，免去索引键额外的堆分配。
+/// 音节表的编号在 10 位以内，前导 1 使不同长度的序列互不冲突。
+fn pack_syllables(syls: &[Syl]) -> Option<u128> {
+    if syls.len() > 8 {
+        return None;
+    }
+    let mut key = 1u128;
+    for syl in syls {
+        if syl.0 >= 1024 {
+            return None;
+        }
+        key = (key << 10) | u128::from(syl.0);
+    }
+    Some(key)
+}
 
 #[derive(Debug, Clone, Default)]
 pub struct Lexicon {
     words: Vec<Word>,
-    /// `Vec<Syl>` → 词条下标。用 `Vec<u16>` 直接做 HashMap 键，比打包成 u64 省事。
-    by_syllables: HashMap<Box<[Syl]>, Vec<u32>>,
-    /// 简拼 → 词条下标。
-    by_initials: HashMap<InitialKey, Vec<u32>>,
+    /// 常见短词用紧凑整数键；长词与超出编码范围的音节保留原索引。
+    by_syllables: HashMap<u128, Vec<u32>>,
+    by_syllables_long: HashMap<Box<[Syl]>, Vec<u32>>,
+    /// 简拼 → 词条下标。大多数键不再分配 String。
+    by_initials: HashMap<u64, Vec<u32>>,
+    by_initials_long: HashMap<String, Vec<u32>>,
     /// 九字以上自造句的完整拼音索引。
     by_long_pinyin: HashMap<String, Vec<u32>>,
     /// 混拼 → 词条下标：前面几个音节打全拼，后面的只打首字母。
@@ -49,7 +95,10 @@ pub struct Lexicon {
     /// 为什么在导入时建而不是查询时枚举：混拼的候选空间是「每个音节 20 多种可能」
     /// 的笛卡尔积，`beijdx` 这种四段输入在查询期展开要上万次哈希，实测 140 ms。
     /// 建成索引后查询是一次哈希，导入多花几百毫秒，只花一次。
-    by_mixed: HashMap<String, Vec<u32>>,
+    /// 常见的短键直接编码为整数，省去每个 String 键的堆分配。
+    by_mixed: HashMap<u128, Vec<u32>>,
+    /// 极长混拼键（超过 25 个字母）保留完整字符串。
+    by_mixed_long: HashMap<String, Vec<u32>>,
     /// 音节 → 该音节下所有词条权重之和。
     ///
     /// 切分用：`xian` 是 `xian` 还是 `xi'an`、`nihao` 是 `ni'hao` 还是 `niha'o`，
@@ -129,11 +178,11 @@ impl Lexicon {
         }
         let w = weight.max(0.0) as f64;
         if merge {
-            let existing = self.by_syllables.get(syls.as_slice()).and_then(|ids| {
-                ids.iter()
-                    .copied()
-                    .find(|&id| self.words[id as usize].text == text)
-            });
+            let existing = self
+                .by_syls(&syls)
+                .iter()
+                .copied()
+                .find(|&id| self.words[id as usize].text == text);
             if let Some(id) = existing {
                 let word = &mut self.words[id as usize];
                 word.weight += weight.max(0.0);
@@ -151,13 +200,21 @@ impl Lexicon {
         let id = self.words.len() as u32;
         let initials: String = syllables.iter().filter_map(|s| s.chars().next()).collect();
 
-        self.by_syllables
-            .entry(syls.clone().into_boxed_slice())
-            .or_default()
-            .push(id);
+        if let Some(key) = pack_syllables(&syls) {
+            self.by_syllables.entry(key).or_default().push(id);
+        } else {
+            self.by_syllables_long
+                .entry(syls.clone().into_boxed_slice())
+                .or_default()
+                .push(id);
+        }
         // 单字不建简拼索引：一个字母对应几百个字，查了也没意义
         if syllables.len() > 1 {
-            self.by_initials.entry(initials).or_default().push(id);
+            if let Some(key) = pack_initials(&initials) {
+                self.by_initials.entry(key).or_default().push(id);
+            } else {
+                self.by_initials_long.entry(initials).or_default().push(id);
+            }
             self.index_mixed(id, syllables);
             if user && syllables.len() > 8 {
                 self.by_long_pinyin
@@ -196,18 +253,29 @@ impl Lexicon {
 
     /// 按音节序列精确查词。
     pub fn by_syls(&self, syls: &[Syl]) -> &[u32] {
-        self.by_syllables
-            .get(syls)
-            .map(Vec::as_slice)
-            .unwrap_or(&[])
+        if let Some(key) = pack_syllables(syls) {
+            self.by_syllables
+                .get(&key)
+                .map(Vec::as_slice)
+                .unwrap_or(&[])
+        } else {
+            self.by_syllables_long
+                .get(syls)
+                .map(Vec::as_slice)
+                .unwrap_or(&[])
+        }
     }
 
     /// 简拼查词（`nh` → 你好、女孩）。
     pub fn by_initials(&self, initials: &str) -> &[u32] {
-        self.by_initials
-            .get(initials)
-            .map(Vec::as_slice)
-            .unwrap_or(&[])
+        if let Some(key) = pack_initials(initials) {
+            self.by_initials.get(&key).map(Vec::as_slice).unwrap_or(&[])
+        } else {
+            self.by_initials_long
+                .get(initials)
+                .map(Vec::as_slice)
+                .unwrap_or(&[])
+        }
     }
 
     pub fn by_long_pinyin(&self, pinyin: &str) -> &[u32] {
@@ -263,7 +331,14 @@ impl Lexicon {
 
     /// 混拼查词（`zhongg` → 中国，`beijdx` → 北京大学）。
     pub fn by_mixed(&self, input: &str) -> &[u32] {
-        self.by_mixed.get(input).map(Vec::as_slice).unwrap_or(&[])
+        if let Some(key) = pack_mixed_key(input) {
+            self.by_mixed.get(&key).map(Vec::as_slice).unwrap_or(&[])
+        } else {
+            self.by_mixed_long
+                .get(input)
+                .map(Vec::as_slice)
+                .unwrap_or(&[])
+        }
     }
 
     /// 给词条建混拼索引：`k` 个音节打全拼，其余打首字母。
@@ -287,7 +362,11 @@ impl Lexicon {
                     key.push(c);
                 }
             }
-            self.by_mixed.entry(key.clone()).or_default().push(id);
+            if let Some(packed) = pack_mixed_key(&key) {
+                self.by_mixed.entry(packed).or_default().push(id);
+            } else {
+                self.by_mixed_long.entry(key.clone()).or_default().push(id);
+            }
         }
     }
 
@@ -508,6 +587,72 @@ impl Bigram {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn packed_initials_preserve_long_phrase_index() {
+        use super::{Lexicon, pack_initials};
+        use crate::syllable::SyllableTable;
+        assert_ne!(pack_initials("a"), pack_initials("aa"));
+        assert!(pack_initials(&"a".repeat(12)).is_some());
+        assert!(pack_initials(&"a".repeat(13)).is_none());
+        let table = SyllableTable::new(&[]);
+        let mut lex = Lexicon::new();
+        assert!(lex.insert("你好", &["ni", "hao"], 1.0, &table));
+        assert_eq!(lex.by_initials("nh"), &[0]);
+        assert!(lex.by_initials("nH").is_empty());
+        let long = ["ni"; 13];
+        assert!(lex.insert("你你你你你你你你你你你你你", &long, 1.0, &table));
+        assert_eq!(lex.by_initials(&"n".repeat(13)), &[1]);
+    }
+    #[test]
+    fn packed_syllable_keys_keep_length_order_and_long_words() {
+        use super::{Lexicon, pack_syllables};
+        use crate::syllable::{Syl, SyllableTable};
+        assert_ne!(pack_syllables(&[Syl(0)]), pack_syllables(&[Syl(0), Syl(0)]));
+        assert_ne!(
+            pack_syllables(&[Syl(1), Syl(2)]),
+            pack_syllables(&[Syl(2), Syl(1)])
+        );
+        assert!(pack_syllables(&[Syl(1024)]).is_none());
+        assert!(pack_syllables(&[Syl(0); 9]).is_none());
+
+        let table = SyllableTable::new(&[]);
+        let mut lex = Lexicon::new();
+        let short = ["ni", "hao"];
+        assert!(lex.insert("你好", &short, 1.0, &table));
+        let ids: Vec<_> = short.iter().map(|s| table.lookup(s).unwrap()).collect();
+        assert_eq!(lex.by_syls(&ids), &[0]);
+        assert_eq!(
+            lex.insert_merged("你好", &short, 2.0, &table, false),
+            super::InsertOutcome::Merged
+        );
+        assert_eq!(lex.word(0).weight, 3.0);
+        let long = ["ni"; 9];
+        assert!(lex.insert("你你你你你你你你你", &long, 1.0, &table));
+        let long_ids: Vec<_> = long.iter().map(|s| table.lookup(s).unwrap()).collect();
+        assert_eq!(lex.by_syls(&long_ids), &[1]);
+    }
+    #[test]
+    fn packed_mixed_keys_preserve_length_and_long_fallback() {
+        use super::{Lexicon, pack_mixed_key};
+        use crate::syllable::SyllableTable;
+
+        assert_ne!(pack_mixed_key("a"), pack_mixed_key("aa"));
+        assert_ne!(pack_mixed_key("ab"), pack_mixed_key("ba"));
+        assert!(pack_mixed_key(&"a".repeat(25)).is_some());
+        assert!(pack_mixed_key(&"a".repeat(26)).is_none());
+        assert!(pack_mixed_key("A").is_none());
+
+        let table = SyllableTable::new(&[]);
+        let mut lex = Lexicon::new();
+        assert!(lex.insert("中国", &["zhong", "guo"], 1.0, &table));
+        assert_eq!(lex.by_mixed("zhongg"), &[0]);
+
+        let syllables = ["zhuang"; 8];
+        assert!(lex.insert("长长长长长长长长", &syllables, 1.0, &table));
+        let long = format!("{}z", "zhuang".repeat(7));
+        assert_eq!(lex.by_mixed(&long), &[1]);
+        assert!(lex.by_mixed("zhongG").is_empty());
+    }
     use super::*;
 
     fn table() -> SyllableTable {

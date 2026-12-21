@@ -2641,11 +2641,6 @@ fn save(hwnd: HWND, st: &mut WindowState) {
     commit_chip(st, true);
     st.text_edit = None;
     st.settings.sanitize();
-    if st.settings.appearance.enable_blur
-        && st.settings.appearance.mode == srf_config::BackdropMode::Solid
-    {
-        st.settings.appearance.mode = srf_config::BackdropMode::Blur;
-    }
     if let Err(err) = consume_pending_token(st) {
         st.toast(format!("保存访问令牌失败：{err}"));
         unsafe {

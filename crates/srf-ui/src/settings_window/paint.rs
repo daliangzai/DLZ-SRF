@@ -13,9 +13,9 @@ use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC,
     CreateDIBSection, CreatePen, CreateRoundRectRgn, CreateSolidBrush, DIB_RGB_COLORS, DeleteDC,
     DeleteObject, Ellipse, ExtSelectClipRgn, GetTextExtentPoint32W, GetTextMetricsW, HFONT,
-    HGDIOBJ, IntersectClipRect, LineTo, MoveToEx, PS_SOLID, RGN_AND, ReleaseDC, RestoreDC,
-    RoundRect, SRCCOPY, SaveDC, SelectObject, SetBkMode, SetTextColor, TEXTMETRICW, TRANSPARENT,
-    TextOutW,
+    HGDIOBJ, IntersectClipRect, LineTo, MoveToEx, NULL_BRUSH, PS_SOLID, RGN_AND, ReleaseDC,
+    RestoreDC, RoundRect, SRCCOPY, SaveDC, SelectObject, SetBkMode, SetTextColor, TEXTMETRICW,
+    TRANSPARENT, TextOutW,
 };
 use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
 
@@ -3129,6 +3129,17 @@ unsafe fn draw_preview(pt: &Painter, st: &WindowState, row: &RowBox) {
             );
             y += pt.p(26.0);
         }
+        let mut x = stage.left + pt.p(18.0);
+        while x < stage.right {
+            let stripe = RECT {
+                left: x,
+                top: stage.top,
+                right: (x + pt.p(10.0)).min(stage.right),
+                bottom: stage.bottom,
+            };
+            pt.fill(&stripe, Rgb(132, 161, 195).mix(from, 0.55));
+            x += pt.p(44.0);
+        }
 
         let a = &st.settings.appearance;
         // 用设置窗当前生效的深浅色，而不是系统那一侧的：手动指定主题时预览
@@ -3142,46 +3153,41 @@ unsafe fn draw_preview(pt: &Painter, st: &WindowState, row: &RowBox) {
         });
         let bg = a.background(dark);
         let accent = theme.accent;
-        let base = from.mix(to, 0.5);
-        let bg_c = Rgb(bg.r, bg.g, bg.b).mix(base, bg.a.clamp(0.25, 1.0));
+        let solid_bg =
+            crate::candidate_window::blend_over(bg, if theme.is_dark() { 18 } else { 246 });
+        let bg_c = Rgb(solid_bg.r, solid_bg.g, solid_bg.b);
         let fg_c = Rgb(fg.r, fg.g, fg.b);
         let accent_c = Rgb(accent.r, accent.g, accent.b);
-        let sub = fg_c.mix(bg_c, 0.5);
 
-        let size = (a.font_size.clamp(10.0, 28.0) * st.scale).round() as i32;
+        let size = (a.font_size.clamp(10.0, 48.0) * st.scale).round() as i32;
         let fam = crate::fonts::family(a.candidate_family());
-        let font = crate::fonts::create_weighted(size, &fam, crate::fonts::NORMAL);
-        let comp_font = crate::fonts::create_weighted(
-            (size as f32 * 0.70).round().max(9.0) as i32,
-            &fam,
-            crate::fonts::NORMAL,
-        );
-        let small = crate::fonts::create_weighted(
-            (size as f32 * 0.52).round().max(8.0) as i32,
-            &fam,
-            crate::fonts::NORMAL,
-        );
+        let font = crate::fonts::create(size, &fam);
+        let small = crate::fonts::create((size as f32 * 0.74).round().max(9.0) as i32, &fam);
 
-        // 候选条：编号 + 候选字，最前一个是高亮态；末尾带一个原样英文候选，
-        // 跟真实候选窗一样。拼音串与候选之间用一条竖线分开。
+        // 与真实候选窗一致：单个候选按 "编号.文字" 测量，高亮只改文字色。
         let words = ["中国", "中过", "种", "重", "众", "钟", "Zhong"];
-        let comp = "zhōngguó";
-        let pad = pt.p(9.0);
-        let item_gap = pt.p(10.0);
-        let slot_gap = item_gap * 2;
-        let num_w = pt.text_width("8", small) + pt.p(6.0);
-        // 宽度一次算清：每个槽位的实际占位与下面绘制走同一份 `slots`，
-        // 结尾再把左右留白与页码算进去。分两处估算时，页码那一段会被切掉半截。
+        let pad = (size / 3).max(5);
+        let gap = pad;
         let slots: Vec<i32> = words
             .iter()
-            .map(|w| num_w + pt.text_width(w, font) + slot_gap)
+            .enumerate()
+            .map(|(i, w)| pt.text_width(&format!("{}.{}", i + 1, w), font) + gap)
             .collect();
-        let comp_w = pt.text_width(comp, comp_font);
-        let page_text = "1/3 ›";
+        let page_text = "1/3";
         let page_w = pt.text_width(page_text, small);
-        let total = pad + comp_w + pt.p(8.0) + pt.p(8.0) + slots.iter().sum::<i32>() + page_w + pad;
-        let bar_h = size + pt.p(16.0);
-        let bar_w = total.min(stage.right - stage.left - pt.p(48.0));
+        let max_w = (stage.right - stage.left - pt.p(48.0)).max(1);
+        let fixed_w = pad * 3 + page_w;
+        let visible = slots
+            .iter()
+            .scan(fixed_w, |used, width| {
+                *used += *width;
+                Some(*used <= max_w)
+            })
+            .take_while(|fits| *fits)
+            .count();
+        let total = fixed_w + slots.iter().take(visible).sum::<i32>();
+        let bar_h = pt.line_height(font).max(size) + pad * 2;
+        let bar_w = total.min(max_w);
         let bar = RECT {
             left: stage.left + (stage.right - stage.left - bar_w) / 2,
             top: (stage.top + stage.bottom - bar_h) / 2,
@@ -3189,67 +3195,53 @@ unsafe fn draw_preview(pt: &Painter, st: &WindowState, row: &RowBox) {
             bottom: (stage.top + stage.bottom + bar_h) / 2,
         };
         let radius = (a.corner_radius * st.scale).round() as i32;
-        pt.panel(
-            &bar,
-            radius.max(2),
-            bg_c,
-            fg_c.mix(bg_c, if st.dark { 0.85 } else { 0.89 }),
-        );
+        pt.round(&bar, radius.max(1), bg_c);
+        // 预览使用与真实候选窗相同的像素处理；背景用有纹理的示意图，
+        // 这样切换类型或拖动折射/模糊滑块可以直接看出变化。
+        draw_preview_material(pt, &stage, &bar, radius.max(1), a, bg);
 
-        let saved = SaveDC(pt.hdc);
-        let _ = IntersectClipRect(pt.hdc, bar.left, bar.top, bar.right, bar.bottom);
-        let cy = (bar.top + bar.bottom) / 2;
-        let mut x = bar.left + pad;
-        pt.text(
-            comp,
-            x,
-            cy - pt.line_height(comp_font) / 2,
-            comp_font,
-            accent_c,
-        );
-        x += pt.text_width(comp, comp_font) + pt.p(8.0);
-        pt.line(
-            x,
-            bar.top + pt.p(7.0),
-            x,
-            bar.bottom - pt.p(7.0),
-            fg_c.mix(bg_c, 0.80),
-            1,
-        );
-        x += pt.p(8.0);
-        for (i, word) in words.iter().enumerate() {
-            let slot = slots[i];
-            if i == 0 {
-                pt.round(
-                    &RECT {
-                        left: x,
-                        top: bar.top + pt.p(3.0),
-                        right: x + slot,
-                        bottom: bar.bottom - pt.p(3.0),
-                    },
-                    pt.p(4.0),
-                    accent_c,
-                );
-            }
-            let lit = i == 0;
-            // 编号贴在字左上角，像真实候选窗里那样小一号
-            pt.text(
-                &(i + 1).to_string(),
-                x + item_gap,
-                cy - pt.line_height(small) / 2 - pt.p(3.0),
-                small,
-                if lit { Rgb(255, 255, 255) } else { sub },
+        if a.border {
+            // 与候选窗一样，材质完成后在内收一像素的位置描外边框。
+            let border = fg_c.mix(Rgb(bg.r, bg.g, bg.b), 0.78);
+            let pen = CreatePen(PS_SOLID, 1, border.colorref());
+            let old_pen = SelectObject(pt.hdc, HGDIOBJ(pen.0));
+            let old_brush = SelectObject(
+                pt.hdc,
+                windows::Win32::Graphics::Gdi::GetStockObject(NULL_BRUSH),
             );
-            pt.text(
-                word,
-                x + item_gap + num_w,
-                cy - pt.line_height(font) / 2,
-                font,
-                if lit { Rgb(255, 255, 255) } else { fg_c },
+            let _ = RoundRect(
+                pt.hdc,
+                bar.left,
+                bar.top,
+                bar.right - 1,
+                bar.bottom - 1,
+                radius * 2,
+                radius * 2,
             );
-            x += slot;
+            SelectObject(pt.hdc, old_brush);
+            SelectObject(pt.hdc, old_pen);
+            let _ = DeleteObject(HGDIOBJ(pen.0));
         }
-        pt.text(page_text, x, cy - pt.line_height(small) / 2, small, sub);
+
+        let saved = pt.clip_card(&bar, radius.max(1));
+        let mut x = bar.left + pad;
+        for (i, word) in words.iter().take(visible).enumerate() {
+            pt.text(
+                &format!("{}.{}", i + 1, word),
+                x,
+                bar.top + pad,
+                font,
+                if i == 0 { accent_c } else { fg_c },
+            );
+            x += slots[i];
+        }
+        pt.text(
+            page_text,
+            bar.right - pad - page_w,
+            bar.top + pad,
+            small,
+            Rgb(128, 128, 138),
+        );
         let _ = RestoreDC(pt.hdc, saved);
         let _ = RestoreDC(pt.hdc, saved_stage);
 
@@ -3260,10 +3252,11 @@ unsafe fn draw_preview(pt: &Painter, st: &WindowState, row: &RowBox) {
             pt.f.small,
             Rgb(70, 70, 80),
         );
-        let mode = match a.effective_mode(false) {
+        let mode = match a.effective_mode(true) {
             srf_config::BackdropMode::Solid => "纯色",
             srf_config::BackdropMode::Acrylic => "亚克力",
-            _ => "模糊",
+            srf_config::BackdropMode::Refraction => "液态玻璃",
+            _ => "常规模糊",
         };
         let meta = format!(
             "{} · 不透明度 {:.0}%　·　圆角 {:.0} px　·　{:.0} px {}",
@@ -3283,8 +3276,103 @@ unsafe fn draw_preview(pt: &Painter, st: &WindowState, row: &RowBox) {
         );
 
         let _ = DeleteObject(HGDIOBJ(font.0));
-        let _ = DeleteObject(HGDIOBJ(comp_font.0));
         let _ = DeleteObject(HGDIOBJ(small.0));
+    }
+}
+
+unsafe fn draw_preview_material(
+    pt: &Painter,
+    stage: &RECT,
+    bar: &RECT,
+    radius: i32,
+    appearance: &srf_config::Appearance,
+    bg: srf_config::Color,
+) {
+    use srf_config::BackdropMode;
+    let (w, h) = (bar.right - bar.left - 2, bar.bottom - bar.top - 2);
+    if w <= 0 || h <= 0 || appearance.effective_mode(true) == BackdropMode::Solid {
+        return;
+    }
+    let hdc = pt.hdc;
+    let mut info = BITMAPINFO::default();
+    info.bmiHeader = BITMAPINFOHEADER {
+        biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+        biWidth: w,
+        biHeight: -h,
+        biPlanes: 1,
+        biBitCount: 32,
+        biCompression: BI_RGB.0 as u32,
+        ..Default::default()
+    };
+    let mut bits = std::ptr::null_mut();
+    let Ok(bmp) =
+        (unsafe { CreateDIBSection(Some(hdc), &info, DIB_RGB_COLORS, &mut bits, None, 0) })
+    else {
+        return;
+    };
+    let mem = unsafe { CreateCompatibleDC(Some(hdc)) };
+    let old = unsafe { SelectObject(mem, HGDIOBJ(bmp.0)) };
+    if !bits.is_null() {
+        let px = unsafe { std::slice::from_raw_parts_mut(bits as *mut u32, (w * h) as usize) };
+        for y in 0..h as usize {
+            for x in 0..w as usize {
+                let sx = bar.left + 1 + x as i32 - stage.left;
+                let sy = bar.top + 1 + y as i32 - stage.top;
+                let t = sy as f32 / (stage.bottom - stage.top).max(1) as f32;
+                let from = Rgb(222, 232, 246);
+                let color = if (sx - pt.p(18.0)).rem_euclid(pt.p(44.0).max(1)) < pt.p(10.0) {
+                    Rgb(132, 161, 195).mix(from, 0.55)
+                } else if sy >= pt.p(26.0) && (sy - pt.p(26.0)).rem_euclid(pt.p(26.0).max(1)) == 0 {
+                    Rgb(150, 150, 170).mix(from, 0.86)
+                } else {
+                    from.mix(Rgb(233, 224, 245), t)
+                };
+                px[y * w as usize + x] = 0xFF00_0000
+                    | (u32::from(color.0) << 16)
+                    | (u32::from(color.1) << 8)
+                    | u32::from(color.2);
+            }
+        }
+        let mut tint = bg;
+        let mode = appearance.effective_mode(true);
+        tint.a = if mode == BackdropMode::Refraction {
+            (bg.a * 0.28).clamp(0.0, 0.35)
+        } else {
+            (bg.a * 0.7).clamp(0.0, 0.75)
+        };
+        crate::backdrop::process_pixels(
+            px,
+            w as usize,
+            h as usize,
+            (appearance.blur_radius * pt.scale).round() as i32,
+            tint,
+            mode,
+            (
+                (appearance.glass_blur_radius * pt.scale).round() as i32,
+                (appearance.glass_refraction * pt.scale).round() as i32,
+                appearance.glass_highlight.round() as i32,
+            ),
+        );
+        unsafe {
+            let saved = pt.clip_card(bar, radius);
+            let _ = BitBlt(
+                hdc,
+                bar.left + 1,
+                bar.top + 1,
+                w,
+                h,
+                Some(mem),
+                0,
+                0,
+                SRCCOPY,
+            );
+            let _ = RestoreDC(hdc, saved);
+        }
+    }
+    unsafe {
+        SelectObject(mem, old);
+        let _ = DeleteObject(HGDIOBJ(bmp.0));
+        let _ = DeleteDC(mem);
     }
 }
 
