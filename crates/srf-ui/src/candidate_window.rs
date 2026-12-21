@@ -26,10 +26,11 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CS_HREDRAW, CS_VREDRAW, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
-    DestroyMenu, DestroyWindow, GWLP_USERDATA, GetCursorPos, GetWindowLongPtrW, GetWindowRect,
-    HMENU, HTCLIENT, MA_NOACTIVATE, MB_ICONINFORMATION, MF_SEPARATOR, MF_STRING, MessageBoxW,
-    PostMessageW, RegisterClassW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOZORDER,
-    SetWindowLongPtrW, SetWindowPos, ShowWindow, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu,
+    DestroyMenu, DestroyWindow, GWLP_USERDATA, GW_HWNDPREV, GetCursorPos, GetWindow,
+    GetWindowLongPtrW, GetWindowRect, HWND_TOPMOST, HMENU, HTCLIENT, MA_NOACTIVATE,
+    MB_ICONINFORMATION, MF_SEPARATOR, MF_STRING, MessageBoxW, PostMessageW, RegisterClassW, SW_HIDE,
+    SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetWindowLongPtrW, SetWindowPos,
+    ShowWindow, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu,
     WM_DPICHANGED, WM_ERASEBKGND, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCHITTEST,
     WM_NULL, WM_PAINT, WM_PRINTCLIENT, WM_RBUTTONUP, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
     WS_EX_TOPMOST, WS_POPUP,
@@ -409,18 +410,18 @@ impl CandidateWindow {
                 st.backdrop.release();
             }
             if rect != st.pos || !st.visible {
-                // 置顶靠 WS_EX_TOPMOST 属性，不靠每次插入 z 序：
-                // SWP_NOZORDER 省掉一次跨进程的窗口管理器操作。
+                // 置顶窗之间也有先后：别的置顶窗后出现会排到前面，所以定位时显式
+                // 插到置顶带最前（HWND_TOPMOST），不依赖 WS_EX_TOPMOST 的初始位置。
                 // 没显示时无条件调一次：建窗用的是 240×40 的占位尺寸，
                 // 必须保证「变成可见的那一帧」已经是排版后的尺寸。
                 if let Err(err) = SetWindowPos(
                     self.hwnd,
-                    None,
+                    Some(HWND_TOPMOST),
                     x,
                     y,
                     st.width,
                     st.height,
-                    SWP_NOACTIVATE | SWP_NOZORDER,
+                    SWP_NOACTIVATE,
                 ) {
                     tracing::warn!("候选窗定位失败：{err}");
                 }
@@ -439,12 +440,12 @@ impl CandidateWindow {
                 {
                     if let Err(err) = SetWindowPos(
                         self.hwnd,
-                        None,
+                        Some(HWND_TOPMOST),
                         x,
                         y,
                         st.width,
                         st.height,
-                        SWP_NOACTIVATE | SWP_NOZORDER,
+                        SWP_NOACTIVATE,
                     ) {
                         tracing::warn!("候选窗纠正首次尺寸失败：{err}");
                     }
@@ -479,12 +480,12 @@ impl CandidateWindow {
                     );
                     if let Err(err) = SetWindowPos(
                         self.hwnd,
-                        None,
+                        Some(HWND_TOPMOST),
                         fixed_x,
                         fixed_y,
                         st.width,
                         st.height,
-                        SWP_NOACTIVATE | SWP_NOZORDER,
+                        SWP_NOACTIVATE,
                     ) {
                         tracing::warn!("候选窗越界纠正失败：{err}");
                     }
@@ -494,6 +495,10 @@ impl CandidateWindow {
             } else {
                 st.pos = rect;
             }
+            // 位置没变时上面那段 SetWindowPos 会跳过，但别的置顶窗（微信小窗、
+            // 任务栏浮层、其他输入法候选）后出现时可能排到我们前面。每键查一次
+            // z 序，真的被压在下面才重新插回置顶带最前，平时零开销。
+            ensure_topmost(self.hwnd);
             let _ = InvalidateRect(Some(self.hwnd), None, false);
         }
     }
@@ -509,6 +514,26 @@ impl CandidateWindow {
                 st.backdrop.release();
             }
         }
+    }
+}
+
+/// 若 z 序里已经有窗口排在 `hwnd` 上面，就用 `HWND_TOPMOST` 把它插回置顶带最前。
+/// 不激活、不移动、不改尺寸；已经是最上层时只做一次 `GetWindow` 查询。
+pub(crate) fn ensure_topmost(hwnd: HWND) {
+    unsafe {
+        // GW_HWNDPREV 返回空（Err）说明上面没有别的窗口，不用动 z 序
+        if GetWindow(hwnd, GW_HWNDPREV).is_err() {
+            return;
+        }
+        let _ = SetWindowPos(
+            hwnd,
+            Some(HWND_TOPMOST),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
+        );
     }
 }
 

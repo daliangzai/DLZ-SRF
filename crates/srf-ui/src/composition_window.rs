@@ -16,13 +16,13 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA,
-    GetWindowLongPtrW, MA_NOACTIVATE, RegisterClassW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE,
-    SWP_NOZORDER, SetWindowLongPtrW, SetWindowPos, ShowWindow, WM_ERASEBKGND, WM_MOUSEACTIVATE,
+    GetWindowLongPtrW, HWND_TOPMOST, MA_NOACTIVATE, RegisterClassW, SW_HIDE, SW_SHOWNOACTIVATE,
+    SWP_NOACTIVATE, SetWindowLongPtrW, SetWindowPos, ShowWindow, WM_ERASEBKGND, WM_MOUSEACTIVATE,
     WM_PAINT, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows::core::{Result, w};
 
-use crate::candidate_window::{blend_over, colorref, system_dark, work_area};
+use crate::candidate_window::{blend_over, colorref, ensure_topmost, system_dark, work_area};
 use crate::fonts;
 
 /// 拼音条窗口句柄。
@@ -185,12 +185,12 @@ impl CompositionWindow {
             if rect != st.pos {
                 let _ = SetWindowPos(
                     self.hwnd,
-                    None,
+                    Some(HWND_TOPMOST),
                     x,
                     y,
                     st.width,
                     st.height,
-                    SWP_NOACTIVATE | SWP_NOZORDER,
+                    SWP_NOACTIVATE,
                 );
                 st.pos = rect;
             }
@@ -198,6 +198,8 @@ impl CompositionWindow {
                 let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
                 st.visible = true;
             }
+            // 候选窗在它下面，但其他置顶窗可能插到两者之间；和候选窗一样复查 z 序
+            ensure_topmost(self.hwnd);
             let _ = InvalidateRect(Some(self.hwnd), None, false);
         }
     }
