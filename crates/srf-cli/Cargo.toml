@@ -14,6 +14,10 @@ path = "src/main.rs"
 name = "srf-setup"
 path = "src/setup.rs"
 
+[[bin]]
+name = "srf-launcher"
+path = "src/launcher.rs"
+
 [dependencies]
 srf-config.workspace = true
 srf-data.workspace = true

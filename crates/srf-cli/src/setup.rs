@@ -403,9 +403,9 @@ fn prepare_payload(
     }
     let srf = payload_exe(&payload);
     let dict = payload.join("data").join("lexicon.txt");
-    if !srf.is_file() || !dict.is_file() {
+    if !srf.is_file() || !payload.join("srf-launcher.exe").is_file() || !dict.is_file() {
         return Err(format!(
-            "安装包内容不完整（缺少 {} 或词库），请重新下载。",
+            "安装包内容不完整（缺少 {}、启动器或词库），请重新下载。",
             srf.file_name().unwrap_or_default().to_string_lossy()
         ));
     }

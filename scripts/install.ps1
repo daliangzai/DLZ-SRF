@@ -41,6 +41,8 @@ if (-not $SkipBuild) {
 
 $exe = Join-Path $root 'target\release-tip\DLZ-SRF.exe'
 if (-not (Test-Path $exe)) { throw "找不到 $exe" }
+$launcher = Join-Path $root 'target\release-tip\srf-launcher.exe'
+if (-not (Test-Path $launcher)) { throw "找不到 $launcher。请先构建 srf-cli。" }
 if (-not (Test-Path (Join-Path $root $Dict))) {
     throw "找不到词库 $Dict。先跑 scripts/build-lexicon.ps1。"
 }

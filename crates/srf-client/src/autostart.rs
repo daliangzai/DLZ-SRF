@@ -46,7 +46,15 @@ fn delete(name: &str) {
 /// 返回引擎那条是否写成功。
 pub fn enable(exe: &Path, panel: bool, tray: bool) -> bool {
     // 不写死 --dict：引擎启动时自己读配置里的主词库目录，换了位置无需重写自启项
-    let engine = format!("\"{}\" serve --idle-exit 0", exe.display());
+    let command = if exe
+        .file_name()
+        .is_some_and(|name| name.eq_ignore_ascii_case("srf-launcher.exe"))
+    {
+        "serve"
+    } else {
+        "serve --idle-exit 0"
+    };
+    let engine = format!("\"{}\" {command}", exe.display());
     let ok = set(ENGINE_VALUE, &engine);
     if panel {
         set(PANEL_VALUE, &format!("\"{}\" panel", exe.display()));

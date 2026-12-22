@@ -20,7 +20,7 @@ DLZ-SRF 是一个自用的 Windows TSF 中文输入法：`srf_tip.dll` 作为 TS
 
 | 相对路径 | 内容 |
 | --- | --- |
-| `bin\` | `DLZ-SRF.exe` 与带指纹的 TIP DLL |
+| `bin\` | 命令行 `DLZ-SRF.exe`、无控制台的 `srf-launcher.exe` 与带指纹的 TIP DLL |
 | `DLZ-SRF.exe` | 安装根目录里的启动器，双击即启动引擎与托盘 |
 | `Uninstall DLZ-SRF.exe` | 卸载向导，「应用和功能」里的卸载入口 |
 | `icon.ico` | 快捷方式用的图标 |

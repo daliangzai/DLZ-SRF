@@ -2710,7 +2710,12 @@ fn apply_autostart(on: bool, panel: bool, tray: bool) {
         srf_client::autostart::disable();
         return;
     }
-    srf_client::autostart::enable(&exe, panel, tray);
+    let launcher = exe.with_file_name("srf-launcher.exe");
+    srf_client::autostart::enable(
+        if launcher.is_file() { &launcher } else { &exe },
+        panel,
+        tray,
+    );
     // 面板是独立进程：全局热键只能有一个主人，不能跟着某个宿主进程生死
     if panel {
         srf_client::spawn_detached(&exe, "panel");

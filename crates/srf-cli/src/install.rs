@@ -33,6 +33,8 @@ pub const EXE_NAME: &str = "DLZ-SRF.exe";
 const LEGACY_EXE_NAME: &str = "srf.exe";
 /// 安装根目录里可直接双击的启动器。
 pub const LAUNCHER_NAME: &str = "DLZ-SRF.exe";
+/// 无控制台的启动器源文件；安装后放在 bin 内，并复制到安装根目录供双击使用。
+pub const GUI_LAUNCHER_NAME: &str = "srf-launcher.exe";
 /// 安装根目录里的图标，快捷方式用它。
 pub const ICON_NAME: &str = "icon.ico";
 /// 安装根目录里的卸载向导，也是「应用和功能」里的卸载入口。
@@ -149,11 +151,29 @@ pub fn stage(dict: &Path, dict_dir: &Path) -> Result<PathBuf> {
         }
     }
 
+    // GUI 启动器进程从创建时就没有控制台；bin 内用于登录自启，根目录用于快捷方式。
+    let launcher_src = src_dir.join(GUI_LAUNCHER_NAME);
+    if !launcher_src.is_file() {
+        bail!(
+            "缺少 {}，请使用包含完整载荷的安装包",
+            launcher_src.display()
+        );
+    }
+    if same_path(&exe, &launcher_src) {
+        bail!("请从同目录的 {EXE_NAME} 运行安装命令");
+    }
+    let bin_launcher = dir.join("bin").join(GUI_LAUNCHER_NAME);
+    if !same_path(&launcher_src, &bin_launcher) {
+        copy_with_retry(&launcher_src, &bin_launcher).context("复制无控制台启动器")?;
+    }
     // 安装根目录放一份可直接双击的启动器：无参数 = 起引擎 + 托盘。
     // 快捷方式指向它而不是 bin\ 里的那份，免得用户以为 bin\ 是临时目录。
     let launcher = dir.join(LAUNCHER_NAME);
-    if !same_path(&exe, &launcher) && !same_path(&dst_exe, &launcher) {
-        match copy_with_retry(&exe, &launcher) {
+    if !same_path(&exe, &launcher)
+        && !same_path(&dst_exe, &launcher)
+        && !same_path(&launcher_src, &launcher)
+    {
+        match copy_with_retry(&launcher_src, &launcher) {
             Ok(()) => println!("启动器：{}", launcher.display()),
             Err(err) => println!(
                 "启动器没有复制成功（{err}），可以直接用 {}",
@@ -302,6 +322,7 @@ pub fn unregister(keep_files: bool) -> Result<()> {
         let mut files = vec![
             dir.join("bin").join(EXE_NAME),
             dir.join("bin").join(LEGACY_EXE_NAME),
+            dir.join("bin").join(GUI_LAUNCHER_NAME),
             dir.join(LAUNCHER_NAME),
             dir.join(UNINSTALLER_NAME),
             dir.join(ICON_NAME),
@@ -468,7 +489,7 @@ pub fn status() -> Result<()> {
 /// 语言栏看得见却打不了字。
 pub fn apply_autostart(settings: &Settings) {
     if settings.app.autostart {
-        let exe = install_dir().join("bin").join(EXE_NAME);
+        let exe = install_dir().join("bin").join(GUI_LAUNCHER_NAME);
         if !srf_client::autostart::enable(
             &exe,
             settings.hotkeys.paste_panel_enabled,

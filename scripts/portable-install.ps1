@@ -9,6 +9,7 @@ $root = $PSScriptRoot
 $exe = Join-Path $root 'DLZ-SRF.exe'
 $dict = Join-Path $root 'data\lexicon.txt'
 if (-not (Test-Path $exe)) { throw "找不到 $exe，请先完整解压发布包。" }
+if (-not (Test-Path (Join-Path $root 'srf-launcher.exe'))) { throw '找不到 srf-launcher.exe，请先完整解压发布包。' }
 if (-not (Test-Path $dict)) { throw "找不到 $dict，请先完整解压发布包。" }
 
 $isAdmin = ([Security.Principal.WindowsPrincipal] [Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole(

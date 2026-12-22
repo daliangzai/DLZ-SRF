@@ -49,15 +49,16 @@ if (-not (Test-Path $grammar)) {
 
 $target = Join-Path $root 'target\release-tip'
 if (-not $SkipBuild) {
-    Write-Host '构建 DLZ-SRF.exe / srf-setup.exe / srf_tip.dll（release-tip）…'
+    Write-Host '构建 DLZ-SRF.exe / srf-launcher.exe / srf-setup.exe / srf_tip.dll（release-tip）…'
     & cargo build --profile release-tip -p srf-tip -p srf-cli
     if ($LASTEXITCODE -ne 0) { throw "构建失败（$LASTEXITCODE）" }
 }
 
 $exe = Join-Path $target 'DLZ-SRF.exe'
 $setupStub = Join-Path $target 'srf-setup.exe'
+$launcher = Join-Path $target 'srf-launcher.exe'
 $dll = Join-Path $target 'srf_tip.dll'
-foreach ($f in @($exe, $setupStub, $dll)) {
+foreach ($f in @($exe, $setupStub, $launcher, $dll)) {
     if (-not (Test-Path $f)) { throw "找不到构建产物 $f" }
 }
 
@@ -74,6 +75,7 @@ New-Item -ItemType Directory -Force -Path (Join-Path $portable 'data\grammars') 
 Copy-Item $exe (Join-Path $payload 'DLZ-SRF.exe')
 Copy-Item $dll (Join-Path $payload 'srf_tip.dll')
 Copy-Item $setupStub (Join-Path $payload 'srf-setup.exe')
+Copy-Item $launcher (Join-Path $payload 'srf-launcher.exe')
 Copy-Item $lexicon (Join-Path $payload 'data\lexicon.txt')
 Copy-Item $grammar (Join-Path $payload 'data\grammars\zh-hans-t-essay-bgw.gram')
 
@@ -81,6 +83,7 @@ Copy-Item $grammar (Join-Path $payload 'data\grammars\zh-hans-t-essay-bgw.gram')
 Copy-Item (Join-Path $payload 'DLZ-SRF.exe') (Join-Path $portable 'DLZ-SRF.exe')
 Copy-Item (Join-Path $payload 'srf_tip.dll') (Join-Path $portable 'srf_tip.dll')
 Copy-Item (Join-Path $payload 'srf-setup.exe') (Join-Path $portable 'srf-setup.exe')
+Copy-Item (Join-Path $payload 'srf-launcher.exe') (Join-Path $portable 'srf-launcher.exe')
 Copy-Item $lexicon (Join-Path $portable 'data\lexicon.txt')
 Copy-Item $grammar (Join-Path $portable 'data\grammars\zh-hans-t-essay-bgw.gram')
 Copy-Item (Join-Path $root 'docs\INSTALL.md') (Join-Path $portable 'README-install.md')
@@ -99,7 +102,7 @@ Set-Content -Path (Join-Path $portable 'install.cmd') -Encoding ascii -Value @(
 $tar = Join-Path $env:SystemRoot 'System32\tar.exe'
 if (-not (Test-Path $tar)) { $tar = 'tar.exe' }
 $innerZip = Join-Path $stage 'payload.zip'
-& $tar -a -c -f $innerZip -C $payload DLZ-SRF.exe srf-setup.exe srf_tip.dll data
+& $tar -a -c -f $innerZip -C $payload DLZ-SRF.exe srf-setup.exe srf-launcher.exe srf_tip.dll data
 if ($LASTEXITCODE -ne 0 -or -not (Test-Path $innerZip)) { throw "打包内层 zip 失败（$LASTEXITCODE）" }
 
 # 单文件安装向导 = stub + zip + trailer（8 字节长度 + 8 字节 magic）
@@ -121,7 +124,7 @@ try {
 # 便携 zip
 $portableOut = Join-Path $dist "DLZ-SRF-$tag-win-x64.zip"
 if (Test-Path $portableOut) { Remove-Item -Force $portableOut }
-& $tar -a -c -f $portableOut -C $portable README-install.md LICENSE THIRD_PARTY_NOTICES.md licenses install.cmd install.ps1 DLZ-SRF.exe srf-setup.exe srf_tip.dll data
+& $tar -a -c -f $portableOut -C $portable README-install.md LICENSE THIRD_PARTY_NOTICES.md licenses install.cmd install.ps1 DLZ-SRF.exe srf-setup.exe srf-launcher.exe srf_tip.dll data
 if ($LASTEXITCODE -ne 0 -or -not (Test-Path $portableOut)) { throw "打包便携 zip 失败（$LASTEXITCODE）" }
 
 # 校验和
