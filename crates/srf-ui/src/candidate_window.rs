@@ -26,11 +26,11 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CS_HREDRAW, CS_VREDRAW, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
-    DestroyMenu, DestroyWindow, GWLP_USERDATA, GW_HWNDPREV, GetCursorPos, GetWindow,
-    GetWindowLongPtrW, GetWindowRect, HWND_TOPMOST, HMENU, HTCLIENT, MA_NOACTIVATE,
-    MB_ICONINFORMATION, MF_SEPARATOR, MF_STRING, MessageBoxW, PostMessageW, RegisterClassW, SW_HIDE,
-    SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetWindowLongPtrW, SetWindowPos,
-    ShowWindow, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu,
+    DestroyMenu, DestroyWindow, GW_HWNDPREV, GWLP_USERDATA, GetCursorPos, GetWindow,
+    GetWindowLongPtrW, GetWindowRect, HMENU, HTCLIENT, HWND_TOPMOST, IsWindowVisible,
+    MA_NOACTIVATE, MB_ICONINFORMATION, MF_SEPARATOR, MF_STRING, MessageBoxW, PostMessageW,
+    RegisterClassW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu,
     WM_DPICHANGED, WM_ERASEBKGND, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCHITTEST,
     WM_NULL, WM_PAINT, WM_PRINTCLIENT, WM_RBUTTONUP, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
     WS_EX_TOPMOST, WS_POPUP,
@@ -509,9 +509,7 @@ impl CandidateWindow {
             } else {
                 st.pos = rect;
             }
-            // 位置没变时上面那段 SetWindowPos 会跳过，但别的置顶窗（微信小窗、
-            // 任务栏浮层、其他输入法候选）后出现时可能排到我们前面。每键查一次
-            // z 序，真的被压在下面才重新插回置顶带最前，平时零开销。
+            // 位置没变时检查实际重叠的遮挡窗口，避免被无关窗口反复拉到顶层。
             ensure_topmost(self.hwnd);
             let _ = InvalidateRect(Some(self.hwnd), None, false);
         }
@@ -531,12 +529,26 @@ impl CandidateWindow {
     }
 }
 
-/// 若 z 序里已经有窗口排在 `hwnd` 上面，就用 `HWND_TOPMOST` 把它插回置顶带最前。
-/// 不激活、不移动、不改尺寸；已经是最上层时只做一次 `GetWindow` 查询。
+/// 只有可见窗口确实盖住了候选区域才提升 z 序；不重叠的置顶窗不会引发争抢。
 pub(crate) fn ensure_topmost(hwnd: HWND) {
     unsafe {
-        // GW_HWNDPREV 返回空（Err）说明上面没有别的窗口，不用动 z 序
-        if GetWindow(hwnd, GW_HWNDPREV).is_err() {
+        let mut area = RECT::default();
+        if GetWindowRect(hwnd, &mut area).is_err() {
+            return;
+        }
+        let mut above = GetWindow(hwnd, GW_HWNDPREV);
+        let mut blocked = false;
+        while let Ok(other) = above {
+            if IsWindowVisible(other).as_bool() {
+                let mut rect = RECT::default();
+                if GetWindowRect(other, &mut rect).is_ok() && rects_overlap(&area, &rect) {
+                    blocked = true;
+                    break;
+                }
+            }
+            above = GetWindow(other, GW_HWNDPREV);
+        }
+        if !blocked {
             return;
         }
         let _ = SetWindowPos(
@@ -548,6 +560,52 @@ pub(crate) fn ensure_topmost(hwnd: HWND) {
             0,
             SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
         );
+    }
+}
+
+fn rects_overlap(a: &RECT, b: &RECT) -> bool {
+    a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom
+}
+
+#[cfg(test)]
+mod z_order_tests {
+    use super::*;
+
+    #[test]
+    fn overlap_requires_positive_area() {
+        let a = RECT {
+            left: 10,
+            top: 10,
+            right: 40,
+            bottom: 40,
+        };
+        assert!(rects_overlap(
+            &a,
+            &RECT {
+                left: 20,
+                top: 20,
+                right: 50,
+                bottom: 50
+            }
+        ));
+        assert!(!rects_overlap(
+            &a,
+            &RECT {
+                left: 40,
+                top: 10,
+                right: 60,
+                bottom: 30
+            }
+        ));
+        assert!(!rects_overlap(
+            &a,
+            &RECT {
+                left: 0,
+                top: 40,
+                right: 30,
+                bottom: 60
+            }
+        ));
     }
 }
 

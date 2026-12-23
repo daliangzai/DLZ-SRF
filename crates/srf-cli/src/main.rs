@@ -1064,9 +1064,28 @@ fn install(
         "程序装在 bin\\ 下，配置、主词库与用户词库也默认放在这个目录里（config.toml、data\\、user\\）",
     );
     // 其余路径都相对安装目录推导；旧参数显式给出时仍可单独覆盖。
-    let cfg_dir = config_dir.map(absolute).unwrap_or_else(|| root.clone());
-    let dict_dir = dict_dir.map(absolute).unwrap_or_else(|| root.join("data"));
-    let user_dir = user_dir.map(absolute).unwrap_or_else(|| root.join("user"));
+    let same_install = root == default_root && old_config.is_file();
+    let cfg_dir = config_dir.map(absolute).unwrap_or_else(|| {
+        if same_install {
+            old_config.parent().unwrap_or(&root).to_path_buf()
+        } else {
+            root.clone()
+        }
+    });
+    let dict_dir = dict_dir.map(absolute).unwrap_or_else(|| {
+        if same_install {
+            settings.dict.dir.clone()
+        } else {
+            root.join("data")
+        }
+    });
+    let user_dir = user_dir.map(absolute).unwrap_or_else(|| {
+        if same_install {
+            settings.dict.user_dir.clone()
+        } else {
+            root.join("user")
+        }
+    });
 
     // 用户词库换位置时，旧目录里已有的文件一并复制过去
     let old_user = settings.dict.user_dir.clone();
@@ -1096,6 +1115,10 @@ fn install(
     // 安装向导里那个「开机自动启动」开关带下来，落在配置里
     if let Some(on) = autostart {
         settings.app.autostart = on;
+    }
+    // 升级时先让旧引擎退出，避免它在新配置落盘后又写回旧状态。
+    if same_install {
+        install::stop_running();
     }
     // 先记下安装根，后续程序文件、日志与 TSF 进程都按它定位
     Settings::set_install_root(&root)

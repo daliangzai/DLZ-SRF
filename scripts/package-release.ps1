@@ -181,7 +181,7 @@ $api = "https://api.github.com/repos/$Repo"
 
 $releaseNotesPath = Join-Path $root "docs\release-notes-$tag.md"
 $body = if (Test-Path $releaseNotesPath) { Get-Content $releaseNotesPath -Raw -Encoding utf8 } else { "DLZ-SRF $tag" }
-$body = $body.TrimEnd() + "`n`n## SHA256`n`n``````n" + (($sums -join "`n")) + "`n``````n"
+$body = $body.TrimEnd() + "`n`n## SHA256`n`n" + '```' + "`n" + ($sums -join "`n") + "`n" + '```' + "`n"
 
 $existing = & curl.exe -sS @headers "$api/releases/tags/$tag"
 $existingCode = $LASTEXITCODE

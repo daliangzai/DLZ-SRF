@@ -8,6 +8,7 @@
 //! 先复制再注册：注册表里记的是安装目录里的 DLL，开发目录随时可以删。
 
 use std::fs;
+use std::io::{BufReader, Read};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -122,7 +123,7 @@ fn prune_old_dlls(bin: &Path, current: &Path) {
     }
 }
 
-/// 复制文件。词库只在缺失或大小不同的时候覆盖，16 MB 每次都拷太浪费。
+/// 复制文件。词库和语言模型内容不变时跳过，升级时即使大小相同也会更新。
 /// 返回这次装进去的 TIP DLL 路径（`register` 注册的就是它）。
 pub fn stage(dict: &Path, dict_dir: &Path) -> Result<PathBuf> {
     let exe = std::env::current_exe().context("找不到当前可执行文件")?;
@@ -209,35 +210,25 @@ pub fn stage(dict: &Path, dict_dir: &Path) -> Result<PathBuf> {
     let dst_dll = dir
         .join("bin")
         .join(format!("srf-tip-{:016x}.dll", dll_fingerprint(&bytes)));
-    let same_size = fs::metadata(&dst_dll)
-        .map(|m| m.len() == bytes.len() as u64)
-        .unwrap_or(false);
-    if !same_size {
+    if !file_matches_bytes(&dst_dll, &bytes).context("检查已安装的 TIP DLL")? {
         fs::write(&dst_dll, &bytes).context("写 TIP DLL")?;
     }
     prune_old_dlls(&dir.join("bin"), &dst_dll);
 
     if dict.is_file() {
         let dst_dict = dict_dir.join("lexicon.txt");
-        let needs_copy = match (fs::metadata(&dst_dict), fs::metadata(dict)) {
-            (Ok(a), Ok(b)) => a.len() != b.len(),
-            _ => true,
-        };
-        if needs_copy {
-            fs::copy(dict, &dst_dict).context("复制词库")?;
+        if !same_path(dict, &dst_dict) && !files_match(dict, &dst_dict).context("检查词库版本")?
+        {
+            copy_with_retry(dict, &dst_dict).context("更新词库")?;
         }
     }
 
     // 词级语言模型：引擎按「词库同目录的 grammar.gram」找它，所以这里只负责改名搬过去。
-    // 39 MB 每次都拷太慢，大小一致就跳过。
+    // 内容一致就跳过；仅比较大小会让同大小的新模型无法升级。
     if let Some(src) = grammar_source() {
         let dst = dict_dir.join("grammar.gram");
-        let needs_copy = match (fs::metadata(&dst), fs::metadata(&src)) {
-            (Ok(a), Ok(b)) => a.len() != b.len(),
-            _ => true,
-        };
-        if needs_copy {
-            fs::copy(&src, &dst).context("复制语言模型")?;
+        if !same_path(&src, &dst) && !files_match(&src, &dst).context("检查语言模型版本")? {
+            copy_with_retry(&src, &dst).context("更新语言模型")?;
             println!("语言模型已复制（{}）", src.display());
         }
     } else {
@@ -247,6 +238,52 @@ pub fn stage(dict: &Path, dict_dir: &Path) -> Result<PathBuf> {
     println!("程序已复制到 {}", dir.display());
     println!("词库目录：{}", dict_dir.display());
     Ok(dst_dll)
+}
+
+/// 顺序比较文件内容；等长的新版词库/模型也必须更新，不整文件读入内存。
+fn files_match(source: &Path, installed: &Path) -> Result<bool> {
+    let dst_meta = match fs::metadata(installed) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e.into()),
+    };
+    if fs::metadata(source)?.len() != dst_meta.len() {
+        return Ok(false);
+    }
+    let mut src = BufReader::new(fs::File::open(source)?);
+    let mut dst = BufReader::new(fs::File::open(installed)?);
+    let mut a = [0u8; 64 * 1024];
+    let mut b = [0u8; 64 * 1024];
+    loop {
+        let n = src.read(&mut a)?;
+        if n == 0 {
+            return Ok(true);
+        }
+        dst.read_exact(&mut b[..n])?;
+        if a[..n] != b[..n] {
+            return Ok(false);
+        }
+    }
+}
+
+fn file_matches_bytes(path: &Path, bytes: &[u8]) -> Result<bool> {
+    let meta = match fs::metadata(path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e.into()),
+    };
+    if meta.len() != bytes.len() as u64 {
+        return Ok(false);
+    }
+    let mut file = BufReader::new(fs::File::open(path)?);
+    let mut buf = [0u8; 64 * 1024];
+    for chunk in bytes.chunks(buf.len()) {
+        file.read_exact(&mut buf[..chunk.len()])?;
+        if buf[..chunk.len()] != *chunk {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// 词级语言模型在哪。
@@ -282,6 +319,11 @@ pub fn register(dll: &Path) -> Result<()> {
     let deadline = Instant::now() + Duration::from_secs(30);
     while Instant::now() < deadline {
         if let Some(value) = registered_path() {
+            // 升级前已有注册项；必须等它指向本次新 DLL 才算注册成功。
+            if !same_path(Path::new(&value), dll) {
+                std::thread::sleep(Duration::from_millis(250));
+                continue;
+            }
             println!("已注册：{value}");
             // regsvr32 走 DllRegisterServer 时 HKCU 的「当前用户启用」那一项
             // 会被清掉（注册过程内部先撤后建，最后留下的空壳）。缺了它，
@@ -600,6 +642,27 @@ fn dir_size_kb(root: &Path) -> u64 {
 fn today_ymd() -> String {
     let t = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
     format!("{:04}{:02}{:02}", t.wYear, t.wMonth, t.wDay)
+}
+
+#[cfg(test)]
+mod upgrade_tests {
+    use super::*;
+
+    #[test]
+    fn same_size_files_are_replaced_when_content_changes() {
+        let base = std::env::temp_dir().join(format!("srf-upgrade-files-{}", std::process::id()));
+        fs::create_dir_all(&base).unwrap();
+        let src = base.join("new.txt");
+        let dst = base.join("installed.txt");
+        fs::write(&src, b"new1").unwrap();
+        fs::write(&dst, b"old1").unwrap();
+        assert!(!files_match(&src, &dst).unwrap());
+        assert!(!file_matches_bytes(&dst, b"new1").unwrap());
+        copy_with_retry(&src, &dst).unwrap();
+        assert!(files_match(&src, &dst).unwrap());
+        assert!(file_matches_bytes(&dst, b"new1").unwrap());
+        fs::remove_dir_all(base).unwrap();
+    }
 }
 
 /// 写回「当前用户启用了这个输入法」。

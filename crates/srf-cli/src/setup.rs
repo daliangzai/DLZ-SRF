@@ -229,21 +229,40 @@ struct Job {
 
 impl Job {
     fn config_dir(&self) -> PathBuf {
-        self.config_dir
-            .clone()
-            .unwrap_or_else(|| self.install_dir.clone())
+        self.config_dir.clone().unwrap_or_else(|| {
+            if self.install_dir == Settings::root_dir() {
+                Settings::default_path()
+                    .parent()
+                    .map(Path::to_path_buf)
+                    .unwrap_or_else(|| self.install_dir.clone())
+            } else {
+                self.install_dir.clone()
+            }
+        })
     }
 
     fn dict_dir(&self) -> PathBuf {
-        self.dict_dir
-            .clone()
-            .unwrap_or_else(|| self.install_dir.join("data"))
+        self.dict_dir.clone().unwrap_or_else(|| {
+            if self.install_dir == Settings::root_dir() {
+                Settings::load_or_create(&Settings::default_path())
+                    .map(|s| s.dict.dir)
+                    .unwrap_or_else(|_| self.install_dir.join("data"))
+            } else {
+                self.install_dir.join("data")
+            }
+        })
     }
 
     fn user_dir(&self) -> PathBuf {
-        self.user_dir
-            .clone()
-            .unwrap_or_else(|| self.install_dir.join("user"))
+        self.user_dir.clone().unwrap_or_else(|| {
+            if self.install_dir == Settings::root_dir() {
+                Settings::load_or_create(&Settings::default_path())
+                    .map(|s| s.dict.user_dir)
+                    .unwrap_or_else(|_| self.install_dir.join("user"))
+            } else {
+                self.install_dir.join("user")
+            }
+        })
     }
 }
 
@@ -265,6 +284,41 @@ struct Shared {
 
 fn default_install_dir(args: &Args) -> PathBuf {
     args.install_dir.clone().unwrap_or_else(Settings::root_dir)
+}
+
+/// 升级时继承用户已经选过的安装选项；新安装沿用向导默认值。
+fn install_options(installed: bool, settings: &Settings) -> (bool, bool, bool) {
+    if !installed {
+        return (true, true, true);
+    }
+    let desktop = shortcut_exists_in(true);
+    let start_menu = shortcut_exists_in(false);
+    (desktop, start_menu, settings.app.autostart)
+}
+
+fn shortcut_exists_in(desktop: bool) -> bool {
+    let dir = if desktop {
+        shortcut_dir_desktop()
+    } else {
+        shortcut_dir_start_menu()
+    };
+    dir.is_some_and(|path| path.join("DLZ-SRF 中文输入法.lnk").is_file())
+}
+
+fn shortcut_dir_desktop() -> Option<PathBuf> {
+    known_folder_path(&windows::Win32::UI::Shell::FOLDERID_Desktop)
+}
+
+fn shortcut_dir_start_menu() -> Option<PathBuf> {
+    known_folder_path(&windows::Win32::UI::Shell::FOLDERID_Programs)
+}
+
+fn known_folder_path(id: &windows::core::GUID) -> Option<PathBuf> {
+    use windows::Win32::UI::Shell::{KNOWN_FOLDER_FLAG, SHGetKnownFolderPath};
+    let raw = unsafe { SHGetKnownFolderPath(id, KNOWN_FOLDER_FLAG(0), None) }.ok()?;
+    let path = unsafe { raw.to_string() }.ok().map(PathBuf::from);
+    unsafe { CoTaskMemFree(Some(raw.0 as *const c_void)) };
+    path
 }
 
 fn absolute(p: PathBuf) -> PathBuf {
@@ -697,6 +751,9 @@ fn remove_user_data(
 
 fn run_silent(args: &Args) -> i32 {
     let op = args.op();
+    let installed = detect_installed().is_some();
+    let settings = Settings::load_or_create(&Settings::default_path()).unwrap_or_default();
+    let (desktop, start_menu, autostart) = install_options(installed, &settings);
     let job = match op {
         Op::Install => Job {
             op,
@@ -706,9 +763,9 @@ fn run_silent(args: &Args) -> i32 {
             user_dir: args.user_dir.clone().map(absolute),
             stage_only: args.stage_only,
             start_engine: true,
-            desktop_shortcut: false,
-            start_menu_shortcut: true,
-            autostart: true,
+            desktop_shortcut: desktop,
+            start_menu_shortcut: start_menu,
+            autostart,
             keep_data: true,
         },
         Op::Repair => Job {
@@ -719,9 +776,9 @@ fn run_silent(args: &Args) -> i32 {
             user_dir: None,
             stage_only: args.stage_only,
             start_engine: true,
-            desktop_shortcut: false,
-            start_menu_shortcut: true,
-            autostart: true,
+            desktop_shortcut: desktop,
+            start_menu_shortcut: start_menu,
+            autostart,
             keep_data: true,
         },
         Op::Uninstall => Job {
@@ -1077,7 +1134,7 @@ fn button_w(label: &str) -> f32 {
     match label {
         "取消" | "关闭" => 82.0,
         "打开设置" => 100.0,
-        "开始安装" | "开始修复" => 106.0,
+        "开始安装" | "开始升级" | "开始修复" => 106.0,
         _ => 96.0,
     }
 }
@@ -1091,7 +1148,15 @@ fn footer_labels(
     Option<&'static str>,
 ) {
     match st.page {
-        Page::Setup(Nav::Install) => (None, Some("取消"), Some("开始安装")),
+        Page::Setup(Nav::Install) => (
+            None,
+            Some("取消"),
+            Some(if st.installed.is_some() {
+                "开始升级"
+            } else {
+                "开始安装"
+            }),
+        ),
         Page::Setup(Nav::Repair) => (
             None,
             Some("取消"),
@@ -2181,8 +2246,16 @@ unsafe fn draw_install(
         draw_head(
             pt,
             l,
-            "安装 DLZ-SRF",
-            "指定一个安装目录，配置、词库与用户数据都按相对路径放在它下面。",
+            if st.installed.is_some() {
+                "升级 DLZ-SRF"
+            } else {
+                "安装 DLZ-SRF"
+            },
+            if st.installed.is_some() {
+                "沿用现有安装目录，更新程序与词库并保留配置和用户数据。"
+            } else {
+                "指定一个安装目录，配置、词库与用户数据都按相对路径放在它下面。"
+            },
         );
         if let Some(r) = l.part(Hit::ResetDir) {
             let hovered = st.hover == Some(Hit::ResetDir);
@@ -2211,7 +2284,7 @@ unsafe fn draw_install(
             let tx = b.left + pt.p(56.0);
             pt.text(&title, tx, b.top + pt.p(9.0), pt.f.h2, pal.txt1);
             pt.text_in(
-                "再次安装会就地升级程序文件，已有配置与用户词库保持不变。",
+                "直接升级程序与词库，已有配置、学习记录和用户词库保持不变。",
                 &rect(
                     tx,
                     b.top + pt.p(28.0),
@@ -3855,6 +3928,8 @@ fn run_gui(args: &Args) -> Result<(), String> {
 
     let scale = unsafe { GetDpiForSystem().max(96) as f32 / 96.0 };
     let installed = detect_installed();
+    let (opt_desktop, opt_start_menu, opt_autostart) =
+        install_options(installed.is_some(), &settings);
     let info_rows = build_info_rows(&settings);
     let state = Ui {
         hwnd: HWND::default(),
@@ -3873,10 +3948,10 @@ fn run_gui(args: &Args) -> Result<(), String> {
         focus_field: None,
         // 「打开设置」默认不勾：多数人装完就想直接打字；勾了就打开设置并关掉向导。
         opt_open_settings: false,
-        // 快捷方式和自启默认都建：装完就能从桌面/开始菜单找到，登录后就能打字。
-        opt_desktop: true,
-        opt_start_menu: true,
-        opt_autostart: true,
+        // 新装用默认选项，已安装则沿用现有快捷方式和自启设置。
+        opt_desktop,
+        opt_start_menu,
+        opt_autostart,
         opt_keep_data: true,
         installed,
         info_rows,
@@ -3986,5 +4061,13 @@ mod tests {
     #[test]
     fn plain_binary_has_no_payload() {
         assert!(!has_payload());
+    }
+
+    #[test]
+    fn upgrade_keeps_autostart_choice() {
+        let mut settings = Settings::default();
+        settings.app.autostart = false;
+        assert!(install_options(false, &settings).2);
+        assert!(!install_options(true, &settings).2);
     }
 }
