@@ -7,7 +7,8 @@
 //! 每步打分：
 //!
 //! ```text
-//! score = ln(词权重) + 二元模型加成 + 用户学习加成 + 用户搭配加成
+//! score = ln(词权重) - ln(词库总权重) + 学习加成（自造词默认 +8）
+//!       + 手动调权 + 二元模型加成 + 用户搭配加成 + 输入匹配修正
 //! ```
 
 pub mod date;
@@ -116,9 +117,8 @@ const MAX_WORD_SYLLABLES: usize = 12;
 const MAX_PHRASE_CHARS: usize = 16;
 /// 一个音节最多几个字母（`zhuang` 六个）。
 const MAX_SYLLABLE_LEN: usize = 6;
-/// 自造词入库时的权重。词库中位数约 1900、九十分位约 26000，所以 800 让新词
-/// 稳在「有就用、没有就整句/单字」的位置，不会一把挤掉常用词。
-const PHRASE_WEIGHT: f32 = 800.0;
+/// 自造词的词库基数取中性值；默认 8 分由学习层统一加到对数分上。
+const PHRASE_WEIGHT: f32 = 1.0;
 /// 自造词上限。用满之后不再学新词，已有词的词频照常学。
 const MAX_PHRASES: usize = 4000;
 /// 拆音节时最多搜多少个结点。超过就放弃这次造词——正常输入几个结点就够了。
@@ -358,6 +358,20 @@ impl Engine {
         }
     }
 
+    /// 所有查询入口共用的单词分：对数词频 + 用户学习（含自造词默认分与手动调权）。
+    fn word_score(&self, id: u32, ln_total: f32) -> f32 {
+        let word = self.lexicon.word(id);
+        ln_prob(word.weight, ln_total) + self.learning.boost(&word.text)
+    }
+
+    /// 相邻两个词的搭配分，长句与常规波束使用相同的模型。
+    fn pair_score(&self, prev: u32, next: u32) -> f32 {
+        self.bigram.score(prev, next)
+            + self
+                .learning
+                .pair_boost(&self.lexicon.word(prev).text, &self.lexicon.word(next).text)
+    }
+
     /// 前文 `context` 之后接 `word` 的语言模型增量。没挂模型或权重为 0 时恒为 0。
     fn grammar_delta(&self, context: &[char], word: &str, is_rear: bool) -> f32 {
         let weight = self.config.grammar_weight;
@@ -435,21 +449,31 @@ impl Engine {
         let Some(syls) = self.canonical_syllables(text, pinyin) else {
             return false;
         };
+        let syllable_names: Vec<String> = syls
+            .iter()
+            .map(|&s| self.table.name(s).to_string())
+            .collect();
         // 词库本来就有这个词：什么都不做。重复插入会让候选表出现两条一样的
         if self.lexicon.has_word(&syls, text) {
+            // 已经学过的词可能刚由 restore_phrases() 插回词库；保留读音以便重启恢复。
+            if self.learning.has_phrase(text) {
+                self.learning
+                    .remember_phrase(text, &syllable_names.join(" "));
+            }
             return false;
         }
         // 词表有上限：自造词是用得越多越值钱的东西，但磁盘和内存不能被它吃掉
         if self.learning.phrase_count() >= MAX_PHRASES && !self.learning.has_phrase(text) {
             return false;
         }
-        let names: Vec<&str> = syls.iter().map(|&s| self.table.name(s)).collect();
+        let names: Vec<&str> = syllable_names.iter().map(String::as_str).collect();
         let inserted = {
             let Engine { lexicon, table, .. } = self;
             lexicon.insert_user(text, &names, PHRASE_WEIGHT, table)
         };
         if inserted {
-            self.learning.remember_phrase(text, &names.join(" "));
+            self.learning
+                .remember_phrase(text, &syllable_names.join(" "));
         }
         inserted
     }
@@ -598,6 +622,15 @@ impl Engine {
         let mut out = self.search(&normalized, &lattice);
         for cand in &mut out {
             cand.consumed = n;
+        }
+        if lattice.complete && n >= 16 {
+            let extra = self.long_phrase_candidates(&normalized, &lattice, limit);
+            for cand in extra {
+                if !out.iter().any(|old| old.text == cand.text) {
+                    out.push(cand);
+                }
+            }
+            out.sort_by(|a, b| b.score.total_cmp(&a.score));
         }
         // 段落候选：按音节切出一段前缀的候选，选中它只上屏这一段，剩下的继续组字。
         // 三个音节以上的输入才把第一个音节的单字插到前面——两个字时（`nihao`）
@@ -972,9 +1005,7 @@ impl Engine {
             .iter()
             .map(|&id| {
                 let w = self.lexicon.word(id);
-                let score = ln_prob(w.weight, ln_total)
-                    + self.learning.boost(&w.text)
-                    + w.syls.len() as f32 * ABBREV_PENALTY;
+                let score = self.word_score(id, ln_total) + w.syls.len() as f32 * ABBREV_PENALTY;
                 (score, id)
             })
             .collect();
@@ -1019,7 +1050,7 @@ impl Engine {
             if !word.user || word.syls.len() <= 8 || word.syls.len() > MAX_PHRASE_CHARS {
                 continue;
             }
-            let score = ln_prob(word.weight, ln_total) + self.learning.boost(&word.text);
+            let score = self.word_score(id, ln_total);
             hits.push(Candidate {
                 text: word.text.clone(),
                 score,
@@ -1030,6 +1061,151 @@ impl Engine {
         hits.sort_by(|a, b| b.score.total_cmp(&a.score));
         hits.truncate(limit);
         hits
+    }
+
+    /// 长句按音节递归拼接词库短语；每个位置限制词数和后缀路径数。
+    fn long_phrase_candidates(
+        &self,
+        input: &str,
+        lattice: &Lattice,
+        limit: usize,
+    ) -> Vec<Candidate> {
+        let tokens: Vec<&str> = if input.contains('\'') {
+            input.split('\'').collect()
+        } else {
+            let mut start = 0;
+            let mut tokens = Vec::new();
+            for end in self
+                .syllable_cuts(input, lattice)
+                .into_iter()
+                .chain(std::iter::once(input.len()))
+            {
+                tokens.push(&input[start..end]);
+                start = end;
+            }
+            tokens
+        };
+        if tokens.len() < 5
+            || tokens.len() > MAX_PHRASE_CHARS
+            || tokens.iter().any(|s| s.is_empty())
+        {
+            return Vec::new();
+        }
+        let variants: Vec<_> = tokens.iter().map(|t| self.table.variants(t)).collect();
+        if variants.iter().any(|v| v.is_empty()) {
+            return Vec::new();
+        }
+        let len = tokens.len();
+        let mut choices: Vec<Vec<u32>> = vec![Vec::new(); len];
+        for start in 0..len {
+            let mut paths: Vec<Vec<Syl>> = vec![Vec::new()];
+            for end in start..(start + MAX_WORD_SYLLABLES).min(len) {
+                let mut next = Vec::new();
+                for path in &paths {
+                    for &syl in variants[end] {
+                        if next.len() >= MAX_SPANS {
+                            break;
+                        }
+                        let mut p = path.clone();
+                        p.push(syl);
+                        next.push(p);
+                    }
+                }
+                paths = next;
+                for path in &paths {
+                    choices[start].extend(self.lexicon.by_syls(path));
+                }
+                if paths.is_empty() {
+                    break;
+                }
+            }
+            choices[start].sort_unstable();
+            choices[start].dedup();
+            let ln_total = self.lexicon.ln_total_weight();
+            choices[start].sort_by(|&a, &b| {
+                let score = |id| self.word_score(id, ln_total);
+                score(b).total_cmp(&score(a))
+            });
+            choices[start].truncate(12);
+        }
+        let mut suffix: Vec<Vec<(f32, Vec<u32>)>> = vec![Vec::new(); len + 1];
+        suffix[len].push((0.0, Vec::new()));
+        let ln_total = self.lexicon.ln_total_weight();
+        for start in (0..len).rev() {
+            let mut paths = Vec::new();
+            for &id in &choices[start] {
+                let word = self.lexicon.word(id);
+                let end = start + word.syls.len();
+                if end > len
+                    || !word
+                        .syls
+                        .iter()
+                        .enumerate()
+                        .all(|(i, syl)| variants[start + i].contains(syl))
+                {
+                    continue;
+                }
+                for (rest_score, rest) in &suffix[end] {
+                    let fuzzy_cost = word
+                        .syls
+                        .iter()
+                        .enumerate()
+                        .filter(|(i, syl)| self.table.lookup(tokens[start + i]) != Some(**syl))
+                        .count() as f32
+                        * 2.0;
+                    let pair = rest.first().map_or(0.0, |&next| self.pair_score(id, next));
+                    let mut path = Vec::with_capacity(rest.len() + 1);
+                    path.push(id);
+                    path.extend_from_slice(rest);
+                    paths.push((
+                        rest_score + self.word_score(id, ln_total) - fuzzy_cost + pair,
+                        path,
+                    ));
+                }
+            }
+            paths.sort_by(|a, b| b.0.total_cmp(&a.0));
+            paths.truncate(BEAM_WIDTH);
+            suffix[start] = paths;
+        }
+        suffix[0]
+            .iter()
+            .filter(|(_, path)| path.len() > 1)
+            .take(limit)
+            .map(|(score, path)| {
+                let text: String = path
+                    .iter()
+                    .map(|&id| self.lexicon.word(id).text.as_str())
+                    .collect();
+                let mut tail = Tail::default();
+                let mut grammar = 0.0;
+                for (i, &id) in path.iter().enumerate() {
+                    let word = self.lexicon.word(id);
+                    grammar += self.grammar_delta(tail.as_slice(), &word.text, i + 1 == path.len());
+                    tail = tail.push_word(&word.text);
+                }
+                let mut final_score =
+                    *score + grammar + self.learning.boost(&text) + self.time_bonus(&text);
+                if let Some(&last) = path.last() {
+                    let word = self.lexicon.word(last);
+                    if word.syls.len() == 1
+                        && word.text.chars().next().is_some_and(is_sentence_final)
+                    {
+                        final_score += SENTENCE_FINAL_BONUS;
+                    }
+                }
+                Candidate {
+                    text,
+                    score: final_score,
+                    kind: CandidateKind::Phrase,
+                    consumed: input.len(),
+                }
+            })
+            .fold(Vec::new(), |mut out: Vec<Candidate>, cand| {
+                if !out.iter().any(|old| old.text == cand.text) {
+                    out.push(cand);
+                }
+                out
+            })
     }
 
     /// 通用混拼查询：输入里的每个音节可以是完整音节，也可以只打首字母，
@@ -1087,9 +1263,8 @@ impl Engine {
                     if !ok {
                         continue;
                     }
-                    let score = ln_prob(w.weight, ln_total)
-                        + self.learning.boost(&w.text)
-                        + w.syls.len() as f32 * ABBREV_PENALTY;
+                    let score =
+                        self.word_score(id, ln_total) + w.syls.len() as f32 * ABBREV_PENALTY;
                     scored.push((score, id));
                 }
                 continue;
@@ -1171,8 +1346,7 @@ impl Engine {
                 if !seen.insert(w.text.clone()) {
                     continue;
                 }
-                let score =
-                    ln_prob(w.weight, ln_total) + self.learning.boost(&w.text) + ABBREV_PENALTY;
+                let score = self.word_score(id, ln_total) + ABBREV_PENALTY;
                 out.push(Candidate {
                     text: w.text.clone(),
                     score,
@@ -1195,7 +1369,7 @@ impl Engine {
         let ln_total = self.lexicon.ln_total_weight();
         // 每个位置的可行音节序列只算一次：波束里 8 个状态共用同一份枚举结果，
         // 否则同一个位置要重复展开 8 遍，词典大了就是纯浪费。
-        let spans_at: Vec<Vec<Span>> = (0..n).map(|pos| self.spans(lattice, pos)).collect();
+        let spans_at: Vec<Vec<Span>> = (0..n).map(|pos| self.spans(input, lattice, pos)).collect();
         let mut beams: Vec<Vec<State>> = vec![Vec::new(); n + 1];
         beams[0].push(State {
             score: 0.0,
@@ -1218,20 +1392,16 @@ impl Engine {
                 for span in &spans_at[pos] {
                     // 纠错预算：整句最多花 MAX_REPAIR。超了就是「一句话错两处」，
                     // 那更可能是乱码，不该继续拼成中文。
-                    let repair = state.repair + span.cost;
+                    let repair = state.repair + span.repair;
                     if repair > MAX_REPAIR {
                         continue;
                     }
                     for &id in &span.ids {
                         let word = self.lexicon.word(id);
-                        let mut score = state.score - span.cost + ln_prob(word.weight, ln_total);
+                        let mut score = state.score - span.cost + self.word_score(id, ln_total);
                         if state.last != NO_PREV {
-                            score += self.bigram.score(state.last, id);
-                            score += self
-                                .learning
-                                .pair_boost(&self.lexicon.word(state.last).text, &word.text);
+                            score += self.pair_score(state.last, id);
                         }
-                        score += self.learning.boost(&word.text);
                         // 语言模型：前文最后几个字 + 当前词。`is_rear` 只在整句收尾时
                         // 才让「词出现在句末」这条证据参与打分。
                         let is_rear = span.end == n;
@@ -1356,10 +1526,7 @@ impl Engine {
             return Vec::new();
         }
         let ln_total = self.lexicon.ln_total_weight();
-        let score_of = |id: u32| {
-            let w = self.lexicon.word(id);
-            ln_prob(w.weight, ln_total) + self.learning.boost(&w.text) - edge.cost
-        };
+        let score_of = |id: u32| self.word_score(id, ln_total) - edge.cost;
         let mut ids = self.lexicon.by_syls(&[edge.syl]).to_vec();
         ids.sort_by(|&a, &b| score_of(b).total_cmp(&score_of(a)));
         ids.iter()
@@ -1381,11 +1548,11 @@ impl Engine {
     }
 
     /// 从 `pos` 出发，枚举所有能连成词条的音节序列。
-    fn spans(&self, lattice: &Lattice, pos: usize) -> Vec<Span> {
+    fn spans(&self, input: &str, lattice: &Lattice, pos: usize) -> Vec<Span> {
         let mut out = Vec::new();
-        // (当前位置, 已选音节, 已累计纠错代价)
-        let mut stack: Vec<(usize, Vec<Syl>, f32)> = vec![(pos, Vec::new(), 0.0)];
-        while let Some((at, syls, cost)) = stack.pop() {
+        // (当前位置, 已选音节, 查询扣分, 实际纠错预算)
+        let mut stack: Vec<(usize, Vec<Syl>, f32, f32)> = vec![(pos, Vec::new(), 0.0, 0.0)];
+        while let Some((at, syls, cost, repair)) = stack.pop() {
             if out.len() >= MAX_SPANS || syls.len() >= MAX_WORD_SYLLABLES {
                 continue;
             }
@@ -1393,23 +1560,29 @@ impl Engine {
                 // 强制分词符只让位置前进，不进音节序列，也不查词库
                 if edge.separator {
                     if edge.end < lattice.len {
-                        stack.push((edge.end, syls.clone(), cost));
+                        stack.push((edge.end, syls.clone(), cost, repair));
                     }
                     continue;
                 }
                 let mut next_syls = syls.clone();
                 next_syls.push(edge.syl);
                 let next_cost = cost + edge.cost;
+                let slice = &input[at..edge.end];
+                let fuzzy = edge.cost == 2.0
+                    && self.table.lookup(slice) != Some(edge.syl)
+                    && self.table.variants(slice).contains(&edge.syl);
+                let next_repair = repair + if fuzzy { 0.0 } else { edge.cost };
                 let ids = self.lexicon.by_syls(&next_syls);
                 if !ids.is_empty() {
                     out.push(Span {
                         end: edge.end,
                         ids: ids.to_vec(),
                         cost: next_cost,
+                        repair: next_repair,
                     });
                 }
                 if edge.end < lattice.len {
-                    stack.push((edge.end, next_syls, next_cost));
+                    stack.push((edge.end, next_syls, next_cost, next_repair));
                 }
             }
         }
@@ -1422,6 +1595,7 @@ struct Span {
     ids: Vec<u32>,
     /// 这条音节链路上纠错边累计的代价，精确匹配为 0
     cost: f32,
+    repair: f32,
 }
 
 /// 把 `extra` 里还没出现过的候选追加到 `out`，不设上限。
@@ -1469,6 +1643,99 @@ fn srf_learning_step() -> f32 {
 mod tests {
     use super::*;
     use srf_config::Engine as EngineConfig;
+
+    #[test]
+    fn fuzzy_match_is_temporarily_penalized_but_keeps_learning_boost() {
+        let table = SyllableTable::new(&[("zh".into(), "z".into())]);
+        let mut lex = Lexicon::new();
+        lex.insert("总", &["zong"], 100.0, &table);
+        lex.insert("中", &["zhong"], 100.0, &table);
+        let mut engine = Engine::new(
+            table,
+            lex,
+            Bigram::new(),
+            Learning::new(),
+            EngineConfig::default(),
+        );
+        let hits = engine.candidates("zong", 8);
+        assert!(
+            hits.iter().position(|c| c.text == "总") < hits.iter().position(|c| c.text == "中")
+        );
+        let fuzzy_score = hits.iter().find(|c| c.text == "中").unwrap().score;
+        engine.learning_mut().adjust_weight("中", 4.5);
+        let boosted = engine.candidates("zong", 8);
+        assert!(boosted.iter().find(|c| c.text == "中").unwrap().score > fuzzy_score + 4.0);
+        assert_eq!(engine.lexicon().word(1).weight, 100.0);
+        let lattice = engine.table().split("zong'zong'zong");
+        assert!(
+            engine
+                .search("zong'zong'zong", &lattice)
+                .iter()
+                .any(|c| c.text == "中中中")
+        );
+    }
+
+    #[test]
+    fn new_phrase_gets_one_eight_point_bonus_on_the_same_score_scale() {
+        let mut engine = build();
+        assert!(engine.learn_phrase("你耗", "nihao"));
+        let id = engine
+            .lexicon
+            .by_syls(&engine.canonical_syllables("你耗", "nihao").unwrap())
+            .iter()
+            .copied()
+            .find(|&id| engine.lexicon.word(id).text == "你耗")
+            .unwrap();
+        let ln_total = engine.lexicon.ln_total_weight();
+        assert!(
+            (engine.word_score(id, ln_total) - ln_prob(PHRASE_WEIGHT, ln_total) - 8.0).abs()
+                < 0.001
+        );
+        engine.adjust_weight("你耗", true);
+        assert!(
+            (engine.word_score(id, ln_total) - ln_prob(PHRASE_WEIGHT, ln_total) - 9.5).abs()
+                < 0.001
+        );
+    }
+
+    #[test]
+    fn long_sentence_uses_multi_character_words_after_third_token() {
+        let table = SyllableTable::new(&[]);
+        let mut lex = Lexicon::new();
+        for (text, pinyin) in [
+            ("长", "chang"),
+            ("句", "ju"),
+            ("子", "zi"),
+            ("拼", "pin"),
+            ("接", "jie"),
+            ("候", "hou"),
+            ("选", "xuan"),
+        ] {
+            lex.insert(text, &[pinyin], 100.0, &table);
+        }
+        lex.insert("长句子", &["chang", "ju", "zi"], 500.0, &table);
+        lex.insert("拼接", &["pin", "jie"], 500.0, &table);
+        lex.insert("候选", &["hou", "xuan"], 500.0, &table);
+        let engine = Engine::new(
+            table,
+            lex,
+            Bigram::new(),
+            Learning::new(),
+            EngineConfig::default(),
+        );
+        let hits = engine.candidates("chang'ju'zi'pin'jie'hou'xuan", 9);
+        assert!(
+            hits.iter()
+                .any(|c| c.text == "长句子拼接候选" && c.consumed == 28),
+            "{hits:?}"
+        );
+        assert!(
+            engine
+                .candidates("changjuzipinjiehouxuan", 9)
+                .iter()
+                .any(|c| c.text == "长句子拼接候选")
+        );
+    }
 
     #[test]
     fn real_dict_tuozhu_offers_tuo_char_for_composition() {
@@ -1593,12 +1860,28 @@ mod tests {
         // 「你耗」不在词库：打 nihao 选这两个字，就该被记住
         assert!(e.learn_phrase("你耗", "nihao"), "读得通的词组要能学下来");
         assert_eq!(e.learning().phrase_count(), 1);
+        let id = e
+            .lexicon
+            .by_syls(&e.canonical_syllables("你耗", "nihao").unwrap())
+            .iter()
+            .copied()
+            .find(|&id| e.lexicon.word(id).text == "你耗")
+            .unwrap();
+        assert_eq!(e.lexicon.word(id).weight, PHRASE_WEIGHT);
         let cands = e.candidates("nihao", 10);
         assert!(
             cands.iter().any(|c| c.text == "你耗"),
             "学过的词下次要能出现在候选里: {:?}",
             cands.iter().map(|c| &c.text).collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn existing_word_is_not_duplicated_as_a_phrase() {
+        let mut e = build();
+        e.lexicon.insert("你耗", &["ni", "hao"], 100.0, &e.table);
+        assert!(!e.learn_phrase("你耗", "nihao"));
+        assert!(!e.learning().has_phrase("你耗"));
     }
 
     #[test]

@@ -38,6 +38,8 @@ pub enum EditOp {
     /// 只把插入点往右挪 `usize` 个字符，不插任何东西。
     /// 右边已经是闭符号时用：再按一次引号就是「收尾」，不该补出第二对。
     SkipRight(usize),
+    /// 撤回光标前本次逐段上屏的文字，校验内容防止删除宿主的其他文本。
+    RemovePrefix(String),
     /// 什么都不改，只读一次光标位置。分窗显示用：拼音不进文档，
     /// 候选窗与拼音条还得知道贴在哪儿。
     Caret,
@@ -53,6 +55,7 @@ impl EditOp {
             Self::End(_, _) => "End+撤销",
             Self::Peek => "Peek",
             Self::SkipRight(_) => "SkipRight",
+            Self::RemovePrefix(_) => "RemovePrefix",
             Self::Caret => "Caret",
         }
     }
@@ -208,6 +211,30 @@ impl EditSession {
                 set_selection_within(&self.context, ec, &range, *n as i32)?;
                 Ok(EditOutcome::default())
             }
+            EditOp::RemovePrefix(text) => {
+                let range = self
+                    .selection_range(ec)
+                    .ok_or_else(|| Error::from_hresult(E_FAIL))?;
+                unsafe { range.Collapse(ec, TF_ANCHOR_START) }?;
+                let mut moved = 0i32;
+                unsafe {
+                    range.ShiftStart(
+                        ec,
+                        -(text.encode_utf16().count() as i32),
+                        &mut moved,
+                        std::ptr::null(),
+                    )
+                }?;
+                if moved != -(text.encode_utf16().count() as i32)
+                    || read_text(ec, &range).as_deref() != Some(text)
+                {
+                    return Err(Error::from_hresult(E_FAIL));
+                }
+                set_text(&range, ec, "")?;
+                unsafe { range.Collapse(ec, TF_ANCHOR_END) }?;
+                let _ = set_selection(&self.context, ec, &range);
+                Ok(EditOutcome::default())
+            }
             EditOp::Caret => {
                 // 没组字对象可问，位置从当前选区取；选区都拿不到就退到系统插入符
                 let caret = match self.selection_range(ec) {
@@ -343,6 +370,14 @@ fn read_char(ec: u32, range: &ITfRange) -> Option<char> {
     char::decode_utf16(buf[..(got as usize).min(buf.len())].iter().copied())
         .next()?
         .ok()
+}
+
+fn read_text(ec: u32, range: &ITfRange) -> Option<String> {
+    let probe = unsafe { range.Clone() }.ok()?;
+    let mut buf = vec![0u16; 256];
+    let mut got = buf.len() as u32;
+    unsafe { probe.GetText(ec, 0, &mut buf, &mut got) }.ok()?;
+    String::from_utf16(&buf[..got as usize]).ok()
 }
 
 /// 一次 `GetTextExt`，成功时换算成「左、下、行高」。

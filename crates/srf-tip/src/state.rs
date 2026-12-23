@@ -409,6 +409,11 @@ impl TipState {
                 }
                 let mut src = self.engine.source();
                 let t = std::time::Instant::now();
+                let before = if key == Key::Backspace {
+                    Some(self.session.clone())
+                } else {
+                    None
+                };
                 let outcome = self.session.handle(key, &mut src);
                 self.last_engine_us += t.elapsed().as_micros();
                 match outcome {
@@ -439,6 +444,27 @@ impl TipState {
                             self.hide_window();
                         }
                         true
+                    }
+                    Outcome::RestorePrefix { text } => {
+                        if self.composition.is_some() {
+                            self.committed_prefix.clear();
+                            if self.refresh(ctx) {
+                                true
+                            } else {
+                                if let Some(before) = before {
+                                    self.session = before;
+                                }
+                                self.committed_prefix = text;
+                                false
+                            }
+                        } else if self.apply(ctx, EditOp::RemovePrefix(text)).is_some() {
+                            self.refresh(ctx)
+                        } else {
+                            if let Some(before) = before {
+                                self.session = before;
+                            }
+                            true
+                        }
                     }
                     Outcome::Cancelled => {
                         self.cancel_keeping_prefix(ctx);
@@ -688,6 +714,14 @@ impl TipState {
                     crate::log::log(format!("点击段落候选后无法继续组字，丢弃剩余拼音 {rest:?}"));
                     self.session.cancel();
                     self.hide_window();
+                }
+            }
+            Outcome::RestorePrefix { text } => {
+                if self.composition.is_some() {
+                    self.committed_prefix.clear();
+                    let _ = self.refresh(&ctx);
+                } else if self.apply(&ctx, EditOp::RemovePrefix(text)).is_some() {
+                    let _ = self.refresh(&ctx);
                 }
             }
             Outcome::Cancelled => self.cancel_keeping_prefix(&ctx),

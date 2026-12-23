@@ -481,7 +481,12 @@ impl SyllableTable {
                         syl,
                         text_len: len as u8,
                         separator: false,
-                        cost: 0.0,
+                        // 模糊音只改变本次查询分数；学习与词库权重原样保留。
+                        cost: if self.lookup(slice) == Some(syl) {
+                            0.0
+                        } else {
+                            2.0
+                        },
                     });
                 }
             }

@@ -25,8 +25,8 @@ pub struct Learning {
     pairs: HashMap<(String, String), u32>,
     /// 自造词：词文本 → 音节串（空格分开）。
     ///
-    /// 这里只记「哪个字配哪串拼音」，权重由引擎插入词库时给固定初值，
-    /// 之后的排序交给 `words` 里的次数。词库重建（换公开词表、重新解析搜狗数据）
+    /// 这里只记「哪个字配哪串拼音」；自造词默认加 8 分，排序也叠加
+    /// `words` 里的选择次数。词库重建（换公开词表、重新解析搜狗数据）
     /// 之后这些词照样能插回去——和 `words` 一样按文本存而不是按词条 id。
     phrases: HashMap<String, String>,
     /// 右键手动调权：词文本 → 权重偏移（正数提升，负数降低）。
@@ -36,7 +36,7 @@ pub struct Learning {
 
 /// 单个词的学习分上限。超过之后不再增加，避免用了五年的词永远压在第一。
 const MAX_BOOST: f32 = 8.0;
-/// 右键每点一次「提升/降低权重」的偏移量，以及手动调权的总幅度上限。
+/// 右键每点一次「提升/降低权重」的偏移量。
 pub const WEIGHT_STEP: f32 = 1.5;
 pub const MAX_OVERRIDE: f32 = 9.0;
 
@@ -92,7 +92,7 @@ impl Learning {
         self.dirty = true;
     }
 
-    /// 词的加分 = 学习次数（对数曲线）+ 右键手动调权。
+    /// 词的加分 = 自造词默认分 + 学习次数（对数曲线）+ 右键手动调权。
     /// 第 1 次和第 2 次的差距大，第 100 次和第 101 次几乎没差别。
     pub fn boost(&self, word: &str) -> f32 {
         let n = self.words.get(word).copied().unwrap_or(0);
@@ -101,7 +101,12 @@ impl Learning {
         } else {
             (1.0 + n as f32).ln().min(MAX_BOOST)
         };
-        learned + self.weight_override(word)
+        let phrase_default = if self.phrases.contains_key(word) {
+            8.0
+        } else {
+            0.0
+        };
+        learned + phrase_default + self.weight_override(word)
     }
 
     /// 右键手动调权偏移；没调过返回 0。

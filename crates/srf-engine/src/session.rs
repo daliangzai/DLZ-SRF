@@ -89,6 +89,8 @@ pub enum Outcome {
     /// `text` 写进文档，`rest` 留在组字区（引擎已经按它重算过候选）。
     /// 段落候选用：三字词没进词库时靠它逐字挑。
     CommitPartial { text: String, rest: String },
+    /// 退格撤销本次已选前缀：调用方先把 `text` 从文档撤回，再刷新完整拼音。
+    RestorePrefix { text: String },
     /// 本次输入结束但不上屏（Esc、退格删空）
     Cancelled,
     /// 这个键与输入法无关，交还给应用
@@ -106,7 +108,7 @@ pub struct Session {
     candidates: Vec<Candidate>,
     page: usize,
     page_size: usize,
-    /// 上一次上屏的词，用于搭配学习
+    /// 上一次上屏的词，用于搭配学习。
     last_committed: Option<String>,
     /// 本次组字里已经逐段上屏的文字。整串上屏时把它和最后一段合起来
     /// 记成一个词组——自造词组的权重来自这里。
@@ -419,6 +421,20 @@ impl Session {
     }
 
     fn backspace(&mut self, source: &mut dyn CandidateSource) -> Outcome {
+        if !self.committed.is_empty() {
+            let text = std::mem::take(&mut self.committed);
+            let prefix = std::mem::take(&mut self.committed_pinyin);
+            let separator = if self.input.starts_with('\'') {
+                ""
+            } else {
+                "'"
+            };
+            self.input = format!("{prefix}{separator}{}", self.input);
+            self.caret = self.input.len();
+            self.phrase_prev = None;
+            self.refresh(source);
+            return Outcome::RestorePrefix { text };
+        }
         if self.input.is_empty() {
             return Outcome::PassThrough;
         }
@@ -487,7 +503,7 @@ impl Session {
                 self.committed_pinyin.push('\'');
             }
             self.committed_pinyin.push_str(&pinyin);
-            self.record_phrase(&cand.text, &pinyin, source);
+            source.observe(&cand.text, self.phrase_prev.as_deref());
             self.input = rest;
             // 光标落在剩下的拼音末尾：上屏一段后立刻能看到下一段的候选
             self.caret = self.input.len();
@@ -497,8 +513,6 @@ impl Session {
                 rest: self.input.clone(),
             };
         }
-        // 逐段拼出来的词组：整串也记一次，下次它就该往前站。
-        // 每段已经各自记过一次，这里补的是「这几段合起来是一个词」。
         if !self.committed.is_empty() {
             let phrase = format!("{}{}", std::mem::take(&mut self.committed), cand.text);
             let pinyin = format!("{}'{}", self.committed_pinyin, self.input);
@@ -507,9 +521,12 @@ impl Session {
             self.reset();
             return Outcome::Commit(cand.text);
         }
+        // 独立上屏的候选记录文字和读音。
         let pinyin = std::mem::take(&mut self.input);
+        let previous = self.last_committed.clone();
         self.reset();
-        self.record_phrase(&cand.text, &pinyin, source);
+        source.observe_phrase(&cand.text, &pinyin, previous.as_deref());
+        self.last_committed = Some(cand.text.clone());
         Outcome::Commit(cand.text)
     }
 
@@ -529,12 +546,6 @@ impl Session {
 
     fn record(&mut self, text: &str, source: &mut dyn CandidateSource) {
         source.observe(text, self.last_committed.as_deref());
-        self.last_committed = Some(text.to_string());
-    }
-
-    /// 上屏一段字，并把它是用哪段拼音打出来的一起交给引擎（自造词用）。
-    fn record_phrase(&mut self, text: &str, pinyin: &str, source: &mut dyn CandidateSource) {
-        source.observe_phrase(text, pinyin, self.last_committed.as_deref());
         self.last_committed = Some(text.to_string());
     }
 
@@ -1152,6 +1163,41 @@ mod tests {
         );
         assert_eq!(sess.input(), "geci", "剩下的拼音继续组字");
         assert_eq!(sess.caret(), 4, "光标落在剩下的拼音末尾");
+    }
+
+    #[test]
+    fn backspace_restores_selected_prefix_before_deleting_pinyin() {
+        let table = SyllableTable::new(&[]);
+        let mut lex = Lexicon::new();
+        lex.insert("这", &["zhe"], 500.0, &table);
+        lex.insert("个", &["ge"], 500.0, &table);
+        lex.insert("次", &["ci"], 500.0, &table);
+        let mut eng = Engine::new(
+            table,
+            lex,
+            Bigram::new(),
+            Learning::new(),
+            EngineConfig::default(),
+        );
+        let mut sess = Session::new(9);
+        type_str("zhe'ge'ci", &mut sess, &mut eng);
+        let first = sess
+            .page_candidates()
+            .iter()
+            .position(|c| c.text == "这" && c.consumed < sess.input().len())
+            .unwrap();
+        assert!(matches!(
+            sess.commit_candidate(first, &mut eng),
+            Outcome::CommitPartial { .. }
+        ));
+        assert_eq!(
+            sess.handle(Key::Backspace, &mut eng),
+            Outcome::RestorePrefix { text: "这".into() }
+        );
+        assert_eq!(sess.input(), "zhe'ge'ci");
+        assert!(sess.page_candidates().iter().any(|c| c.text == "这"));
+        assert_eq!(sess.handle(Key::Backspace, &mut eng), Outcome::Updated);
+        assert_eq!(sess.input(), "zhe'ge'c");
     }
 
     #[test]

@@ -2197,15 +2197,16 @@ fn serve(dict_arg: Option<&Path>, idle_exit: u64, max_requests: u64) -> Result<(
                     // 这里只管转发——TIP 不该知道「哪种拼音算说得清」。
                     let pinyin = req.phrase_pinyin().to_ascii_lowercase();
                     engine.learn_phrase(req.phrase_text(), &pinyin);
+                    // 自造词请求通常是本次上屏后的最后一条 IPC；立即保存，
+                    // 避免 10 秒定时保存前引擎空闲退出或被系统关闭时丢失。
                     channel.publish(&Response::empty(req.seq));
-                    handled += 1;
-                    if sync_rx.is_none()
-                        && last_save.elapsed() >= SAVE_EVERY
-                        && engine.learning().is_dirty()
-                    {
-                        let _ = engine.learning_mut().save(&learn_path);
+                    if sync_rx.is_none() && engine.learning().is_dirty() {
+                        if let Err(err) = engine.learning_mut().save(&learn_path) {
+                            emit!("自造词保存失败：{err}");
+                        }
                         last_save = Instant::now();
                     }
+                    handled += 1;
                     continue;
                 }
 
