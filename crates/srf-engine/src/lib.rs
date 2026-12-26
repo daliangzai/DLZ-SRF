@@ -138,6 +138,13 @@ const MAX_REPAIR: f32 = 4.5;
 /// 只要存在全拼切法，它就必然排在任何缩写候选前面。
 const ABBREV_PENALTY: f32 = -7.0;
 
+/// 自造词在简拼/混拼里的额外分。
+///
+/// 自造词入库基数只有 1，学习层的 +8 在缩写查询里会被逐音节扣掉的
+/// `ABBREV_PENALTY` 吃掉，排名常落在一堆同缩写词典词后面，甚至被
+/// `limit` 截掉。补上这一档，让用户自己造过的词在缩写输入里稳定靠前。
+const PHRASE_ABBREV_BONUS: f32 = 12.0;
+
 /// 整句末尾是语气词时的加分。词频里「把」比「吧」高 0.22 个 ln，
 /// 0.4 足够翻过来，又不会把真正的动词「把」顶掉（它不是单字句末）。
 const SENTENCE_FINAL_BONUS: f32 = 0.4;
@@ -364,6 +371,57 @@ impl Engine {
         ln_prob(word.weight, ln_total) + self.learning.boost(&word.text)
     }
 
+    /// 是否是学习层记着的自造词（区别于 `user/words.txt` 里普通用户词）。
+    fn is_self_made(&self, word: &crate::lexicon::Word) -> bool {
+        word.user && self.learning.has_phrase(&word.text)
+    }
+
+    /// 缩写查询的单词分：只按「真正缩写的音节数」扣分，自造词再补一档。
+    ///
+    /// 混拼里打全的音节不应按缩写扣分；`xuyaocl`（xu yao c l）只缩写了
+    /// 后两个音节。纯简拼每个音节都是首字母，等价于 `abbreviated == 音节数`。
+    fn abbrev_score(&self, id: u32, ln_total: f32, abbreviated: usize) -> f32 {
+        let word = self.lexicon.word(id);
+        let mut score = self.word_score(id, ln_total) + abbreviated as f32 * ABBREV_PENALTY;
+        if self.is_self_made(word) {
+            score += PHRASE_ABBREV_BONUS;
+        }
+        score
+    }
+
+    /// 按分数截断候选池，但给自造词留位置：自造词即使排在 `limit` 之外，
+    /// 也要挤掉末尾的普通候选进入结果，否则会被索引截断再也翻不到。
+    fn truncate_keep_phrases(&self, scored: &mut Vec<(f32, u32)>, limit: usize) {
+        if scored.len() <= limit || limit == 0 {
+            return;
+        }
+        let has_late_phrase = scored[limit..]
+            .iter()
+            .any(|&(_, id)| self.is_self_made(self.lexicon.word(id)));
+        if !has_late_phrase {
+            scored.truncate(limit);
+            return;
+        }
+        let mut phrases = Vec::new();
+        let mut others = Vec::new();
+        for &(score, id) in scored.iter() {
+            if self.is_self_made(self.lexicon.word(id)) {
+                phrases.push((score, id));
+            } else {
+                others.push((score, id));
+            }
+        }
+        if phrases.len() >= limit {
+            phrases.truncate(limit);
+            *scored = phrases;
+            return;
+        }
+        others.truncate(limit - phrases.len());
+        others.extend(phrases);
+        others.sort_by(|a, b| b.0.total_cmp(&a.0));
+        *scored = others;
+    }
+
     /// 相邻两个词的搭配分，长句与常规波束使用相同的模型。
     fn pair_score(&self, prev: u32, next: u32) -> f32 {
         self.bigram.score(prev, next)
@@ -521,7 +579,7 @@ impl Engine {
     fn canonical_syllables(&self, text: &str, pinyin: &str) -> Option<Vec<Syl>> {
         let chars: Vec<char> = text.chars().collect();
         let n = chars.len();
-        // 太长的不学：混拼索引只建到 8 个音节，更长的词只能整串打，收益也低
+        // 太长的不学：自造词最长 MAX_PHRASE_CHARS 个字
         if !(2..=MAX_PHRASE_CHARS).contains(&n) {
             return None;
         }
@@ -766,6 +824,9 @@ impl Engine {
                 consumed: n,
             });
         }
+        // 学习层自造词可能用全拼、简拼或任意混拼打出；按实际缩写数算分补进候选，
+        // 覆盖混拼索引/枚举因全拼优先剪枝或音节数上限漏掉的形态。
+        self.merge_self_made_phrases(&normalized, &mut out);
         // 插件候选：自定义短语置顶，日期固定第 3 位，英文词库补在尾部（都受 limit 约束）
         self.apply_plugins(&normalized, &mut out, limit);
         out.truncate(limit);
@@ -1005,12 +1066,16 @@ impl Engine {
             .iter()
             .map(|&id| {
                 let w = self.lexicon.word(id);
-                let score = self.word_score(id, ln_total) + w.syls.len() as f32 * ABBREV_PENALTY;
-                (score, id)
+                let abbreviated = if pure_initials {
+                    w.syls.len()
+                } else {
+                    self.mixed_key_abbreviated(input, w)
+                };
+                (self.abbrev_score(id, ln_total, abbreviated), id)
             })
             .collect();
         scored.sort_by(|a, b| b.0.total_cmp(&a.0));
-        scored.truncate(limit);
+        self.truncate_keep_phrases(&mut scored, limit);
         scored
             .into_iter()
             .map(|(score, id)| {
@@ -1027,6 +1092,154 @@ impl Engine {
                 }
             })
             .collect()
+    }
+
+    /// `by_mixed` 里的词命中了 `input` 时，它有几个音节是按首字母打的。
+    ///
+    /// 混拼索引键是「前 k 个音节全拼 + 其余音节首字母」；同一输入偶尔
+    /// 能由不同 k 拼出来，取缩写最少（k 最大）的那种切法来扣分。
+    fn mixed_key_abbreviated(&self, input: &str, word: &crate::lexicon::Word) -> usize {
+        let n = word.syls.len();
+        if n <= 1 {
+            return n;
+        }
+        for k in (1..n).rev() {
+            let mut key = String::with_capacity(input.len());
+            for &syl in &word.syls[..k] {
+                key.push_str(self.table.name(syl));
+            }
+            for &syl in &word.syls[k..] {
+                if let Some(c) = self.table.name(syl).chars().next() {
+                    key.push(c);
+                }
+            }
+            if key == input {
+                return n - k;
+            }
+        }
+        n
+    }
+
+    /// 输入是否正好是这个自造词的一种拼法（全拼、简拼或任意混拼）。
+    /// 返回其中按首字母打的音节数，取缩写最少的一种切法；不匹配返回 `None`。
+    ///
+    /// 专查学习层的自造词，不依赖混拼索引和枚举剪枝：像 `chufa`（chu + f + a）
+    /// 这种「缩写片段刚好拼成另一个合法音节」的混拼，通用枚举会按全拼优先
+    /// 剪掉，但自造词仍应能被认出来并进入候选计算。
+    fn match_self_made_phrase(&self, input: &str, names: &[&str]) -> Option<usize> {
+        let m = input.len();
+        let n = names.len();
+        if n == 0 || m < n || m > n * MAX_SYLLABLE_LEN {
+            return None;
+        }
+        let mut cur = vec![u8::MAX; m + 1];
+        cur[0] = 0;
+        for (i, &name) in names.iter().enumerate() {
+            let syl = self.table.lookup(name)?;
+            let mut next = vec![u8::MAX; m + 1];
+            let remaining = n - i - 1;
+            for pos in 0..=m {
+                let abbr = cur[pos];
+                if abbr == u8::MAX {
+                    continue;
+                }
+                // 首字母；单字母音节本身就是完整音节，不按缩写算
+                if pos < m && name.as_bytes()[0] == input.as_bytes()[pos] {
+                    let cost = if name.len() == 1 { 0 } else { 1 };
+                    let np = pos + 1;
+                    let left = m - np;
+                    if left >= remaining && left <= remaining * MAX_SYLLABLE_LEN {
+                        next[np] = next[np].min(abbr + cost);
+                    }
+                }
+                // 完整音节（含模糊音等价类）
+                for len in 2..=MAX_SYLLABLE_LEN.min(m - pos) {
+                    let tok = &input[pos..pos + len];
+                    if !self.table.variants(tok).contains(&syl) {
+                        continue;
+                    }
+                    let np = pos + len;
+                    let left = m - np;
+                    if left >= remaining && left <= remaining * MAX_SYLLABLE_LEN {
+                        next[np] = next[np].min(abbr);
+                    }
+                }
+            }
+            cur = next;
+        }
+        (cur[m] != u8::MAX).then_some(cur[m] as usize)
+    }
+
+    /// 把匹配当前输入、但还没出现在普通候选里的自造词补进来。
+    ///
+    /// 按缩写规则算出分数后，插到 `out` 中第一个比它低分的候选前面；
+    /// 这样全拼仍能优先，而缩写形态与全拼撞车的自造词（`chufa` → 出方案）
+    /// 也能凭分数进入候选表，而不是被整段丢掉。
+    fn merge_self_made_phrases(&self, input: &str, out: &mut Vec<Candidate>) {
+        if input.len() < 2
+            || input.len() > MAX_INPUT
+            || !input.bytes().all(|b| b.is_ascii_lowercase())
+        {
+            return;
+        }
+        let first = input.as_bytes()[0];
+        let ln_total = self.lexicon.ln_total_weight();
+        let mut extra = Vec::new();
+        for (text, syllables) in self.learning.phrase_entries() {
+            let Some(first_name) = syllables.split_whitespace().next() else {
+                continue;
+            };
+            if first_name.as_bytes().first().copied() != Some(first) {
+                continue;
+            }
+            if out.iter().any(|c| c.text == text) {
+                continue;
+            }
+            let names: Vec<&str> = syllables.split_whitespace().collect();
+            let Some(abbreviated) = self.match_self_made_phrase(input, &names) else {
+                continue;
+            };
+            let mut syls = Vec::with_capacity(names.len());
+            let mut valid = true;
+            for name in &names {
+                match self.table.lookup(name) {
+                    Some(syl) => syls.push(syl),
+                    None => {
+                        valid = false;
+                        break;
+                    }
+                }
+            }
+            if !valid {
+                continue;
+            }
+            let Some(&id) = self
+                .lexicon
+                .by_syls(&syls)
+                .iter()
+                .find(|&&id| self.lexicon.word(id).text == text)
+            else {
+                continue;
+            };
+            let score = self.abbrev_score(id, ln_total, abbreviated);
+            extra.push(Candidate {
+                text: text.to_string(),
+                score,
+                kind: CandidateKind::User,
+                consumed: input.len(),
+            });
+        }
+        extra.sort_by(|a, b| b.score.total_cmp(&a.score));
+        for cand in extra {
+            if out.iter().any(|c| c.text == cand.text) {
+                continue;
+            }
+            let at = out
+                .iter()
+                .position(|c| cand.score > c.score)
+                .unwrap_or(out.len());
+            out.insert(at, cand);
+        }
     }
 
     /// 长句按已学习的规范读音核对整串全拼或逐字首字母。
@@ -1213,16 +1426,18 @@ impl Engine {
     ///
     /// 先枚举输入所有可能的「音节/首字母」切分；每段首字母拼起来就是简拼键，
     /// 直接查 `by_initials`，再拿切分模式逐音节过滤（单字母段只比首字母，
-    /// 多字母段要求是同一音节等价类）。这样一个两字词到八字词的混拼都能命中，
+    /// 多字母段要求是同一音节等价类）。这样一个两字词到十六字词的混拼都能命中，
     /// 不用给词库建 2^音节数 张索引。
     fn mixed_candidates(&self, input: &str, limit: usize) -> Vec<Candidate> {
-        const MAX_TOKENS: usize = 8;
-        const MAX_NODES: usize = 4096;
-        if !(2..=40).contains(&input.len()) || !input.bytes().all(|b| b.is_ascii_lowercase()) {
+        // 自造词最长 16 字，混拼枚举也要覆盖到 16 个音节。
+        const MAX_TOKENS: usize = MAX_PHRASE_CHARS;
+        const MAX_NODES: usize = 16384;
+        if !(2..=MAX_INPUT).contains(&input.len()) || !input.bytes().all(|b| b.is_ascii_lowercase())
+        {
             return Vec::new();
         }
         let n = input.len();
-        let mut seen_ids = std::collections::HashSet::new();
+        let mut seen_ids: std::collections::HashMap<u32, usize> = std::collections::HashMap::new();
         let mut scored: Vec<(f32, u32)> = Vec::new();
         let ln_total = self.lexicon.ln_total_weight();
         // 栈里放的是「当前切到哪 + 已切出的片段（起始..结束）」
@@ -1239,14 +1454,12 @@ impl Engine {
                     continue;
                 }
                 for &id in self.lexicon.by_initials(&key) {
-                    if !seen_ids.insert(id) {
-                        continue;
-                    }
                     let w = self.lexicon.word(id);
                     if w.syls.len() != tokens.len() {
                         continue;
                     }
                     let mut ok = true;
+                    let mut abbreviated = 0usize;
                     for (&(a, b), &syl) in tokens.iter().zip(&w.syls) {
                         let tok = &input[a..b];
                         let name = self.table.name(syl);
@@ -1254,6 +1467,10 @@ impl Engine {
                             if !name.starts_with(tok) {
                                 ok = false;
                                 break;
+                            }
+                            // `a`、`e` 这类单字母本身也是完整音节，不按缩写扣分。
+                            if name != tok {
+                                abbreviated += 1;
                             }
                         } else if !self.table.variants(tok).contains(&syl) {
                             ok = false;
@@ -1263,9 +1480,19 @@ impl Engine {
                     if !ok {
                         continue;
                     }
-                    let score =
-                        self.word_score(id, ln_total) + w.syls.len() as f32 * ABBREV_PENALTY;
-                    scored.push((score, id));
+                    let score = self.abbrev_score(id, ln_total, abbreviated);
+                    // 同一个词可能被多种切法命中，保留缩写最少（分最高）的那种
+                    match seen_ids.get(&id) {
+                        Some(&idx) => {
+                            if score > scored[idx].0 {
+                                scored[idx].0 = score;
+                            }
+                        }
+                        None => {
+                            seen_ids.insert(id, scored.len());
+                            scored.push((score, id));
+                        }
+                    }
                 }
                 continue;
             }
@@ -1300,7 +1527,7 @@ impl Engine {
             }
         }
         scored.sort_by(|a, b| b.0.total_cmp(&a.0));
-        scored.truncate(limit);
+        self.truncate_keep_phrases(&mut scored, limit);
         scored
             .into_iter()
             .map(|(score, id)| {
@@ -1910,16 +2137,183 @@ mod tests {
     fn phrases_come_back_after_a_restart() {
         let mut e = build();
         assert!(e.learn_phrase("你耗", "nihao"));
+        for key in ["nihao", "nh", "nih", "nhao"] {
+            assert!(
+                e.candidates(key, 10).iter().any(|c| c.text == "你耗"),
+                "刚学完就要有 {key}"
+            );
+        }
         // 模拟重启：新引擎拿同一份学习记录
         let mut restarted = build_with(e.learning().clone());
         assert_eq!(restarted.restore_phrases(), 1, "自造词要插回词库");
-        assert!(
-            restarted
-                .candidates("nihao", 10)
-                .iter()
-                .any(|c| c.text == "你耗"),
-            "重启后候选里还得有"
+        for key in ["nihao", "nh", "nih", "nhao"] {
+            assert!(
+                restarted
+                    .candidates(key, 10)
+                    .iter()
+                    .any(|c| c.text == "你耗"),
+                "重启后 {key} 候选里还得有"
+            );
+        }
+    }
+
+    #[test]
+    fn self_made_phrase_ranks_in_initials_and_mixed_candidates() {
+        let mut cfg = EngineConfig::default();
+        cfg.enable_fuzzy = false;
+        let table = SyllableTable::new(&[]);
+        let mut lex = Lexicon::new();
+        lex.insert("电", &["dian"], 100.0, &table);
+        lex.insert("去", &["qu"], 100.0, &table);
+        for (word, syllables, weight) in [
+            ("大气", &["da", "qi"][..], 5000.0),
+            ("地区", &["di", "qu"][..], 8000.0),
+            ("地球", &["di", "qiu"][..], 12000.0),
+            ("底气", &["di", "qi"][..], 15000.0),
+            ("当前", &["dang", "qian"][..], 20000.0),
+            ("大全", &["da", "quan"][..], 25000.0),
+            ("定期", &["ding", "qi"][..], 30000.0),
+            ("夺取", &["duo", "qu"][..], 40000.0),
+            ("顶球", &["ding", "qiu"][..], 45000.0),
+        ] {
+            lex.insert(word, syllables, weight, &table);
+        }
+        let mut e = Engine::new(table, lex, Bigram::new(), Learning::new(), cfg);
+        assert!(e.learn_phrase("电去", "dianqu"));
+        let initials = e.candidates("dq", 9);
+        assert_eq!(
+            initials[0].text, "电去",
+            "简拼里自造词要排前面: {initials:?}"
         );
+        for key in ["dianq", "dqu"] {
+            assert!(
+                e.candidates(key, 9).iter().any(|c| c.text == "电去"),
+                "混拼 {key} 要带出自造词: {:?}",
+                e.candidates(key, 9)
+                    .iter()
+                    .map(|c| &c.text)
+                    .collect::<Vec<_>>()
+            );
+        }
+    }
+
+    #[test]
+    fn self_made_phrase_mixed_form_colliding_with_full_pinyin_is_offered() {
+        let mut cfg = EngineConfig::default();
+        cfg.enable_fuzzy = false;
+        let table = SyllableTable::new(&[]);
+        let mut lex = Lexicon::new();
+        for (word, syllables, weight) in [
+            ("出", &["chu"][..], 120000.0),
+            ("方", &["fang"][..], 100.0),
+            ("案", &["an"][..], 100.0),
+            ("处罚", &["chu", "fa"][..], 1_000_000.0),
+            ("出发", &["chu", "fa"][..], 500_000.0),
+            ("触发", &["chu", "fa"][..], 300_000.0),
+            ("处", &["chu"][..], 100_000.0),
+            ("楚", &["chu"][..], 80000.0),
+            ("初", &["chu"][..], 60000.0),
+        ] {
+            lex.insert(word, syllables, weight, &table);
+        }
+        let mut e = Engine::new(table, lex, Bigram::new(), Learning::new(), cfg);
+        assert!(e.learn_phrase("出方案", "chufangan"));
+        let cands = e.candidates("chufa", 64);
+        let pos = cands
+            .iter()
+            .position(|c| c.text == "出方案")
+            .unwrap_or_else(|| {
+                panic!(
+                    "chufa 混拼要能带出「出方案」: {:?}",
+                    cands.iter().map(|c| &c.text).collect::<Vec<_>>()
+                )
+            });
+        assert!(
+            cands.iter().position(|c| c.text == "处罚") < Some(pos),
+            "全拼候选「处罚」仍应排在混拼自造词前面: {cands:?}"
+        );
+    }
+
+    #[test]
+    fn truncation_keeps_late_self_made_phrase() {
+        let mut e = build();
+        assert!(e.learn_phrase("你耗", "nihao"));
+        let phrase_id = (0..e.lexicon().len() as u32)
+            .find(|&id| e.lexicon().word(id).text == "你耗")
+            .unwrap();
+        let others: Vec<u32> = (0..e.lexicon().len() as u32)
+            .filter(|&id| id != phrase_id)
+            .collect();
+        let mut scored: Vec<(f32, u32)> = others
+            .iter()
+            .enumerate()
+            .map(|(i, &id)| (100.0 - i as f32, id))
+            .collect();
+        scored.push((0.0, phrase_id));
+        e.truncate_keep_phrases(&mut scored, 3);
+        assert_eq!(scored.len(), 3);
+        assert!(scored.iter().any(|&(_, id)| id == phrase_id));
+        assert!(
+            !scored.iter().any(|&(_, id)| id == others[2]),
+            "挤掉的应是末尾普通词: {scored:?}"
+        );
+    }
+
+    #[test]
+    fn very_long_self_made_phrase_offers_mixed_forms_after_restart() {
+        let table = SyllableTable::new(&[]);
+        let pairs = [
+            ("我", "wo"),
+            ("们", "men"),
+            ("一", "yi"),
+            ("起", "qi"),
+            ("学", "xue"),
+            ("习", "xi"),
+            ("中", "zhong"),
+            ("文", "wen"),
+            ("输", "shu"),
+            ("入", "ru"),
+            ("法", "fa"),
+            ("真", "zhen"),
+            ("的", "de"),
+        ];
+        let add_chars = |engine: &mut Engine| {
+            for (ch, syl) in pairs {
+                engine.lexicon.insert(ch, &[syl], 50.0, &table);
+            }
+        };
+        let add_chars_ref = &add_chars;
+        let mut e = build();
+        add_chars_ref(&mut e);
+        let text = "我们一起学习中文输入法真的";
+        let pinyin = "womenyiqixuexizhongwenshurufazhende";
+        let initials = "wmyqxxzwsrfzd";
+        assert!(e.learn_phrase(text, pinyin));
+        let keys = [
+            pinyin,
+            initials,
+            "womenyiqxxzwsrfzd",
+            "wmyqixuexizhongwenshurufazd",
+        ];
+        for key in keys {
+            assert!(
+                e.candidates(key, 9).iter().any(|c| c.text == text),
+                "长词混拼 {key}: {:?}",
+                e.candidates(key, 9)
+                    .iter()
+                    .map(|c| &c.text)
+                    .collect::<Vec<_>>()
+            );
+        }
+        let mut fresh = build_with(e.learning().clone());
+        add_chars_ref(&mut fresh);
+        assert_eq!(fresh.restore_phrases(), 1);
+        for key in keys {
+            assert!(
+                fresh.candidates(key, 9).iter().any(|c| c.text == text),
+                "重启后长词混拼 {key}"
+            );
+        }
     }
 
     #[test]

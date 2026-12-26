@@ -180,6 +180,13 @@ impl Learning {
             .collect()
     }
 
+    /// 借用遍历自造词，给候选计算用，避免每次按键都克隆整张表。
+    pub fn phrase_entries(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.phrases
+            .iter()
+            .map(|(text, syllables)| (text.as_str(), syllables.as_str()))
+    }
+
     pub fn clear(&mut self) {
         self.words.clear();
         self.pairs.clear();

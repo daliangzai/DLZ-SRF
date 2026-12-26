@@ -849,7 +849,7 @@ mod tests {
         );
         assert_eq!(sess.last_committed(), Some("你好好"));
         assert!(eng.learning().has_phrase("你好好"));
-        for key in ["nihaohao", "nhh"] {
+        for key in ["nihaohao", "nhh", "nihaoh", "nhaohao"] {
             assert!(
                 eng.candidates(key, 20).iter().any(|c| c.text == "你好好"),
                 "{key}"
