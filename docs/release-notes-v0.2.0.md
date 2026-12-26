@@ -43,7 +43,7 @@
 
 ## 数据来源与校验
 
-程序代码 MIT 许可（`LICENSE`）。随包词库来自 rime-ice（GPL-3.0），语言模型来自
+程序代码 MITNC-1.0 许可（`LICENSE`）。随包词库来自 rime-ice（GPL-3.0），语言模型来自
 rime-octagram-data（LGPL-3.0），详见 `THIRD_PARTY_NOTICES.md` 与 `licenses/`。
 
 下载后可用 `SHA256SUMS.txt` 校验资产完整性（PowerShell）：

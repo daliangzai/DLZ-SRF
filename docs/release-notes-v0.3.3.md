@@ -18,5 +18,5 @@
 
 ## 数据来源与校验
 
-程序代码 MIT 许可；随包词库、语言模型及依赖的许可信息见 `THIRD_PARTY_NOTICES.md` 与 `licenses/`。
+程序代码 MITNC-1.0 许可；随包词库、语言模型及依赖的许可信息见 `THIRD_PARTY_NOTICES.md` 与 `licenses/`。
 下载后可使用同页提供的 `SHA256SUMS.txt` 校验安装包和便携包。

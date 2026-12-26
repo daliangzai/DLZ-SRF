@@ -99,7 +99,7 @@ DLZ-SRF 是一个自用的 Windows TSF 中文输入法：`srf_tip.dll` 作为 TS
 
 ## 许可与数据来源
 
-程序代码以 MIT 许可发布（`LICENSE`）。随包分发的词库 `data/lexicon.txt` 由
+程序代码以 MITNC-1.0 许可发布（`LICENSE`）。随包分发的词库 `data/lexicon.txt` 由
 [iDvel/rime-ice](https://github.com/iDvel/rime-ice)（GPL-3.0，commit
 `fbcc4a40e88062ec5924df7b302dc4c0e9f45359`）转换而来；语言模型
 `data/grammars/zh-hans-t-essay-bgw.gram` 来自

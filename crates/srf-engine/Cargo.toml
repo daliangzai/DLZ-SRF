@@ -3,7 +3,7 @@ name = "srf-engine"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-license.workspace = true
+license-file.workspace = true
 
 [dependencies]
 srf-config.workspace = true
