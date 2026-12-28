@@ -227,6 +227,7 @@ pub fn is_tracked_rel(rel: &str) -> bool {
         "user/words.txt"
             | "user/learning.txt"
             | "user/stats.tsv"
+            | "user/stats.json"
             | "user/phrases.txt"
             | "user/date_plugins.toml"
     ) {
@@ -374,6 +375,7 @@ fn collect_local(
         ("words.txt", "user/words.txt"),
         ("learning.txt", "user/learning.txt"),
         ("stats.tsv", "user/stats.tsv"),
+        ("stats.json", "user/stats.json"),
         ("phrases.txt", "user/phrases.txt"),
         ("date_plugins.toml", "user/date_plugins.toml"),
     ] {
@@ -501,6 +503,37 @@ fn copy_backup(
     Ok(wrote.then_some(root))
 }
 
+/// 把旧版 `stats.tsv` 迁移进 `stats.json`：
+/// - `stats.json` 不存在：整份 `stats.tsv` 记到当前设备名下；
+/// - 已存在：只补 `stats.tsv` 里有、`stats.json` 里整天缺失的日期（旧版本期间新打的字）。
+/// `stats.json` 损坏或来自更高版本时返回错误，绝不覆盖原文件。
+fn migrate_usage(user_dir: &Path, device: &str, notes: &mut Vec<String>) -> Result<(), SyncError> {
+    let json_path = srf_stats::usage_path_in(user_dir);
+    let tsv_path = srf_stats::path_in(user_dir);
+    let existed = json_path.is_file();
+    let mut usage = srf_stats::Usage::load(&json_path).map_err(SyncError::Message)?;
+    if !existed {
+        let store = srf_stats::Store::load(&tsv_path);
+        if store.is_empty() {
+            return Ok(());
+        }
+        usage.apply_local(&store, device);
+        usage.save(&json_path)?;
+        notes.push(format!(
+            "已把旧版输入统计迁移到按设备统计（设备：{device}）"
+        ));
+        return Ok(());
+    }
+    let store = srf_stats::Store::load(&tsv_path);
+    if usage.reconcile_local(&store, device) {
+        usage.save(&json_path)?;
+        notes.push(format!(
+            "已把旧版 stats.tsv 的新日期补进按设备统计（设备：{device}）"
+        ));
+    }
+    Ok(())
+}
+
 /// 执行一次完整同步：拉远端 → 三方合并 → 写本机 + 推远端 → 更新基线。
 pub fn sync(
     config_path: &Path,
@@ -558,6 +591,15 @@ pub fn sync(
     let remote = &snapshot.files;
     let head = snapshot.head.clone();
 
+    // 旧版本只写 stats.tsv：同步前先把它迁移成按设备的 stats.json（设备名取配置，缺省用机器名）。
+    let device = srf_config::validate_device_name(&cfg.device).unwrap_or_else(|_| {
+        std::env::var("COMPUTERNAME")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "windows".into())
+    });
+    migrate_usage(&user_dir, &device, &mut report.notes)?;
+
     let local = collect_local(&config_path, &user_dir, &mut report.notes)?;
     let base = collect_base(&config_path, &mut report.notes);
 
@@ -571,11 +613,12 @@ pub fn sync(
         let b = base.get(rel).map(Vec::as_slice);
         let l = local.get(rel).map(Vec::as_slice);
         let r = remote.get(rel).map(Vec::as_slice);
-        let notes_before = report.notes.len();
-        let out = merge::merge_file(rel, b, l, r, &mut report.notes);
-        if let Some(extra) = report.notes.get(notes_before..) {
-            let _ = extra;
-        }
+        let out = if rel == "user/stats.json" {
+            // 更高版本的格式会在这里返回「需要重新安装新版本」，让用户先升级再同步。
+            merge::merge_usage(b, l, r).map_err(SyncError::Message)?
+        } else {
+            merge::merge_file(rel, b, l, r, &mut report.notes)
+        };
         merged.insert(rel.clone(), out);
     }
 
@@ -766,6 +809,7 @@ mod tests {
         assert!(is_tracked_rel("user/words.txt"));
         assert!(is_tracked_rel("user/learning.txt"));
         assert!(is_tracked_rel("user/stats.tsv"));
+        assert!(is_tracked_rel("user/stats.json"));
         assert!(is_tracked_rel("user/phrases.txt"));
         assert!(is_tracked_rel("user/date_plugins.toml"));
         assert!(is_tracked_rel("user/dicts/医学/meta.toml"));

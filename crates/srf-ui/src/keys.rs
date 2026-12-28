@@ -28,11 +28,9 @@ pub fn key_from_vk(vk: u32) -> Option<Key> {
         0x08 => Some(Key::Backspace),
         // Delete 只在组字中接住：改拼音时删插入点右边那个字母
         0x2E => Some(Key::Delete),
+        // 物理 PageUp / PageDown；`-` / `=` 的翻页由可改绑的 page_prev / page_next 热键处理
         0x21 => Some(Key::PageUp),
         0x22 => Some(Key::PageDown),
-        // 搜狗习惯：组字时 `-` / `=` 翻页，比伸手去按 PageUp/PageDown 顺手
-        0xBD => Some(Key::PageUp),
-        0xBB => Some(Key::PageDown),
         0x25 => Some(Key::Left),
         0x26 => Some(Key::Up),
         0x27 => Some(Key::Right),
@@ -62,6 +60,31 @@ pub fn is_shift_held() -> bool {
 pub fn is_caps_on() -> bool {
     use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CAPITAL};
     unsafe { (GetKeyState(VK_CAPITAL.0 as i32) as u16 & 1) != 0 }
+}
+
+/// 当前按着的修饰键，用来和用户配置的内置热键逐个比对。
+pub fn current_modifiers() -> srf_config::Modifiers {
+    use srf_config::Modifiers;
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        GetKeyState, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
+    };
+    unsafe {
+        let down = |vk: i32| (GetKeyState(vk) as u16 & 0x8000) != 0;
+        let mut mods = Modifiers::NONE;
+        if down(VK_CONTROL.0 as i32) {
+            mods |= Modifiers::CONTROL;
+        }
+        if down(VK_MENU.0 as i32) {
+            mods |= Modifiers::ALT;
+        }
+        if down(VK_SHIFT.0 as i32) {
+            mods |= Modifiers::SHIFT;
+        }
+        if down(VK_LWIN.0 as i32) || down(VK_RWIN.0 as i32) {
+            mods |= Modifiers::WIN;
+        }
+        mods
+    }
 }
 
 /// 全角模式下这个键该出哪个字符。`None` 表示这个键不受全角影响。

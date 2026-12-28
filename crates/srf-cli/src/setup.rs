@@ -712,6 +712,7 @@ fn remove_user_data(
         "words.txt",
         "learning.txt",
         "stats.tsv",
+        "stats.json",
         "phrases.txt",
         "date_plugins.toml",
         "rime-ice.txt",

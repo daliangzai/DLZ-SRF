@@ -809,12 +809,36 @@ fn roundtrip(kind: Kind, seed: bool) {
     let b_stats = read(&b_user.join("stats.tsv"));
     assert!(b_stats.contains("2026-12-14\t150\t15\t1500"), "{b_stats}");
     assert!(b_stats.contains("2026-12-15\t30\t3\t300"), "{b_stats}");
+    let b_usage = srf_stats::Usage::parse(&read(&b_user.join("stats.json"))).unwrap();
+    assert_eq!(b_usage.total_on("2026-12-14"), 150);
+    assert_eq!(b_usage.total_on("2026-12-15"), 30);
+    assert!(b_usage.has_device("pc-7") && b_usage.has_device("pc-9"));
     assert!(read(&b_user.join("learning.txt")).contains("w\t你好\t25"));
 
     // 设备 A 再同步拿到 B 的变化。
     let r3 = srf_sync::sync(&a_cfg_path, &a_user, &a_cfg).unwrap();
     assert!(r3.pulled.contains(&"user/words.txt".to_string()));
     assert!(read(&a_user.join("words.txt")).contains("远端词\tyuan duan ci\t40"));
+    let a_usage = srf_stats::Usage::parse(&read(&a_user.join("stats.json"))).unwrap();
+    assert_eq!(
+        a_usage
+            .days()
+            .find(|(d, _)| *d == "2026-12-14")
+            .unwrap()
+            .1
+            .get("pc-7"),
+        Some(&100)
+    );
+    assert_eq!(
+        a_usage
+            .days()
+            .find(|(d, _)| *d == "2026-12-14")
+            .unwrap()
+            .1
+            .get("pc-9"),
+        Some(&50)
+    );
+    assert_eq!(a_usage.total_on("2026-12-15"), 30);
 
     // A 删除自建词库文件，B 同步后跟着删。
     std::fs::remove_file(a_user.join("dicts/custom/dict.txt")).unwrap();

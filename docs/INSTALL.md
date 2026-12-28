@@ -26,7 +26,7 @@ DLZ-SRF 是一个自用的 Windows TSF 中文输入法：`srf_tip.dll` 作为 TS
 | `icon.ico` | 快捷方式用的图标 |
 | `config.toml` | 配置文件 |
 | `data\` | 主词库 `lexicon.txt`（约 25 MB）与语言模型 `grammar.gram`（约 39 MB） |
-| `user\` | 用户词库：`words.txt`、`learning.txt`、`stats.tsv`、自定义短语、导入词库（建议纳入备份） |
+| `user\` | 用户词库：`words.txt`、`learning.txt`、`stats.tsv`、`stats.json`、自定义短语、导入词库（建议纳入备份） |
 | `logs\` | `setup.log`、`tip.log` 等运行日志 |
 
 安装到别的目录时，安装程序会在固定位置 `%LOCALAPPDATA%\DLZ-SRF\paths.toml` 记录安装根，所有进程（引擎、TIP、设置窗）都靠它找到安装位置。重复安装或升级会保留已有的配置和用户词库；换目录时安装程序会把旧用户数据复制过去。

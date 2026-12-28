@@ -506,6 +506,22 @@ fn full_roundtrip_against_mock_github() {
     let b_stats = read(&b_user.join("stats.tsv"));
     assert!(b_stats.contains("2026-12-14\t150\t15\t1500"), "{b_stats}");
     assert!(b_stats.contains("2026-12-15\t30\t3\t300"), "{b_stats}");
+    // 旧版 stats.tsv 已迁移成按设备统计的 stats.json 并随同步推上去
+    let b_usage = srf_stats::Usage::parse(&read(&b_user.join("stats.json"))).unwrap();
+    assert_eq!(
+        b_usage.total_on("2026-12-14"),
+        150,
+        "两台设备各记各的：pc-7=100 + pc-9=50"
+    );
+    assert_eq!(b_usage.total_on("2026-12-15"), 30);
+    assert!(b_usage.has_device("pc-7") && b_usage.has_device("pc-9"));
+    {
+        let st = state.lock().unwrap();
+        let head = st.head("main").unwrap().clone();
+        let (tree_sha, _) = st.commits.get(&head).unwrap().clone();
+        let tree = st.trees.get(&tree_sha).unwrap();
+        assert!(tree.contains_key("user/stats.json"), "远端应有按设备统计");
+    }
     assert!(read(&b_user.join("learning.txt")).contains("w\t你好\t25"));
 
     // 设备 A 再同步：拿到 B 新增的词、统计与配置。
@@ -515,6 +531,27 @@ fn full_roundtrip_against_mock_github() {
     assert!(a_words.contains("你好\tni hao\t120"), "{a_words}");
     assert!(a_words.contains("远端词\tyuan duan ci\t40"), "{a_words}");
     assert!(read(&a_user.join("stats.tsv")).contains("2026-12-15\t30\t3\t300"));
+    // A 拉回 B 的统计：同设备没有翻倍，B 的记录也进了 A 的 stats.json
+    let a_usage = srf_stats::Usage::parse(&read(&a_user.join("stats.json"))).unwrap();
+    assert_eq!(
+        a_usage
+            .days()
+            .find(|(d, _)| *d == "2026-12-14")
+            .unwrap()
+            .1
+            .get("pc-7"),
+        Some(&100)
+    );
+    assert_eq!(
+        a_usage
+            .days()
+            .find(|(d, _)| *d == "2026-12-14")
+            .unwrap()
+            .1
+            .get("pc-9"),
+        Some(&50)
+    );
+    assert_eq!(a_usage.total_on("2026-12-15"), 30);
     let a_cfg_toml: toml::Table = toml::from_str(&read(&a_cfg_path)).unwrap();
     assert_eq!(
         a_cfg_toml["dict"]["user_dir"].as_str(),

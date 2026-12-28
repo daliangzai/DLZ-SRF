@@ -329,13 +329,30 @@ pub struct Hotkey {
 }
 
 impl Hotkey {
+    /// 空绑定：配置里写成空串，界面上就是「未设置」，内置键位遇到它直接停用。
+    pub const fn disabled() -> Self {
+        Self {
+            modifiers: Modifiers::NONE,
+            key: Vk(0),
+        }
+    }
+
+    pub const fn is_disabled(&self) -> bool {
+        self.key.0 == 0
+    }
+
     /// 只用于**全局**热键。全局裸键会吞掉普通打字，所以字母数字必须有修饰键。
     ///
     /// 输入法内部的按键（翻页 `-`/`=`、选词 `1`–`9`）走另一条路径，不经过这个检查——
     /// 它们只在 composition 激活时生效，不存在"吞打字"的问题。
     pub fn is_plausible_global(&self) -> bool {
         let is_function_key = (0x70..=0x87).contains(&self.key.0);
-        self.modifiers.bits() != 0 || is_function_key
+        !self.is_disabled() && (self.modifiers.bits() != 0 || is_function_key)
+    }
+
+    /// 当前按下的修饰键与虚拟键是否正好匹配这个绑定。空绑定永不匹配。
+    pub fn matches(&self, modifiers: Modifiers, key: u16) -> bool {
+        !self.is_disabled() && self.key.0 == key && self.modifiers == modifiers
     }
 }
 
@@ -343,6 +360,17 @@ impl FromStr for Hotkey {
     type Err = String;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let trimmed = s.trim();
+        // 空串表示停用；单独一个 "Shift" 是「Shift 单击」键位，不是修饰键前缀。
+        if trimmed.is_empty() {
+            return Ok(Self::disabled());
+        }
+        if trimmed.eq_ignore_ascii_case("shift") {
+            return Ok(Self {
+                modifiers: Modifiers::NONE,
+                key: Vk(0x10),
+            });
+        }
         let mut modifiers = Modifiers::NONE;
         let mut key = None;
         for raw in s.split('+') {
@@ -418,6 +446,9 @@ fn parse_key(part: &str) -> Result<Vk, String> {
 
 impl fmt::Display for Hotkey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.is_disabled() {
+            return Ok(());
+        }
         let mut parts = Vec::new();
         if self.modifiers.contains(Modifiers::CONTROL) {
             parts.push("Ctrl".to_string());
@@ -432,6 +463,7 @@ impl fmt::Display for Hotkey {
             parts.push("Win".to_string());
         }
         let name = match self.key.0 {
+            0x10 => "Shift".to_string(),
             0x20 => "Space".to_string(),
             0x0D => "Enter".to_string(),
             0x09 => "Tab".to_string(),
@@ -547,6 +579,20 @@ mod tests {
 
         assert!("Ctrl+Nope".parse::<Hotkey>().is_err());
         assert!("Ctrl+Alt+A+B".parse::<Hotkey>().is_err(), "多个主键应报错");
+
+        // 空串 = 停用；序列化回去还是空串，配置文件里不会留半截热键。
+        let off: Hotkey = "  ".parse().unwrap();
+        assert!(off.is_disabled());
+        assert_eq!(off.to_string(), "");
+        assert!(!off.is_plausible_global());
+
+        // Shift 单击是合法的主键写法，能原样往返
+        let shift: Hotkey = "Shift".parse().unwrap();
+        assert_eq!(shift.modifiers, Modifiers::NONE);
+        assert_eq!(shift.key.0, 0x10);
+        assert_eq!(shift.to_string(), "Shift");
+        assert_eq!(shift.to_string().parse::<Hotkey>().unwrap(), shift);
+        assert!(!shift.is_plausible_global(), "裸 Shift 只在内置键位里用");
     }
 
     #[test]

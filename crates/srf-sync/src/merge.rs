@@ -5,6 +5,7 @@
 //! - `words.txt`：按「词 + 音节」合并，权重冲突取大；
 //! - `learning.txt`：学习计数在 base 之上累加两边的增量，自造词/调权冲突保留本机；
 //! - `stats.tsv`：按日期累加两边新增的字数、次数与用时；
+//! - `stats.json`：按「日期 → 设备 → 字数」取每格最大值，多台设备互不覆盖；
 //! - `phrases.txt`、`date_plugins.toml`：与导入词库一样能快进就快进，两边都改了保留本机；
 //! - 其余（导入词库文件）：能快进就快进，两边都改了就保留本机。
 
@@ -721,6 +722,40 @@ pub fn merge_stats(
     Some(out.into_bytes())
 }
 
+// ------------------------------------------------------------------ user/stats.json
+
+/// 合并按设备的同步统计。同一格取最大值，反复同步不会翻倍。
+/// 远端或本机文件来自更高版本时返回错误文本，让上层直接把「需要重新安装新版本」告诉用户。
+pub fn merge_usage(
+    base: Option<&[u8]>,
+    local: Option<&[u8]>,
+    remote: Option<&[u8]>,
+) -> Result<Option<Vec<u8>>, String> {
+    let parse = |bytes: Option<&[u8]>, side: &str| -> Result<Option<srf_stats::Usage>, String> {
+        let Some(bytes) = bytes else {
+            return Ok(None);
+        };
+        let text =
+            std::str::from_utf8(bytes).map_err(|_| format!("{side}的统计文件不是 UTF-8 文本"))?;
+        srf_stats::Usage::parse(text)
+            .map(Some)
+            .map_err(|err| format!("{side}：{err}"))
+    };
+    let l = parse(local, "本机")?;
+    let r = parse(remote, "远端")?;
+    // 基线只用来判断是否真有变化；统计只增不减，取并集即可。
+    let _ = base;
+    if l.is_none() && r.is_none() {
+        return Ok(None);
+    }
+    let merged = match (l, r) {
+        (Some(a), Some(b)) => srf_stats::Usage::merge_max(&a, &b),
+        (Some(a), None) | (None, Some(a)) => a,
+        (None, None) => return Ok(None),
+    };
+    Ok(Some(merged.to_json().into_bytes()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -779,6 +814,29 @@ mod tests {
         let text = String::from_utf8(out).unwrap();
         assert!(text.contains("2026-12-14\t130\t13\t1600"), "{text}");
         assert!(text.contains("2026-12-15\t50\t5\t500"), "{text}");
+    }
+
+    #[test]
+    fn usage_json_merges_devices_by_max() {
+        let local = r#"{"2026-12-14":{"pc-a":100,"pc-b":20}}"#;
+        let remote = r#"{"2026-12-14":{"pc-a":80,"pc-c":50},"2026-12-15":{"pc-c":30}}"#;
+        let out = merge_usage(None, Some(s(local)), Some(s(remote)))
+            .unwrap()
+            .unwrap();
+        let merged = srf_stats::Usage::parse(std::str::from_utf8(&out).unwrap()).unwrap();
+        assert_eq!(merged.total_on("2026-12-14"), 100 + 20 + 50);
+        assert_eq!(merged.total_on("2026-12-15"), 30);
+        // 第一次同步（只有远端）与只有本机
+        assert!(merge_usage(None, None, None).unwrap().is_none());
+        let only_remote = merge_usage(None, None, Some(s(remote))).unwrap().unwrap();
+        assert!(srf_stats::Usage::parse(std::str::from_utf8(&only_remote).unwrap()).is_ok());
+    }
+
+    #[test]
+    fn usage_json_from_newer_version_is_rejected() {
+        let newer = r#"{"_meta":{"format":99,"version":"9.9.9"},"2026-12-14":{"pc-a":1}}"#;
+        let err = merge_usage(None, None, Some(s(newer))).unwrap_err();
+        assert!(err.contains("9.9.9") && err.contains("重新安装"), "{err}");
     }
 
     #[test]

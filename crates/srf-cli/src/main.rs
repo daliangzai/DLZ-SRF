@@ -53,7 +53,7 @@ enum Command {
     },
     /// 试打一个拼音串，打印候选
     Type {
-        /// 拼音串，可带空格分词（`ni hao`）
+        /// 拼音串，可带空格手动分词（`xi an` 等价于 `xi'an`）
         input: String,
         /// 词库文件
         #[arg(long, default_value = "data/lexicon.txt")]
@@ -984,6 +984,25 @@ fn show_stats(days: usize) -> Result<()> {
     }
     emit!("今日 {}：{}", today, row_line(&store.on(&today)));
     emit!("总计：{}", row_line(&store.total()));
+    let usage_path = srf_stats::usage_path_in(&settings.dict.user_dir);
+    match srf_stats::Usage::load(&usage_path) {
+        Ok(usage) if !usage.is_empty() => {
+            let mut per_device: std::collections::BTreeMap<String, u64> =
+                std::collections::BTreeMap::new();
+            for (_, devices) in usage.days() {
+                for (device, &n) in devices {
+                    *per_device.entry(device.clone()).or_insert(0) += n;
+                }
+            }
+            let list: Vec<String> = per_device
+                .iter()
+                .map(|(device, n)| format!("{device} {n} 字"))
+                .collect();
+            emit!("按设备（{}）：{}", usage_path.display(), list.join(" · "));
+        }
+        Ok(_) => {}
+        Err(err) => emit!("按设备统计：{err}"),
+    }
     let shown = days.max(1);
     emit!("");
     emit!("最近 {shown} 天：");
@@ -1840,8 +1859,9 @@ fn type_input(
         }
     }
 
-    // 允许用空格手动分词：`ni hao` → `nihao`
-    let normalized: String = input.chars().filter(|c| !c.is_whitespace()).collect();
+    // 空格是手动分词：转成引擎认的强制分隔符，`xi an` 只能切成 `xi'an`，
+    // 不会合成「先」；`ni hao` 仍然是「你好」。
+    let normalized = normalize_type_input(input);
 
     let started = Instant::now();
     let candidates = engine.candidates(&normalized, limit);
@@ -1879,6 +1899,33 @@ fn type_input(
     Ok(())
 }
 
+/// 把试打输入里的空白转成手打分隔符：`xi an` → `xi'an`。
+///
+/// 连续空白只算一个分隔符，首尾空白忽略；输入里已经手打了 `'`，旁边的空白
+/// 不再补第二个。没有空白时原样返回，让 `xi'an` 这类写法照旧生效。
+fn normalize_type_input(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut pending_separator = false;
+    for ch in input.chars() {
+        if ch.is_whitespace() {
+            pending_separator = true;
+            continue;
+        }
+        if ch == '\'' {
+            // 手打的单引号本身就是分隔符，旁边的空白不用再补一个
+            pending_separator = false;
+            out.push(ch);
+            continue;
+        }
+        if pending_separator && !out.is_empty() && !out.ends_with('\'') {
+            out.push('\'');
+        }
+        pending_separator = false;
+        out.push(ch);
+    }
+    out
+}
+
 /// 按配置找主词库文件：主词库目录下的 `lexicon.txt` 优先，其次安装根目录的
 /// `data/lexicon.txt`（老版本安装布局），最后开发目录的 `data/lexicon.txt`。
 fn resolve_dict_file(settings: &Settings) -> PathBuf {
@@ -1908,6 +1955,20 @@ fn find_grammar(dict: &Path) -> Option<PathBuf> {
         dir.join("grammars").join("zh-hans-t-essay-bgw.gram"),
     ];
     candidates.into_iter().find(|p| p.is_file())
+}
+
+/// 把按设备统计（`stats.json`）写回磁盘；`None` 表示文件来自更高版本或已损坏，保持原样。
+fn save_usage(usage: &Option<srf_stats::Usage>, path: &std::path::Path) -> bool {
+    let Some(usage) = usage else {
+        return false;
+    };
+    match usage.save(path) {
+        Ok(()) => true,
+        Err(err) => {
+            emit!("按设备统计保存失败：{err}");
+            false
+        }
+    }
 }
 
 /// 引擎进程：加载词库后挂在共享内存上等请求。
@@ -1959,6 +2020,24 @@ fn serve(dict_arg: Option<&Path>, idle_exit: Option<u64>, max_requests: u64) -> 
     let stats_path = srf_stats::path_in(&settings.dict.user_dir);
     let stats_on = settings.stats.enabled;
     let mut stats = srf_stats::Store::load(&stats_path);
+    // 按设备拆分的同步统计（stats.json）：旧版只有 stats.tsv 时先把历史记到本机名下；
+    // 文件来自更高版本或已损坏时保持原样，打字照常，仅用 stats.tsv 记账。
+    let usage_path = srf_stats::usage_path_in(&settings.dict.user_dir);
+    let device = srf_config::validate_device_name(&settings.sync.device)
+        .unwrap_or_else(|_| srf_config::default_device_name());
+    let mut usage = match srf_stats::Usage::load(&usage_path) {
+        Ok(mut usage) => {
+            if usage.reconcile_local(&stats, &device) {
+                let _ = usage.save(&usage_path);
+            }
+            Some(usage)
+        }
+        Err(err) => {
+            emit!("按设备统计不可用：{err}");
+            None
+        }
+    };
+    let mut usage_dirty = false;
     // 时间感知排序：开关关着就完全不读时钟，也别在每轮循环里判断
     let time_aware = settings.rank.time_aware;
 
@@ -2109,6 +2188,9 @@ fn serve(dict_arg: Option<&Path>, idle_exit: Option<u64>, max_requests: u64) -> 
                 if stats.is_dirty() {
                     let _ = stats.save(&stats_path);
                 }
+                if usage_dirty {
+                    usage_dirty = !save_usage(&usage, &usage_path);
+                }
                 last_save = Instant::now();
             }
             Some(Ok(Err(err))) => {
@@ -2119,6 +2201,9 @@ fn serve(dict_arg: Option<&Path>, idle_exit: Option<u64>, max_requests: u64) -> 
                 }
                 if stats.is_dirty() {
                     let _ = stats.save(&stats_path);
+                }
+                if usage_dirty {
+                    usage_dirty = !save_usage(&usage, &usage_path);
                 }
                 last_save = Instant::now();
             }
@@ -2143,6 +2228,9 @@ fn serve(dict_arg: Option<&Path>, idle_exit: Option<u64>, max_requests: u64) -> 
             }
             if stats.is_dirty() {
                 let _ = stats.save(&stats_path);
+            }
+            if usage_dirty {
+                usage_dirty = !save_usage(&usage, &usage_path);
             }
             let config_path = config_path.clone();
             let user_dir = user_dir.clone();
@@ -2177,12 +2265,27 @@ fn serve(dict_arg: Option<&Path>, idle_exit: Option<u64>, max_requests: u64) -> 
                             .chars()
                             .filter(|c| !c.is_whitespace())
                             .count() as u64;
-                        stats.add(&srf_stats::today(), chars, req.elapsed_ms as u64);
+                        let today = srf_stats::today();
+                        stats.add(&today, chars, req.elapsed_ms as u64);
+                        if chars > 0
+                            && let Some(usage) = usage.as_mut()
+                        {
+                            usage.add(&today, &device, chars);
+                            usage_dirty = true;
+                        }
                     }
                     channel.publish(&Response::empty(req.seq));
                     handled += 1;
-                    if sync_rx.is_none() && last_save.elapsed() >= SAVE_EVERY && stats.is_dirty() {
-                        let _ = stats.save(&stats_path);
+                    if sync_rx.is_none()
+                        && last_save.elapsed() >= SAVE_EVERY
+                        && (stats.is_dirty() || usage_dirty)
+                    {
+                        if stats.is_dirty() {
+                            let _ = stats.save(&stats_path);
+                        }
+                        if usage_dirty {
+                            usage_dirty = !save_usage(&usage, &usage_path);
+                        }
                         last_save = Instant::now();
                     }
                     continue;
@@ -2277,6 +2380,9 @@ fn serve(dict_arg: Option<&Path>, idle_exit: Option<u64>, max_requests: u64) -> 
                     if stats.is_dirty() {
                         let _ = stats.save(&stats_path);
                     }
+                    if usage_dirty {
+                        usage_dirty = !save_usage(&usage, &usage_path);
+                    }
                     last_save = Instant::now();
                 }
             }
@@ -2307,6 +2413,12 @@ fn serve(dict_arg: Option<&Path>, idle_exit: Option<u64>, max_requests: u64) -> 
             match stats.save(&stats_path) {
                 Ok(()) => emit!("输入统计已更新 → {}", stats_path.display()),
                 Err(err) => emit!("输入统计保存失败：{err}"),
+            }
+        }
+        if usage_dirty && let Some(usage) = usage.as_ref() {
+            match usage.save(&usage_path) {
+                Ok(()) => emit!("按设备统计已更新 → {}", usage_path.display()),
+                Err(err) => emit!("按设备统计保存失败：{err}"),
             }
         }
     }
@@ -2405,4 +2517,25 @@ fn fuzzy_rules() -> Vec<(String, String)> {
             Some((a.trim().to_string(), b.trim().to_string()))
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::normalize_type_input;
+
+    #[test]
+    fn spaces_in_type_input_become_forced_separators() {
+        assert_eq!(normalize_type_input("xi an"), "xi'an");
+        assert_eq!(normalize_type_input("fang an"), "fang'an");
+        assert_eq!(normalize_type_input("ni hao"), "ni'hao");
+        assert_eq!(normalize_type_input("  xi   an  "), "xi'an");
+        assert_eq!(normalize_type_input("xi\tan"), "xi'an");
+        // 已经手打了分隔符：不要把相邻空白再变成第二个
+        assert_eq!(normalize_type_input("xi 'an"), "xi'an");
+        assert_eq!(normalize_type_input("xi' an"), "xi'an");
+        assert_eq!(normalize_type_input("xi'an"), "xi'an");
+        assert_eq!(normalize_type_input("nihao'"), "nihao'");
+        assert_eq!(normalize_type_input("ni'hao"), "ni'hao");
+        assert_eq!(normalize_type_input(""), "");
+    }
 }

@@ -144,6 +144,35 @@ impl Palette {
     }
 }
 
+/// 热力图五档配色：0 = 没有记录，1..=4 由浅到深（GitHub 贡献图的绿阶）。
+pub fn heat_color(level: u8, dark: bool) -> Rgb {
+    if dark {
+        match level {
+            0 => Rgb(48, 54, 61),
+            1 => Rgb(14, 68, 41),
+            2 => Rgb(0, 109, 50),
+            3 => Rgb(38, 166, 65),
+            _ => Rgb(57, 211, 83),
+        }
+    } else {
+        match level {
+            0 => Rgb(235, 237, 240),
+            1 => Rgb(155, 233, 168),
+            2 => Rgb(64, 196, 99),
+            3 => Rgb(48, 161, 78),
+            _ => Rgb(33, 110, 57),
+        }
+    }
+}
+
+/// 仪表盘四张统计卡片的图标底色：字数、上屏次数、活跃天数、速度。
+pub const DASH_CARD_COLORS: [Rgb; 4] = [
+    Rgb(59, 130, 246),
+    Rgb(34, 197, 94),
+    Rgb(245, 158, 11),
+    Rgb(139, 92, 246),
+];
+
 /// 主题色候选。第一个是默认值（和 `Theme::light()` 的 accent 一致）。
 pub const ACCENT_SWATCHES: [(&str, Rgb); 6] = [
     ("蓝", Rgb(0, 122, 255)),

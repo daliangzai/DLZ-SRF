@@ -54,6 +54,16 @@ pub enum Id {
     CloudTimeout,
     PasteEnabled,
     PasteKey,
+    HotkeyToggleLanguage,
+    HotkeyShiftLanguage,
+    HotkeyToggleWidth,
+    HotkeyPagePrev,
+    HotkeyPageNext,
+    HotkeyDigitPick,
+    HotkeyCommitFirst,
+    HotkeyCommitRaw,
+    HotkeyCancelComposition,
+    HalfWidthDigits,
     Autostart,
     TrayIcon,
     LogLevel,
@@ -66,6 +76,7 @@ pub enum Id {
     SyncBranch,
     SyncAuto,
     SyncToken,
+    SyncDevice,
     EnableRadical,
     EnableDatePlugin,
     EnablePhrases,
@@ -73,7 +84,7 @@ pub enum Id {
 }
 
 impl Id {
-    pub const ALL: [Id; 55] = [
+    pub const ALL: [Id; 66] = [
         Id::PageSize,
         Id::IdleExit,
         Id::MixedEn,
@@ -113,6 +124,16 @@ impl Id {
         Id::CloudTimeout,
         Id::PasteEnabled,
         Id::PasteKey,
+        Id::HotkeyToggleLanguage,
+        Id::HotkeyShiftLanguage,
+        Id::HotkeyToggleWidth,
+        Id::HotkeyPagePrev,
+        Id::HotkeyPageNext,
+        Id::HotkeyDigitPick,
+        Id::HotkeyCommitFirst,
+        Id::HotkeyCommitRaw,
+        Id::HotkeyCancelComposition,
+        Id::HalfWidthDigits,
         Id::Autostart,
         Id::TrayIcon,
         Id::LogLevel,
@@ -125,6 +146,7 @@ impl Id {
         Id::SyncBranch,
         Id::SyncAuto,
         Id::SyncToken,
+        Id::SyncDevice,
         Id::EnableRadical,
         Id::EnableDatePlugin,
         Id::EnablePhrases,
@@ -412,7 +434,9 @@ pub enum Kind {
     },
     Preview,
     About,
-    Stats(Vec<(String, String)>),
+    /// 「启动与统计」页的仪表盘：区间标签页、分享按钮、四张统计卡片与年度活跃热力图。
+    /// 具体数字由绘制时从 `WindowState::runtime` 现取，标签页选中项在窗口状态里。
+    Dashboard,
 }
 
 /// 会立刻执行、不经过「保存」的动作。
@@ -489,6 +513,12 @@ pub struct Runtime {
     pub stats_today: u64,
     pub stats_total: u64,
     pub stats_speed: Option<f64>,
+    /// 本机 `stats.tsv` 明细（上屏次数、用时）。
+    pub store: srf_stats::Store,
+    /// 按设备拆分的同步统计（`stats.json`；文件缺失时由本机 `stats.tsv` 推出）。
+    pub usage: srf_stats::Usage,
+    /// `stats.json` 来自更高版本或损坏时的说明，仪表盘上直接展示。
+    pub usage_error: Option<String>,
     pub dict_size: u64,
     pub config_path: PathBuf,
     pub dict_dir: PathBuf,
@@ -514,6 +544,17 @@ impl Runtime {
         let store = srf_stats::Store::load(&stats_path);
         let today = store.on(&srf_stats::today());
         let total = store.total();
+        // 设备名与引擎、同步用同一套规则：配置里为空或非法时退回计算机名。
+        let device = srf_config::validate_device_name(&s.sync.device)
+            .unwrap_or_else(|_| srf_config::default_device_name());
+        let usage_path = srf_stats::usage_path_in(&s.dict.user_dir);
+        let (mut usage, usage_error) = match srf_stats::Usage::load(&usage_path) {
+            Ok(usage) => (usage, None),
+            Err(err) => (srf_stats::Usage::from_store(&store, &device), Some(err)),
+        };
+        // 本机 `stats.tsv` 里有、按设备统计里整天缺失的日期补到本机名下（只在内存里补，
+        // 真正落盘由引擎与同步负责），这样旧版数据在仪表盘上也能立刻看到。
+        usage.reconcile_local(&store, &device);
         // 真正的词库文件：配置的主词库目录优先，安装根目录与开发目录兜底。
         // 界面上要显示引擎实际加载的那份，不然大小和路径对不上。
         let dict_file = s.dict_file();
@@ -528,6 +569,9 @@ impl Runtime {
             stats_today: today.chars,
             stats_total: total.chars,
             stats_speed: today.speed(),
+            store,
+            usage,
+            usage_error,
             dict_size,
             dict_dir,
             sync: srf_sync::local_status(&config_path, &s.sync),
@@ -541,6 +585,75 @@ impl Runtime {
             stats_path,
         }
     }
+}
+
+// ---------------------------------------------------------------- 启动与统计仪表盘
+
+/// 仪表盘的区间标签页。
+pub const DASH_TABS: [&str; 4] = ["最近7天", "最近30天", "最近一年", "自安装以来"];
+
+/// 千分位格式：`12345` → `12,345`。
+pub fn format_count(n: u64) -> String {
+    let s = n.to_string();
+    let mut out = String::with_capacity(s.len() + s.len() / 3);
+    for (i, ch) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// 选中标签页对应的日期区间（含首尾）。「自安装以来」取最早一条记录那天。
+pub fn dash_range(rt: &Runtime, tab: usize, today: &str) -> (String, String) {
+    match tab {
+        0 => (srf_stats::add_days(today, -6), today.to_string()),
+        1 => (srf_stats::add_days(today, -29), today.to_string()),
+        2 => (srf_stats::add_days(today, -364), today.to_string()),
+        _ => {
+            let first = rt
+                .usage
+                .first_day()
+                .map(str::to_string)
+                .or_else(|| rt.store.rows().first().map(|r| r.date.clone()))
+                .filter(|d| d.as_str() <= today)
+                .unwrap_or_else(|| today.to_string());
+            (first, today.to_string())
+        }
+    }
+}
+
+/// 某一天的总字数：按设备统计优先，没有记录的日期退回本机 `stats.tsv`。
+pub fn dash_day_chars(rt: &Runtime, date: &str) -> u64 {
+    let n = rt.usage.total_on(date);
+    if n > 0 { n } else { rt.store.on(date).chars }
+}
+
+/// 当前标签页的汇总（字数按设备统计，上屏次数与用时来自本机明细）。
+pub fn dash_summary(rt: &Runtime, tab: usize, today: &str) -> srf_stats::Summary {
+    let (start, end) = dash_range(rt, tab, today);
+    srf_stats::summarize(&rt.usage, &rt.store, &start, &end)
+}
+
+/// 「分享」按钮复制到剪贴板的文字摘要。
+pub fn dash_share_text(rt: &Runtime, tab: usize, today: &str) -> String {
+    let (start, end) = dash_range(rt, tab, today);
+    let s = dash_summary(rt, tab, today);
+    let speed = s
+        .speed
+        .map(|v| format!("{v:.0} 字/分"))
+        .unwrap_or_else(|| "—".into());
+    format!(
+        "DLZ-SRF 输入统计 · {}\n{} ~ {}\n字数 {} 字 · 上屏 {} 次 · 活跃 {} 天 · 速度 {}",
+        DASH_TABS.get(tab).copied().unwrap_or(DASH_TABS[0]),
+        start,
+        end,
+        format_count(s.chars),
+        format_count(s.commits),
+        s.active_days,
+        speed
+    )
 }
 
 /// 按字段找它所在的那一行。点击时用它取控件的取值范围（分钟、步长、候选列表）。
@@ -694,6 +807,16 @@ pub fn get(s: &Settings, id: Id) -> Value {
         Id::CloudTimeout => Int(s.cloud.timeout_ms as i64),
         Id::PasteEnabled => Bool(s.hotkeys.paste_panel_enabled),
         Id::PasteKey => Hotkey(s.hotkeys.paste_panel),
+        Id::HotkeyToggleLanguage => Hotkey(s.hotkeys.toggle_language),
+        Id::HotkeyShiftLanguage => Hotkey(s.hotkeys.shift_language),
+        Id::HotkeyToggleWidth => Hotkey(s.hotkeys.toggle_width),
+        Id::HotkeyPagePrev => Hotkey(s.hotkeys.page_prev),
+        Id::HotkeyPageNext => Hotkey(s.hotkeys.page_next),
+        Id::HotkeyDigitPick => Hotkey(s.hotkeys.digit_pick),
+        Id::HotkeyCommitFirst => Hotkey(s.hotkeys.commit_first),
+        Id::HotkeyCommitRaw => Hotkey(s.hotkeys.commit_raw),
+        Id::HotkeyCancelComposition => Hotkey(s.hotkeys.cancel_composition),
+        Id::HalfWidthDigits => Bool(s.engine.half_width_digits),
 
         Id::Autostart => Bool(s.app.autostart),
         Id::TrayIcon => Bool(s.app.tray_icon),
@@ -712,6 +835,7 @@ pub fn get(s: &Settings, id: Id) -> Value {
         Id::SyncBranch => Text(s.sync.branch.clone()),
         Id::SyncAuto => Bool(s.sync.auto),
         Id::SyncToken => Text(s.sync.token.clone()),
+        Id::SyncDevice => Text(s.sync.device.clone()),
         Id::EnableRadical => Bool(s.engine.enable_radical),
         Id::EnableDatePlugin => Bool(s.engine.enable_date_plugin),
         Id::EnablePhrases => Bool(s.engine.enable_phrases),
@@ -803,6 +927,16 @@ pub fn set(s: &mut Settings, id: Id, value: Value) {
         (Id::CloudTimeout, Int(v)) => s.cloud.timeout_ms = v.clamp(50, 600) as u32,
         (Id::PasteEnabled, Bool(v)) => s.hotkeys.paste_panel_enabled = v,
         (Id::PasteKey, Hotkey(v)) => s.hotkeys.paste_panel = v,
+        (Id::HotkeyToggleLanguage, Hotkey(v)) => s.hotkeys.toggle_language = v,
+        (Id::HotkeyShiftLanguage, Hotkey(v)) => s.hotkeys.shift_language = v,
+        (Id::HotkeyToggleWidth, Hotkey(v)) => s.hotkeys.toggle_width = v,
+        (Id::HotkeyPagePrev, Hotkey(v)) => s.hotkeys.page_prev = v,
+        (Id::HotkeyPageNext, Hotkey(v)) => s.hotkeys.page_next = v,
+        (Id::HotkeyDigitPick, Hotkey(v)) => s.hotkeys.digit_pick = v,
+        (Id::HotkeyCommitFirst, Hotkey(v)) => s.hotkeys.commit_first = v,
+        (Id::HotkeyCommitRaw, Hotkey(v)) => s.hotkeys.commit_raw = v,
+        (Id::HotkeyCancelComposition, Hotkey(v)) => s.hotkeys.cancel_composition = v,
+        (Id::HalfWidthDigits, Bool(v)) => s.engine.half_width_digits = v,
 
         (Id::Autostart, Bool(v)) => s.app.autostart = v,
         (Id::TrayIcon, Bool(v)) => s.app.tray_icon = v,
@@ -829,6 +963,8 @@ pub fn set(s: &mut Settings, id: Id, value: Value) {
         (Id::SyncBranch, Text(v)) => s.sync.branch = v.trim().to_string(),
         (Id::SyncAuto, Bool(v)) => s.sync.auto = v,
         (Id::SyncToken, Text(v)) => s.sync.token = v.trim().to_string(),
+        // 设备名允许中文与空格，这里不裁剪；离开输入框/保存时再校验并迁移统计记录。
+        (Id::SyncDevice, Text(v)) => s.sync.device = v,
         (Id::EnableRadical, Bool(v)) => s.engine.enable_radical = v,
         (Id::EnableDatePlugin, Bool(v)) => s.engine.enable_date_plugin = v,
         (Id::EnablePhrases, Bool(v)) => s.engine.enable_phrases = v,
@@ -964,7 +1100,14 @@ pub fn panes_with_draft(s: &Settings, rt: &Runtime, draft: Option<&Draft>) -> Ve
                             s,
                             Id::FullWidth,
                             "默认全角",
-                            "按 Shift + Space 可临时切换半角",
+                            "按 Shift + Space 可临时切换半角（键位可在快捷键里改）",
+                            true,
+                        ),
+                        toggle(
+                            s,
+                            Id::HalfWidthDigits,
+                            "数字与符号保持半角",
+                            "全角模式下只把字母转成全角，数字和标点仍按半角输入",
                             true,
                         ),
                         toggle(
@@ -1430,7 +1573,7 @@ pub fn panes_with_draft(s: &Settings, rt: &Runtime, draft: Option<&Draft>) -> Ve
         },
         Pane {
             title: "快捷键".into(),
-            desc: "点击键位后直接按下新的组合键即可替换，Esc 取消。".into(),
+            desc: "点击键位后直接按下新按键即可替换；Backspace 清空停用，Esc 取消。".into(),
             groups: vec![
                 Group {
                     title: "全局".into(),
@@ -1446,21 +1589,81 @@ pub fn panes_with_draft(s: &Settings, rt: &Runtime, draft: Option<&Draft>) -> Ve
                 },
                 Group {
                     title: "内置键位".into(),
-                    note: "由输入法固定处理，暂不支持修改".into(),
-                    rows: vec![Row {
-                        id: None,
-                        gate: None,
-                        title: String::new(),
-                        desc: String::new(),
-                        kind: Kind::Note {
-                            text: "单击 Shift 切中英；Shift+空格 切全半角；减号 / 等号 翻页；\
-                                   数字键选词，空格上屏首候选，回车原样上屏拼音，Esc 取消组字。"
-                                .into(),
-                        },
-                        enabled: true,
-                        value: Value::None,
-                        gate_value: Value::None,
-                    }],
+                    note: "点击键位后按下新按键即可替换；Backspace 清空即停用，Esc 取消录制".into(),
+                    rows: vec![
+                        hotkey_row(
+                            s,
+                            Id::HotkeyToggleLanguage,
+                            "切换中英文（组合键）",
+                            "默认 Ctrl + Shift + 空格，与 Shift 单击并行生效",
+                            false,
+                            None,
+                        ),
+                        hotkey_row(
+                            s,
+                            Id::HotkeyShiftLanguage,
+                            "Shift 单击切换中英文",
+                            "单按一次 Shift 切换；想改用组合键时把它清空",
+                            false,
+                            None,
+                        ),
+                        hotkey_row(
+                            s,
+                            Id::HotkeyToggleWidth,
+                            "切换全角 / 半角",
+                            "默认 Shift + 空格",
+                            false,
+                            None,
+                        ),
+                        hotkey_row(
+                            s,
+                            Id::HotkeyPagePrev,
+                            "上一页候选",
+                            "组字时翻到上一页，默认减号（-）",
+                            false,
+                            None,
+                        ),
+                        hotkey_row(
+                            s,
+                            Id::HotkeyPageNext,
+                            "下一页候选",
+                            "组字时翻到下一页，默认等号（=）",
+                            false,
+                            None,
+                        ),
+                        hotkey_row(
+                            s,
+                            Id::HotkeyDigitPick,
+                            "数字键选词",
+                            "组字时按 1–9 依次选第 1–9 个候选，1 后按 0 选第 10 个；清空后数字直接上屏",
+                            false,
+                            None,
+                        ),
+                        hotkey_row(
+                            s,
+                            Id::HotkeyCommitFirst,
+                            "首选上屏",
+                            "组字时直接上屏第一个候选，默认空格",
+                            false,
+                            None,
+                        ),
+                        hotkey_row(
+                            s,
+                            Id::HotkeyCommitRaw,
+                            "原样上屏拼音",
+                            "组字时把输入的拼音原样送出，默认回车",
+                            false,
+                            None,
+                        ),
+                        hotkey_row(
+                            s,
+                            Id::HotkeyCancelComposition,
+                            "取消组字",
+                            "放弃当前组字，默认 Esc",
+                            false,
+                            None,
+                        ),
+                    ],
                 },
             ],
         },
@@ -1498,13 +1701,24 @@ pub fn panes_with_draft(s: &Settings, rt: &Runtime, draft: Option<&Draft>) -> Ve
                 },
                 Group {
                     title: "统计".into(),
-                    note: "只存本地，不上传".into(),
+                    note: "本地保存，可用自己的 git 仓库按设备合并".into(),
                     rows: vec![
                         toggle(
                             s,
                             Id::Stats,
                             "输入统计",
-                            "记录字数、选词与上屏时间，用于优化排序",
+                            "记录字数、选词与上屏时间，用于优化排序与仪表盘",
+                            true,
+                        ),
+                        row(
+                            Id::SyncDevice,
+                            "设备名称",
+                            "统计里标识这台电脑，默认取计算机名；改名会把已有记录一并迁移，不产生重复设备",
+                            Kind::Text {
+                                placeholder: "计算机名",
+                                secret: false,
+                            },
+                            s,
                             true,
                         ),
                         Row {
@@ -1512,16 +1726,7 @@ pub fn panes_with_draft(s: &Settings, rt: &Runtime, draft: Option<&Draft>) -> Ve
                             gate: None,
                             title: String::new(),
                             desc: String::new(),
-                            kind: Kind::Stats(vec![
-                                (rt.stats_today.to_string(), "今日已上屏".into()),
-                                (rt.stats_total.to_string(), "累计字数".into()),
-                                (
-                                    rt.stats_speed
-                                        .map(|v| format!("{v:.0} 字/分"))
-                                        .unwrap_or_else(|| "—".into()),
-                                    "打字速度".into(),
-                                ),
-                            ]),
+                            kind: Kind::Dashboard,
                             enabled: true,
                             value: Value::None,
                             gate_value: Value::None,
@@ -2187,6 +2392,42 @@ mod tests {
             }
             _ => panic!("项目介绍应包含可打开的 GitHub 链接"),
         }
+    }
+
+    #[test]
+    fn dashboard_helpers_format_ranges_and_share_text() {
+        assert_eq!(format_count(0), "0");
+        assert_eq!(format_count(999), "999");
+        assert_eq!(format_count(1000), "1,000");
+        assert_eq!(format_count(1234567), "1,234,567");
+
+        let mut s = Settings::default();
+        s.stats.enabled = true;
+        s.sync.device = "pc-a".into();
+        let rt = Runtime::default();
+        assert_eq!(dash_range(&rt, 0, "2026-12-29").0, "2026-12-23");
+        assert_eq!(dash_range(&rt, 1, "2026-12-29").0, "2026-11-30");
+        assert_eq!(dash_range(&rt, 2, "2026-12-29").0, "2025-12-30");
+        // 没有任何记录时「自安装以来」退化成今天
+        assert_eq!(
+            dash_range(&rt, 3, "2026-12-29"),
+            ("2026-12-29".into(), "2026-12-29".into())
+        );
+
+        let mut usage = srf_stats::Usage::default();
+        usage.add("2026-12-28", "pc-a", 1200);
+        usage.add("2026-12-29", "pc-a", 300);
+        usage.add("2026-12-29", "pc-b", 200);
+        let rt = Runtime {
+            usage,
+            ..Runtime::default()
+        };
+        assert_eq!(dash_range(&rt, 3, "2026-12-29").0, "2026-12-28");
+        assert_eq!(dash_day_chars(&rt, "2026-12-29"), 500);
+        let share = dash_share_text(&rt, 0, "2026-12-29");
+        assert!(share.contains("最近7天"), "{share}");
+        assert!(share.contains("1,700 字"), "{share}");
+        assert!(share.contains("2026-12-23 ~ 2026-12-29"), "{share}");
     }
 
     #[test]

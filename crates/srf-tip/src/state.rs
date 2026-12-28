@@ -7,7 +7,7 @@ use std::cell::RefCell;
 use std::path::PathBuf;
 use std::rc::Rc;
 
-use srf_config::Settings;
+use srf_config::{Modifiers, Settings};
 use srf_engine::session::{Key, Outcome, Session};
 use srf_engine::syllable::SyllableTable;
 use srf_ui::{CandidateWindow, CompositionWindow};
@@ -230,6 +230,7 @@ fn decide_punct(
 /// `would_eat`（`OnTestKeyDown`）和真正按键走同一份判断。两处一旦分叉，
 /// 症状就是「按键被应用先吃掉一个字符、输入法又补一个」的双标点，
 /// 或者「键被吃掉却什么都不输出」。
+#[derive(Debug, PartialEq)]
 enum Plan {
     /// 原样交给应用
     Pass,
@@ -237,12 +238,248 @@ enum Plan {
     CommitAndPass,
     /// 切全角/半角
     Width,
+    /// 切换中英文
+    ToggleLanguage,
     /// 插入全角字符
     Char(char),
     /// 中文标点：成对符号自动补全，弯引号看上下文
     Punct(keys::Punct),
     /// 交给引擎会话
     Key(Key),
+}
+
+/// 快捷键页里可改绑的内置动作（数字选词单独按候选序号解析）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BuiltinAction {
+    ToggleLanguage,
+    ToggleWidth,
+    PagePrev,
+    PageNext,
+    CommitFirst,
+    CommitRaw,
+    CancelComposition,
+}
+
+/// 单独一个 `Shift` 的绑定走 key up 结算，不参与普通组合匹配。
+fn is_shift_click_binding(hk: &srf_config::Hotkey) -> bool {
+    hk.matches(Modifiers::NONE, 0x10)
+}
+
+/// 单击 Shift 切中英是否启用（`shift_language` 或 `toggle_language` 绑成裸 Shift 都算）。
+fn shift_click_enabled_in(h: &srf_config::Hotkeys) -> bool {
+    is_shift_click_binding(&h.shift_language) || is_shift_click_binding(&h.toggle_language)
+}
+
+/// 检查这个按键是否命中用户配置的内置键位。组合键精确匹配修饰键。
+fn configured_action(
+    h: &srf_config::Hotkeys,
+    vk: u32,
+    mods: Modifiers,
+    composing: bool,
+) -> Option<BuiltinAction> {
+    let vk = u16::try_from(vk).ok()?;
+    if h.toggle_width.matches(mods, vk) {
+        return Some(BuiltinAction::ToggleWidth);
+    }
+    for hk in [&h.toggle_language, &h.shift_language] {
+        if !is_shift_click_binding(hk) && hk.matches(mods, vk) {
+            return Some(BuiltinAction::ToggleLanguage);
+        }
+    }
+    if !composing {
+        return None;
+    }
+    if h.page_prev.matches(mods, vk) {
+        return Some(BuiltinAction::PagePrev);
+    }
+    if h.page_next.matches(mods, vk) {
+        return Some(BuiltinAction::PageNext);
+    }
+    if h.commit_first.matches(mods, vk) {
+        return Some(BuiltinAction::CommitFirst);
+    }
+    if h.commit_raw.matches(mods, vk) {
+        return Some(BuiltinAction::CommitRaw);
+    }
+    if h.cancel_composition.matches(mods, vk) {
+        return Some(BuiltinAction::CancelComposition);
+    }
+    None
+}
+
+/// 数字选词：绑定的主键选第 1 个候选；主键是 `1`–`9` 时往后的数字依次选后面的候选，
+/// 默认绑定下按 `0` 仍是第 10 个候选。停用或修饰键不符时返回 `None`。
+fn digit_pick_for(h: &srf_config::Hotkeys, vk: u32, mods: Modifiers) -> Option<u8> {
+    let hk = &h.digit_pick;
+    if hk.is_disabled() || hk.modifiers != mods {
+        return None;
+    }
+    let base = hk.key.0;
+    if base == 0x31 && vk == 0x30 {
+        return Some(0);
+    }
+    let vk = u16::try_from(vk).ok()?;
+    if vk == base {
+        return Some(1);
+    }
+    if (0x31..=0x39).contains(&base) && vk > base && vk <= 0x39 {
+        return Some((vk - base + 1) as u8);
+    }
+    None
+}
+
+/// 全角模式下这个键该出的字符。条件与 `plan_key` 里完全一致。
+fn width_char_for(
+    settings: &Settings,
+    open: bool,
+    composing: bool,
+    full_width: bool,
+    vk: u32,
+    shift: bool,
+    caps: bool,
+) -> Option<char> {
+    if !full_width || !keys::is_width_key(vk) {
+        return None;
+    }
+    // 半角数字与符号：全角模式只让字母转全角，其余按键保持系统原有的半角输出。
+    if settings.engine.half_width_digits && !matches!(vk, 0x41..=0x5A) {
+        return None;
+    }
+    let letter = matches!(vk, 0x41..=0x5A);
+    let numeric = matches!(vk, 0x30..=0x39);
+    let idle = !composing;
+    // 英文状态：一切都转全角；中文状态：只有空闲时的数字和 Shift+字母
+    if open && !(idle && (numeric || (letter && shift))) {
+        return None;
+    }
+    keys::full_width_char(vk, shift, caps)
+}
+
+/// 一个按键的完整处置判断。独立成纯函数，方便用不同配置直接测。
+fn plan_key(
+    settings: &Settings,
+    open: bool,
+    composing: bool,
+    full_width: bool,
+    vk: u32,
+    mods: Modifiers,
+    caps: bool,
+) -> Plan {
+    let shift = mods.contains(Modifiers::SHIFT);
+    let h = &settings.hotkeys;
+
+    // 用户在快捷键里改绑过的内置键位优先；默认值与原固定键位完全一致。
+    if let Some(action) = configured_action(h, vk, mods, composing) {
+        return match action {
+            BuiltinAction::ToggleWidth => Plan::Width,
+            BuiltinAction::ToggleLanguage => Plan::ToggleLanguage,
+            BuiltinAction::PagePrev => Plan::Key(Key::PageUp),
+            BuiltinAction::PageNext => Plan::Key(Key::PageDown),
+            BuiltinAction::CommitFirst => Plan::Key(Key::Space),
+            BuiltinAction::CommitRaw => Plan::Key(Key::Enter),
+            BuiltinAction::CancelComposition => Plan::Key(Key::Escape),
+        };
+    }
+
+    // Ctrl / Alt / Win 组合留给应用；只有上面显式配置的内置键位例外。
+    let app_mods = Modifiers::CONTROL.bits() | Modifiers::ALT.bits() | Modifiers::WIN.bits();
+    if mods.bits() & app_mods != 0 {
+        return Plan::Pass;
+    }
+
+    // 数字选词键位：组字中命中就选词；改绑到字母上时同样优先于组字。
+    if composing && let Some(n) = digit_pick_for(h, vk, mods) {
+        return Plan::Key(Key::Digit(n));
+    }
+
+    // 组字中 `[` / `]` 是以词定字，不按标点处理
+    if composing && !shift && matches!(vk, 0xDB | 0xDD) {
+        return Plan::Key(if vk == 0xDB {
+            Key::PickFirst
+        } else {
+            Key::PickLast
+        });
+    }
+
+    // 中文标点：搜狗 `punctures.ini` 那张表。组字中按标点先上屏首选，
+    // 再插符号——打 `nihao` 再敲逗号，出的是「你好，」。
+    if open
+        && settings.engine.chinese_punct
+        && let Some(p) = keys::chinese_punct(vk, shift, composing, full_width)
+    {
+        return match p {
+            keys::Chinese::Separator => Plan::Key(Key::Char('\'')),
+            keys::Chinese::Quote { single } => Plan::Punct(keys::Punct::Quote { single }),
+            keys::Chinese::Text(text) => Plan::Punct(keys::classify(text)),
+        };
+    }
+
+    // 全角模式：英文状态的字母数字符号、中文状态空闲时的数字和 Shift+字母，
+    // 都直接出全角字符。中文状态打普通字母仍然是拼音，这是搜狗的规矩。
+    if let Some(ch) = width_char_for(settings, open, composing, full_width, vk, shift, caps) {
+        return Plan::Char(ch);
+    }
+
+    // 半角模式下，中文状态空闲时按 Shift+字母出大写英文，不开始组字
+    if !composing && shift && matches!(vk, 0x41..=0x5A) {
+        return Plan::Pass;
+    }
+
+    // 英文状态下只放行，不组字
+    if !open {
+        return Plan::Pass;
+    }
+
+    // 主键盘数字：组字时按数字选词键位上屏，没启用就上屏首选后把数字交给应用。
+    if matches!(vk, 0x30..=0x39) {
+        if !composing {
+            return Plan::Pass;
+        }
+        return match digit_pick_for(h, vk, mods) {
+            Some(n) => Plan::Key(Key::Digit(n)),
+            None => Plan::CommitAndPass,
+        };
+    }
+
+    // 空格 / 回车 / Esc 在组字里只有命中对应键位才执行动作（上面已处理）；
+    // 没命中或已停用时，空格、回车先上屏当前首选再交给应用，Esc 原样放行。
+    if matches!(vk, 0x20 | 0x0D | 0x1B) {
+        return if composing && matches!(vk, 0x20 | 0x0D) {
+            Plan::CommitAndPass
+        } else {
+            Plan::Pass
+        };
+    }
+
+    match keys::key_from_vk(vk) {
+        // 分隔符只在组字时有意义；空闲时按 `'` 就是普通的单引号，
+        // 别让它开出一段只含分隔符的组字
+        Some(Key::Char('\'')) => {
+            if composing {
+                Plan::Key(Key::Char('\''))
+            } else {
+                Plan::Pass
+            }
+        }
+        Some(key @ Key::Char(_)) => Plan::Key(key),
+        // 方向键、物理 PageUp/PageDown 等只在组字时有意义；空闲时就是普通按键
+        Some(key) => {
+            if composing {
+                Plan::Key(key)
+            } else {
+                Plan::Pass
+            }
+        }
+        None => {
+            // 组字中碰到没映射的可打印键（ISO 键盘的 0xE2 之类）：
+            // 先上屏再放行，否则那个字符会插进拼音中间
+            if composing && keys::printable_from_vk(vk) {
+                Plan::CommitAndPass
+            } else {
+                Plan::Pass
+            }
+        }
+    }
 }
 
 impl TipState {
@@ -343,7 +580,7 @@ impl TipState {
         // 按下时标记「单独按下」，中间按了别的键就作废，松开时统一结算。
         // 组字中也要记账：那时单击 Shift 会把已打出的拼音原样上屏再切英文。
         if vk == 0x10 {
-            if !keys::is_control_held() {
+            if !keys::is_control_held() && self.shift_click_enabled() {
                 self.shift_alone = true;
             }
             return false;
@@ -353,19 +590,19 @@ impl TipState {
             self.shift_alone = false;
         }
 
-        // Ctrl / Alt 组合留给应用
-        if keys::is_control_held() {
+        // 一个键怎么处置全由 `plan` 决定。这里只负责执行，`would_eat` 用的是
+        // 同一份判断，所以「吃掉但没输出」和「输出两次」都不会发生。
+        // Ctrl / Alt 组合在 `plan` 里默认放行，只有用户显式改绑的内置键位会命中。
+        let composing = self.session.is_active();
+        let plan = self.plan(vk);
+        if matches!(plan, Plan::Pass) && keys::is_control_held() {
             return false;
         }
 
         // 上一键补出的成对符号记账：这一键若不是那个闭符号，就作废。
         // 取出来在 Punct 分支里用，其余分支直接丢掉。
         let pending_pair = self.pending_pair.take();
-
-        // 一个键怎么处置全由 `plan` 决定。这里只负责执行，`would_eat` 用的是
-        // 同一份判断，所以「吃掉但没输出」和「输出两次」都不会发生。
-        let composing = self.session.is_active();
-        match self.plan(vk) {
+        match plan {
             Plan::Pass => false,
             Plan::CommitAndPass => {
                 self.commit_best(ctx);
@@ -377,8 +614,16 @@ impl TipState {
                 }
                 self.toggle_full_width();
                 crate::log::log(format!(
-                    "Shift+Space 切换 → {}",
+                    "切换全角/半角 → {}",
                     if self.full_width { "全角" } else { "半角" }
+                ));
+                true
+            }
+            Plan::ToggleLanguage => {
+                self.toggle_open();
+                crate::log::log(format!(
+                    "切换中英文 → {}",
+                    if self.open { "中文" } else { "英文" }
                 ));
                 true
             }
@@ -483,84 +728,20 @@ impl TipState {
 
     /// 判断这个键该怎么办。不能有副作用。
     fn plan(&self, vk: u32) -> Plan {
-        if keys::is_control_held() {
-            return Plan::Pass;
-        }
-        let composing = self.session.is_active();
-        let shift = keys::is_shift_held();
+        plan_key(
+            &self.settings,
+            self.open,
+            self.session.is_active(),
+            self.full_width,
+            vk,
+            keys::current_modifiers(),
+            keys::is_caps_on(),
+        )
+    }
 
-        // Shift+Space 切全角/半角：必须提前声明「我要」，否则空格先被应用吃掉
-        if vk == 0x20 && shift {
-            return Plan::Width;
-        }
-
-        // 组字中 `[` / `]` 是以词定字，不按标点处理
-        if composing && !shift && matches!(vk, 0xDB | 0xDD) {
-            return Plan::Key(if vk == 0xDB {
-                Key::PickFirst
-            } else {
-                Key::PickLast
-            });
-        }
-
-        // 中文标点：搜狗 `punctures.ini` 那张表。组字中按标点先上屏首选，
-        // 再插符号——打 `nihao` 再敲逗号，出的是「你好，」。
-        if self.open
-            && self.settings.engine.chinese_punct
-            && let Some(p) = keys::chinese_punct(vk, shift, composing, self.full_width)
-        {
-            return match p {
-                keys::Chinese::Separator => Plan::Key(Key::Char('\'')),
-                keys::Chinese::Quote { single } => Plan::Punct(keys::Punct::Quote { single }),
-                keys::Chinese::Text(text) => Plan::Punct(keys::classify(text)),
-            };
-        }
-
-        // 全角模式：英文状态的字母数字符号、中文状态空闲时的数字和 Shift+字母，
-        // 都直接出全角字符。中文状态打普通字母仍然是拼音，这是搜狗的规矩。
-        if let Some(ch) = self.width_char_for(vk) {
-            return Plan::Char(ch);
-        }
-
-        // 半角模式下，中文状态空闲时按 Shift+字母出大写英文，不开始组字
-        if !composing && shift && matches!(vk, 0x41..=0x5A) {
-            return Plan::Pass;
-        }
-
-        // 英文状态下只放行，不组字
-        if !self.open {
-            return Plan::Pass;
-        }
-
-        match keys::key_from_vk(vk) {
-            // 分隔符只在组字时有意义；空闲时按 `'` 就是普通的单引号，
-            // 别让它开出一段只含分隔符的组字
-            Some(Key::Char('\'')) => {
-                if composing {
-                    Plan::Key(Key::Char('\''))
-                } else {
-                    Plan::Pass
-                }
-            }
-            Some(key @ Key::Char(_)) => Plan::Key(key),
-            // 数字、方向键、翻页键只在组字时有意义；空闲时它们就是普通按键
-            Some(key) => {
-                if composing {
-                    Plan::Key(key)
-                } else {
-                    Plan::Pass
-                }
-            }
-            None => {
-                // 组字中碰到没映射的可打印键（ISO 键盘的 0xE2 之类）：
-                // 先上屏再放行，否则那个字符会插进拼音中间
-                if composing && keys::printable_from_vk(vk) {
-                    Plan::CommitAndPass
-                } else {
-                    Plan::Pass
-                }
-            }
-        }
+    /// 用户在快捷键设置里启用了「单击 Shift 切中英」。
+    fn shift_click_enabled(&self) -> bool {
+        shift_click_enabled_in(&self.settings.hotkeys)
     }
 
     /// 配置文件变了就重新加载。每秒最多 stat 一次：`GetFileAttributesEx`
@@ -598,23 +779,6 @@ impl TipState {
         crate::log::log("配置已更新（设置界面保存）");
     }
 
-    /// 全角模式下这个键该出的字符。条件与 `handle_vk_inner` 里完全一致，
-    /// 两处共用一份判断，否则会出现「测试时吃键、真正按下却放行」的双字。
-    fn width_char_for(&self, vk: u32) -> Option<char> {
-        if !self.full_width || !keys::is_width_key(vk) {
-            return None;
-        }
-        let letter = matches!(vk, 0x41..=0x5A);
-        let numeric = matches!(vk, 0x30..=0x39);
-        let shift = keys::is_shift_held();
-        let idle = !self.session.is_active();
-        // 英文状态：一切都转全角；中文状态：只有空闲时的数字和 Shift+字母
-        if self.open && !(idle && (numeric || (letter && shift))) {
-            return None;
-        }
-        keys::full_width_char(vk, shift, keys::is_caps_on())
-    }
-
     /// 这个键会不会被吃掉。`OnTestKeyDown` 用，不能有副作用。
     ///
     /// 与真正按键共用 [`TipState::plan`]：中文标点、全角字符、分隔符这些
@@ -633,7 +797,7 @@ impl TipState {
     /// 组字中也要放行：这时单击 Shift 要把已经打出来的拼音原样上屏再切英文，
     /// 拦掉 key down 就收不到「单独按了一下」这个信息。
     pub fn wants_key_down(&self, vk: u32) -> bool {
-        vk == 0x10 && !keys::is_control_held()
+        vk == 0x10 && !keys::is_control_held() && self.shift_click_enabled()
     }
 
     /// 这个键的松开事件要不要交给 TIP 处理。同理，Shift 的 key up 是切中英文的
@@ -656,7 +820,7 @@ impl TipState {
     pub fn handle_key_up(&mut self, vk: u32) -> bool {
         if vk == 0x10 {
             let alone = std::mem::take(&mut self.shift_alone);
-            if alone {
+            if alone && self.shift_click_enabled() {
                 self.toggle_open();
                 crate::log::log(format!(
                     "Shift 单击切换 → {}",
@@ -1378,6 +1542,7 @@ impl TipState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use srf_config::Hotkey;
 
     #[test]
     fn right_char_prefers_what_the_document_says() {
@@ -1525,6 +1690,219 @@ mod tests {
         assert_eq!(
             decide_punct(double, Some('你'), Some('”'), None),
             PunctAction::Skip { close: "”" }
+        );
+    }
+
+    fn defaults() -> Settings {
+        Settings::default()
+    }
+
+    #[test]
+    fn default_builtin_hotkeys_match_the_fixed_behaviour() {
+        let s = defaults();
+        let idle = plan_key(&s, true, false, false, 0x41, Modifiers::NONE, false);
+        assert!(matches!(idle, Plan::Key(Key::Char('a'))));
+
+        // Shift+空格 切全半角；执行前不依赖是否在组字
+        let width = plan_key(&s, true, false, false, 0x20, Modifiers::SHIFT, false);
+        assert_eq!(width, Plan::Width);
+
+        // 组字中：减号/等号翻页、空格首选上屏、回车原样上屏、Esc 取消、数字选词
+        let composing = |vk, mods| plan_key(&s, true, true, false, vk, mods, false);
+        assert_eq!(composing(0xBD, Modifiers::NONE), Plan::Key(Key::PageUp));
+        assert_eq!(composing(0xBB, Modifiers::NONE), Plan::Key(Key::PageDown));
+        assert_eq!(composing(0x20, Modifiers::NONE), Plan::Key(Key::Space));
+        assert_eq!(composing(0x0D, Modifiers::NONE), Plan::Key(Key::Enter));
+        assert_eq!(composing(0x1B, Modifiers::NONE), Plan::Key(Key::Escape));
+        assert_eq!(composing(0x31, Modifiers::NONE), Plan::Key(Key::Digit(1)));
+        assert_eq!(composing(0x39, Modifiers::NONE), Plan::Key(Key::Digit(9)));
+        assert_eq!(composing(0x30, Modifiers::NONE), Plan::Key(Key::Digit(0)));
+        // 空闲时这些键都放行给应用（英文状态，避开中文标点的减号/等号改写）
+        let idle = |vk, mods| plan_key(&s, false, false, false, vk, mods, false);
+        assert_eq!(idle(0xBD, Modifiers::NONE), Plan::Pass);
+        assert_eq!(idle(0xBB, Modifiers::NONE), Plan::Pass);
+        assert_eq!(idle(0x31, Modifiers::NONE), Plan::Pass);
+        assert_eq!(idle(0x20, Modifiers::NONE), Plan::Pass);
+        assert_eq!(idle(0x1B, Modifiers::NONE), Plan::Pass);
+    }
+
+    #[test]
+    fn disabled_hotkeys_stop_handling_their_keys() {
+        let mut s = defaults();
+        s.hotkeys.toggle_width = Hotkey::disabled();
+        s.hotkeys.page_prev = Hotkey::disabled();
+        s.hotkeys.page_next = Hotkey::disabled();
+        s.hotkeys.digit_pick = Hotkey::disabled();
+        s.hotkeys.commit_first = Hotkey::disabled();
+        s.hotkeys.commit_raw = Hotkey::disabled();
+        s.hotkeys.cancel_composition = Hotkey::disabled();
+        s.hotkeys.shift_language = Hotkey::disabled();
+
+        // 切全角停用：Shift+空格空闲时就是普通空格
+        assert_eq!(
+            plan_key(&s, true, false, false, 0x20, Modifiers::SHIFT, false),
+            Plan::Pass
+        );
+        // 翻页停用：组字中减号不再翻页，先上屏首选再把键交给应用
+        assert_eq!(
+            plan_key(&s, true, true, false, 0xBD, Modifiers::NONE, false),
+            Plan::CommitAndPass
+        );
+        // 数字选词停用：数字不再是选词键，同样先上屏首选
+        assert_eq!(
+            plan_key(&s, true, true, false, 0x31, Modifiers::NONE, false),
+            Plan::CommitAndPass
+        );
+        // 空格/回车停用：退化成「先上屏首选再交给应用」
+        assert_eq!(
+            plan_key(&s, true, true, false, 0x20, Modifiers::NONE, false),
+            Plan::CommitAndPass
+        );
+        assert_eq!(
+            plan_key(&s, true, true, false, 0x0D, Modifiers::NONE, false),
+            Plan::CommitAndPass
+        );
+        // Esc 停用：原样放行
+        assert_eq!(
+            plan_key(&s, true, true, false, 0x1B, Modifiers::NONE, false),
+            Plan::Pass
+        );
+        // Shift 单击停用：不记账、不收 key up
+        assert!(!shift_click_enabled_in(&s.hotkeys));
+    }
+
+    #[test]
+    fn hotkeys_can_be_rebound() {
+        let mut s = defaults();
+        s.hotkeys.toggle_width = "Ctrl+Alt+W".parse().unwrap();
+        s.hotkeys.page_next = "F3".parse().unwrap();
+        s.hotkeys.digit_pick = "Q".parse().unwrap();
+        s.hotkeys.commit_first = "Semicolon".parse().unwrap();
+        s.hotkeys.toggle_language = "Ctrl+Alt+L".parse().unwrap();
+
+        // 新绑定命中
+        assert_eq!(
+            plan_key(
+                &s,
+                true,
+                true,
+                false,
+                b'W' as u32,
+                Modifiers::CONTROL | Modifiers::ALT,
+                false
+            ),
+            Plan::Width
+        );
+        assert_eq!(
+            plan_key(&s, true, true, false, 0x72, Modifiers::NONE, false),
+            Plan::Key(Key::PageDown)
+        );
+        assert_eq!(
+            plan_key(&s, true, true, false, b'Q' as u32, Modifiers::NONE, false),
+            Plan::Key(Key::Digit(1))
+        );
+        // 非数字主键只承接首选，W 也不再是候选 2
+        assert_eq!(
+            plan_key(&s, true, true, false, b'W' as u32, Modifiers::NONE, false),
+            Plan::Key(Key::Char('w'))
+        );
+        assert_eq!(
+            plan_key(&s, true, true, false, 0x31, Modifiers::NONE, false),
+            Plan::CommitAndPass
+        );
+        assert_eq!(
+            plan_key(&s, true, true, false, 0xBA, Modifiers::NONE, false),
+            Plan::Key(Key::Space)
+        );
+        assert_eq!(
+            plan_key(
+                &s,
+                true,
+                false,
+                false,
+                b'L' as u32,
+                Modifiers::CONTROL | Modifiers::ALT,
+                false
+            ),
+            Plan::ToggleLanguage
+        );
+        // 旧默认键位不再生效：Shift+空格恢复成普通空格，`=` 放行给应用
+        assert_eq!(
+            plan_key(&s, true, false, false, 0x20, Modifiers::SHIFT, false),
+            Plan::Pass
+        );
+        assert_eq!(
+            plan_key(&s, true, true, false, 0xBB, Modifiers::NONE, false),
+            Plan::CommitAndPass
+        );
+        // 显式绑成 Ctrl 组合的键会从应用手里接走；没绑的 Ctrl 组合照旧放行
+        assert_eq!(
+            plan_key(
+                &s,
+                true,
+                false,
+                false,
+                b'C' as u32,
+                Modifiers::CONTROL,
+                false
+            ),
+            Plan::Pass
+        );
+    }
+
+    #[test]
+    fn bare_shift_binding_is_settled_on_key_up() {
+        let mut s = defaults();
+        assert!(shift_click_enabled_in(&s.hotkeys));
+        // 裸 Shift 不参与普通 plan 匹配（key down 由 shift_alone 记账）
+        assert_eq!(
+            plan_key(&s, true, false, false, 0x10, Modifiers::SHIFT, false),
+            Plan::Pass
+        );
+        s.hotkeys.shift_language = Hotkey::disabled();
+        s.hotkeys.toggle_language = "Ctrl+Shift+Space".parse().unwrap();
+        assert!(!shift_click_enabled_in(&s.hotkeys));
+        // 把组合键绑成裸 Shift 同样算启用单击切换
+        s.hotkeys.toggle_language = "Shift".parse().unwrap();
+        assert!(shift_click_enabled_in(&s.hotkeys));
+    }
+
+    #[test]
+    fn half_width_digits_stay_half_width_in_full_width_mode() {
+        let mut s = defaults();
+        s.engine.half_width_digits = true;
+        // 英文全角状态：字母转全角，数字放行给系统出半角
+        assert_eq!(
+            plan_key(&s, false, false, true, b'A' as u32, Modifiers::NONE, false),
+            Plan::Char('ａ')
+        );
+        assert_eq!(
+            plan_key(&s, false, false, true, 0x31, Modifiers::NONE, false),
+            Plan::Pass
+        );
+        assert_eq!(
+            plan_key(&s, false, false, true, 0x31, Modifiers::SHIFT, false),
+            Plan::Pass
+        );
+        // 中文空闲状态同理：数字不再输出全角「１」
+        assert_eq!(
+            plan_key(&s, true, false, true, 0x31, Modifiers::NONE, false),
+            Plan::Pass
+        );
+        // 中文标点不受半角数字开关影响
+        assert!(matches!(
+            plan_key(&s, true, false, true, 0xBC, Modifiers::NONE, false),
+            Plan::Punct(_)
+        ));
+        // 关掉开关后恢复全角数字
+        s.engine.half_width_digits = false;
+        assert_eq!(
+            plan_key(&s, false, false, true, 0x31, Modifiers::NONE, false),
+            Plan::Char('１')
+        );
+        assert_eq!(
+            plan_key(&s, true, false, true, 0x31, Modifiers::NONE, false),
+            Plan::Char('１')
         );
     }
 }

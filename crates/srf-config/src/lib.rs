@@ -266,6 +266,9 @@ pub struct Engine {
     pub chinese_punct: bool,
     /// 全角模式：英文状态下字母数字符号都出全角。搜狗默认半角，`Shift+Space` 切换。
     pub full_width: bool,
+    /// 全角模式下让数字与符号继续按半角输出，只有字母跟着全角。
+    /// 中文状态空闲时打数字本来就走候选选词或半角数字，这个开关主要管全角英文状态。
+    pub half_width_digits: bool,
     /// 词级语言模型（Rime octagram `.gram`）在整句打分里的话语权。
     ///
     /// 增量语义是「命中搭配比不命中好多少」，一个强搭配大约 10~14，常见搭配 3~8。
@@ -318,6 +321,7 @@ impl Default for Engine {
             enable_mixed_en: true,
             chinese_punct: true,
             full_width: false,
+            half_width_digits: false,
             grammar_weight: 1.0,
             enable_radical: true,
             enable_date_plugin: true,
@@ -487,20 +491,30 @@ pub struct Stats {
     pub enabled: bool,
 }
 
-/// 热键。
+/// 热键。所有内置键位都可以改绑；写成空串即停用对应键位。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Hotkeys {
     /// 游戏/反作弊环境的兜底输入面板。
     pub paste_panel: Hotkey,
     pub paste_panel_enabled: bool,
-    /// 中英文切换。Shift 单击是主路径，这里留给「不要 Shift 单击」的场景。
+    /// 中英文切换（组合键）。Shift 单击是主路径，这里留给「不要 Shift 单击」的场景。
     pub toggle_language: Hotkey,
+    /// Shift 单击切换中英文。默认就是单按一次 Shift。
+    pub shift_language: Hotkey,
     /// 全角/半角切换。搜狗默认 `Shift+Space`。
     pub toggle_width: Hotkey,
     /// 候选翻页。
     pub page_prev: Hotkey,
     pub page_next: Hotkey,
+    /// 数字键选词。默认 `1`，非空时主键盘 1–9 依次选第 1–9 个候选。
+    pub digit_pick: Hotkey,
+    /// 组字时首选上屏，默认空格。
+    pub commit_first: Hotkey,
+    /// 组字时原样上屏拼音，默认回车。
+    pub commit_raw: Hotkey,
+    /// 取消组字，默认 Esc。
+    pub cancel_composition: Hotkey,
 }
 
 impl Default for Hotkeys {
@@ -511,6 +525,11 @@ impl Default for Hotkeys {
             toggle_language: Hotkey {
                 modifiers: Modifiers::CONTROL | Modifiers::SHIFT,
                 key: Vk(0x20),
+            },
+            // Shift 单击切中英：搜狗用户最根深蒂固的手感
+            shift_language: Hotkey {
+                modifiers: Modifiers::NONE,
+                key: Vk(0x10),
             },
             // 搜狗用户按了十几年的组合：Shift+Space 切全角/半角
             toggle_width: Hotkey {
@@ -524,6 +543,22 @@ impl Default for Hotkeys {
             page_next: Hotkey {
                 modifiers: Modifiers::NONE,
                 key: Vk(0xBB),
+            },
+            digit_pick: Hotkey {
+                modifiers: Modifiers::NONE,
+                key: Vk(0x31),
+            },
+            commit_first: Hotkey {
+                modifiers: Modifiers::NONE,
+                key: Vk(0x20),
+            },
+            commit_raw: Hotkey {
+                modifiers: Modifiers::NONE,
+                key: Vk(0x0D),
+            },
+            cancel_composition: Hotkey {
+                modifiers: Modifiers::NONE,
+                key: Vk(0x1B),
             },
         }
     }
@@ -696,12 +731,29 @@ impl Default for Sync {
     }
 }
 
-fn default_device_name() -> String {
+/// 默认设备名：计算机名（`COMPUTERNAME`），拿不到时退回 `windows`。
+pub fn default_device_name() -> String {
     std::env::var("COMPUTERNAME")
         .or_else(|_| std::env::var("HOSTNAME"))
         .ok()
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| "windows".into())
+}
+
+/// 校验设备名：去掉首尾空白后非空、不超过 32 个字符、不含控制字符。
+/// 设备名用作统计数据的键，改它的时候还会同步重命名已有记录，避免出现重复设备。
+pub fn validate_device_name(raw: &str) -> Result<String, String> {
+    let name = raw.trim();
+    if name.is_empty() {
+        return Err("设备名不能为空".into());
+    }
+    if name.chars().count() > 32 {
+        return Err("设备名最多 32 个字符".into());
+    }
+    if name.chars().any(char::is_control) {
+        return Err("设备名不能包含换行或控制字符".into());
+    }
+    Ok(name.to_string())
 }
 
 /// 根配置。
@@ -1067,7 +1119,11 @@ impl Settings {
             self.appearance.mode = BackdropMode::Solid;
         }
         // 全局热键不能是裸键，否则会把正常打字吃掉。这里纠正比让注册失败更友好。
-        if self.hotkeys.paste_panel_enabled && !self.hotkeys.paste_panel.is_plausible_global() {
+        // 空串表示主动停用，不重置。
+        if self.hotkeys.paste_panel_enabled
+            && !self.hotkeys.paste_panel.is_disabled()
+            && !self.hotkeys.paste_panel.is_plausible_global()
+        {
             tracing::warn!(
                 hotkey = %self.hotkeys.paste_panel,
                 "粘贴面板热键缺修饰键，已重置为默认值"
@@ -1390,6 +1446,25 @@ mod tests {
         std::fs::write(&pointer, "not = [toml").unwrap();
         assert!(Settings::read_pointer(&pointer).is_none());
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn device_name_is_trimmed_and_rejects_empty_long_or_control() {
+        assert_eq!(
+            validate_device_name("  WDNMD-KING "),
+            Ok("WDNMD-KING".into())
+        );
+        assert_eq!(validate_device_name("书房电脑"), Ok("书房电脑".into()));
+        assert_eq!(validate_device_name(&"a".repeat(32)), Ok("a".repeat(32)));
+        assert_eq!(validate_device_name("   "), Err("设备名不能为空".into()));
+        assert_eq!(
+            validate_device_name(&"a".repeat(33)),
+            Err("设备名最多 32 个字符".into())
+        );
+        assert_eq!(
+            validate_device_name("电脑\n主机"),
+            Err("设备名不能包含换行或控制字符".into())
+        );
     }
 
     #[test]

@@ -18,7 +18,10 @@
 | 逐字组词：段落候选 + 拼音内光标（左右键按音节跳转）+ 音节分隔显示 | 完成 |
 | 拼音与候选分窗显示（拼音走独立小窗）| 完成（可开关）|
 | 输入统计（每日字数、上屏次数、打字速度）| 完成（`DLZ-SRF stats`，只存本地）|
-| 仓库账号同步（GitHub / Gitee / GitLab / Gitea，配置、用户词库、学习、统计、自建词库双向合并）| 完成（`DLZ-SRF sync`，令牌 DPAPI 加密）|
+| 启动与统计仪表盘（最近 7 天 / 30 天 / 一年 / 自安装以来、四张统计卡片、年度活跃热力图、分享摘要、设备改名）| 完成（设置界面「启动与统计」）|
+| 仓库账号同步（GitHub / Gitee / GitLab / Gitea，配置、用户词库、学习、统计、自建词库双向合并）| 完成（`DLZ-SRF sync`，令牌 DPAPI 加密；统计按设备写入 `stats.json`，各设备取较大值合并且不翻倍）|
+| 内置键位可自定义（Shift 单击切中英、全半角、翻页、数字选词、首选上屏、原样上屏、取消组字，清空即停用）| 完成（设置界面「快捷键」）|
+| 全角模式下数字与符号保持半角 | 完成（可开关，默认全角数字也转全角）|
 | 候选横排 / 竖排 | 完成（竖排一行一词）|
 | 时间感知排序（早上先出「早上」，深夜先出「晚安」）| 完成（可开关）|
 | 自造词（全拼选了词库外的词，下次它就成了候选）| 完成（读音要核得上才学）|
@@ -92,15 +95,16 @@ cargo run -p srf-cli --release -- type zongguo --fuzzy
 cargo run -p srf-cli --release -- type woxihuannizuodecai --grammar-weight 0   # 关掉语言模型对照
 ```
 
-看输入统计（打多少字、多快，只存本机 `user\stats.tsv`）：
+看输入统计（打多少字、多快，只存本机 `user\stats.tsv` 与按设备拆分的 `user\stats.json`）：
 
 ```powershell
 "%LOCALAPPDATA%\DLZ-SRF\bin\DLZ-SRF.exe" stats            # 今日 + 总计 + 最近 7 天
 "%LOCALAPPDATA%\DLZ-SRF\bin\DLZ-SRF.exe" stats --days 30  # 看最近 30 天
 ```
 
-统计开关在设置界面「输入统计（只在本地）」。文件原样留着；
-再打开是接着累加，不会清零。
+统计开关在设置界面「输入统计（只存本地）」。文件原样留着；
+再打开是接着累加，不会清零。设置界面「启动与统计」页展示最近 7 天 / 30 天 / 一年 /
+自安装以来的仪表盘与年度活跃热力图，设备名默认取计算机名，改名时会把已有记录迁移到新名字下。
 
 ## 目录
 
@@ -259,7 +263,7 @@ srf phrase path / srf plugin path                # 打印文件所在路径
 ### 同步到自己的 git 仓库
 
 多台机器之间同步配置、用户词库 `user\words.txt`、学习记录 `user\learning.txt`、
-输入统计 `user\stats.tsv`、自定义短语 `user\phrases.txt`、日期插件
+按设备统计 `user\stats.json`、每日明细 `user\stats.tsv`、自定义短语 `user\phrases.txt`、日期插件
 `user\date_plugins.toml` 和自建导入词库（每本不超过 8 MB 的
 `dict.txt`、`meta.toml`、`original.*`）。雾凇拼音（rime-ice）约 26 MB，不参与同步，
 新机器上点「更新」重新下载即可。同步数据存在这个仓库里，所以建议用**私有仓库**。
@@ -295,7 +299,11 @@ DLZ-SRF sync logout                                             # 只删本机�
 按首次同步处理。旧版 `config.toml` 没有 `provider` / `api_base` 字段时按 GitHub 与默认地址处理。
 勾上「启动时自动同步」后，引擎启动约 3 秒后、手上没有正在打的字时同步一次。
 同步前会先停掉正在运行的引擎并等它把学习记录与统计落盘，合并结果写出后再由下一次按键
-拉起新引擎，避免旧进程退出时把刚同步回来的 `learning.txt` / `stats.tsv` 盖回去。
+拉起新引擎，避免旧进程退出时把刚同步回来的 `learning.txt` / `stats.tsv` / `stats.json` 盖回去。
+
+`stats.json` 形如 `{"2026-12-29": {"设备名": 1234}}`，每台设备每天只增不减，同步合并时同一天同一设备
+取较大值，反复同步不会翻倍。旧版只有 `stats.tsv` 时，同步前会把它的历史记到当前设备名下完成迁移；
+如果同步仓库里的 `stats.json` 来自更高版本，同步会提示需要重新安装新版本输入法，不会覆盖或降级数据。
 
 合并按上次同步的快照做三方合并：配置逐字段合并（`dict.dir`、`dict.user_dir`、`sync.device`
 保留本机），词库按「词 + 音节」合并、权重取大，学习计数和统计按两边新增量累加，词库文件冲突

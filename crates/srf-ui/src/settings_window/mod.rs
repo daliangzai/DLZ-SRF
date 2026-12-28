@@ -224,6 +224,8 @@ pub struct WindowState {
     pub draft: Option<spec::Draft>,
     /// 上一帧用的界面字族名。改「全局字体」时据此判断要不要重建 `fonts`。
     pub ui_family: String,
+    /// 「启动与统计」仪表盘选中的区间标签页（0..4）。
+    pub dash_tab: usize,
 }
 
 /// 规则输入框的内容：改哪个字段、已经敲了什么。
@@ -425,6 +427,7 @@ pub fn show() -> Result<()> {
             text_edit: None,
             draft: None,
             ui_family,
+            dash_tab: 0,
         };
         state.recompute_dark();
         let state = Box::into_raw(Box::new(state));
@@ -896,7 +899,11 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                     if let Some(&id) = Id::ALL.get(wparam.0)
                         && matches!(
                             id,
-                            Id::SyncApiBase | Id::SyncRepo | Id::SyncBranch | Id::SyncToken
+                            Id::SyncApiBase
+                                | Id::SyncRepo
+                                | Id::SyncBranch
+                                | Id::SyncToken
+                                | Id::SyncDevice
                         )
                     {
                         st.text_edit = Some(TextField::Id(id));
@@ -1027,11 +1034,16 @@ unsafe fn on_click(hwnd: HWND, pt: POINT) {
             st.search_focus = false;
         }
         // 文本框失去焦点时不用额外保存：每次输入都已经写进 st.settings 或草稿。
+        // 设备名离开输入框就要校验并迁移统计记录，不能等到点保存才发现名字非法。
         if !matches!(
             hit,
             Some(paint::Hit::Text(_)) | Some(paint::Hit::DraftText(_))
         ) {
+            let device_edit = matches!(st.text_edit, Some(TextField::Id(Id::SyncDevice)));
             st.text_edit = None;
+            if device_edit {
+                commit_device_name(st);
+            }
         }
         // 规则输入框开着时点了别处：能解析就顺手收下，解析不了就当放弃。
         if let Some(editing) = st.chip_edit.as_ref().map(|e| e.id) {
@@ -1103,6 +1115,17 @@ unsafe fn on_click(hwnd: HWND, pt: POINT) {
                 st.text_edit = Some(TextField::Draft(field));
                 st.chip_edit = None;
                 st.search_focus = false;
+            }
+            paint::Hit::DashTab(index) => {
+                st.dash_tab = index.min(spec::DASH_TABS.len() - 1);
+            }
+            paint::Hit::DashShare => {
+                let text = spec::dash_share_text(&st.runtime, st.dash_tab, &srf_stats::today());
+                if crate::panel::copy_to_clipboard(&text) {
+                    st.toast("统计摘要已复制到剪贴板");
+                } else {
+                    st.toast("复制失败：剪贴板暂时不可用");
+                }
             }
             paint::Hit::PluginToggle(index) => toggle_plugin(st, index),
             paint::Hit::PluginEdit(index) => edit_plugin(st, index),
@@ -1288,10 +1311,15 @@ unsafe fn on_keydown(hwnd: HWND, vk: usize) {
         };
         let vk = vk as u16 & 0xFF;
 
-        // 文本框编辑：回车/Esc/失焦前只收可打印 ASCII，退格删字，Ctrl+V 粘贴。
+        // 文本框编辑：回车/Esc/失焦前只收可见字符，退格删字，Ctrl+V 粘贴。
         if let Some(field) = st.text_edit {
             match vk {
-                0x1B | 0x0D | 0x09 => st.text_edit = None,
+                0x1B | 0x0D | 0x09 => {
+                    st.text_edit = None;
+                    if field == TextField::Id(Id::SyncDevice) {
+                        commit_device_name(st);
+                    }
+                }
                 0x08 => match field {
                     TextField::Id(id) => {
                         if let Value::Text(mut t) = spec::get(&st.settings, id) {
@@ -1334,38 +1362,37 @@ unsafe fn on_keydown(hwnd: HWND, vk: usize) {
 
         // 录制热键时吞掉所有按键
         if let Some((id, global)) = st.recording {
-            if vk == 0x1B {
-                st.recording = None;
-                let _ = InvalidateRect(Some(hwnd), None, false);
-                return;
-            }
-            // 只按修饰键不算一个完整热键
-            if matches!(vk, 0x10 | 0x11 | 0x12 | 0x5B | 0x5C) {
-                return;
-            }
-            let mut modifiers = Modifiers::NONE;
+            // 当前按住的修饰键（以消息到达时的键盘状态为准）。
+            let mut held = Modifiers::NONE;
             if key_down(0x11) {
-                modifiers |= Modifiers::CONTROL;
+                held |= Modifiers::CONTROL;
             }
             if key_down(0x12) {
-                modifiers |= Modifiers::ALT;
+                held |= Modifiers::ALT;
             }
-            if key_down(0x10) {
-                modifiers |= Modifiers::SHIFT;
+            if vk != 0x10 && key_down(0x10) {
+                held |= Modifiers::SHIFT;
             }
             if key_down(0x5B) || key_down(0x5C) {
-                modifiers |= Modifiers::WIN;
+                held |= Modifiers::WIN;
             }
-            let hotkey = Hotkey {
-                modifiers,
-                key: Vk(vk),
-            };
-            if global && !hotkey.is_plausible_global() {
-                st.recording = None;
-                st.toast("全局热键需要带 Ctrl / Alt / Shift / Win");
-            } else {
-                spec::set(&mut st.settings, id, Value::Hotkey(hotkey));
-                st.recording = None;
+            match record_action(vk, global, held) {
+                RecordAction::Ignore => return,
+                RecordAction::Cancel => {
+                    st.recording = None;
+                }
+                RecordAction::Disable => {
+                    spec::set(&mut st.settings, id, Value::Hotkey(Hotkey::disabled()));
+                    st.recording = None;
+                }
+                RecordAction::Set(hotkey) => {
+                    spec::set(&mut st.settings, id, Value::Hotkey(hotkey));
+                    st.recording = None;
+                }
+                RecordAction::Rejected => {
+                    st.recording = None;
+                    st.toast("全局热键需要带 Ctrl / Alt / Shift / Win");
+                }
             }
             let _ = InvalidateRect(Some(hwnd), None, false);
             return;
@@ -1471,24 +1498,79 @@ fn key_down(vk: i32) -> bool {
     unsafe { (GetKeyState(vk) as u16 & 0x8000) != 0 }
 }
 
-/// 单行文本框的长度上限：令牌比仓库名/分支名长。
+/// 录制热键时按下一个键的结果。
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum RecordAction {
+    /// 只按了修饰键（或带修饰键的 Shift），继续等主键。
+    Ignore,
+    /// Esc 放弃录制，保留原绑定。
+    Cancel,
+    /// Backspace 清空绑定即停用。
+    Disable,
+    Set(Hotkey),
+    /// 全局热键不接受裸字母数字等。
+    Rejected,
+}
+
+/// 把录制时按下的键换算成一条绑定：Esc 取消、Backspace 停用、单按 Shift 允许
+/// 录成「Shift 单击」（仅内置键位；全局热键不行，会吞掉正常打字）。
+fn record_action(vk: u16, global: bool, held: Modifiers) -> RecordAction {
+    match vk {
+        0x1B => RecordAction::Cancel,
+        0x08 => RecordAction::Disable,
+        0x10 => {
+            let non_shift = held.0 & (Modifiers::CONTROL.0 | Modifiers::ALT.0 | Modifiers::WIN.0);
+            if !global && non_shift == 0 {
+                RecordAction::Set(Hotkey {
+                    modifiers: Modifiers::NONE,
+                    key: Vk(0x10),
+                })
+            } else {
+                RecordAction::Ignore
+            }
+        }
+        0x11 | 0x12 | 0x5B | 0x5C => RecordAction::Ignore,
+        _ => {
+            let hotkey = Hotkey {
+                modifiers: held,
+                key: Vk(vk),
+            };
+            if global && !hotkey.is_plausible_global() {
+                RecordAction::Rejected
+            } else {
+                RecordAction::Set(hotkey)
+            }
+        }
+    }
+}
+
+/// 单行文本框的长度上限：令牌比仓库名/分支名长；设备名与校验规则一致取 32。
 fn text_limit(id: Id) -> usize {
     match id {
         Id::SyncToken => 300,
         Id::SyncApiBase => 200,
+        Id::SyncDevice => 32,
         _ => 120,
     }
 }
 
-/// 往文本框末尾追加字符：只收可见 ASCII（仓库名、分支名、令牌都只用 ASCII）。
+/// 往文本框末尾追加字符：仓库名、分支名、令牌只收可见 ASCII；
+/// 设备名允许中文、空格等键盘能敲出来的字符（上限 32 由 `text_limit` 控制）。
 fn append_text(st: &mut WindowState, id: Id, s: &str) {
     let Value::Text(mut cur) = spec::get(&st.settings, id) else {
         return;
     };
     for ch in s.chars() {
-        if ch.is_ascii_graphic() && cur.chars().count() < text_limit(id) {
-            cur.push(ch);
+        if ch < ' ' || ch == '\x7f' {
+            continue;
         }
+        if id != Id::SyncDevice && !ch.is_ascii_graphic() {
+            continue;
+        }
+        if cur.chars().count() >= text_limit(id) {
+            break;
+        }
+        cur.push(ch);
     }
     spec::set(&mut st.settings, id, Value::Text(cur));
 }
@@ -1814,6 +1896,56 @@ fn save_draft(st: &mut WindowState) {
 
 /// 把输入框里新填的令牌加密存到本机，然后清空内存字段。
 /// 返回 `Err` 时还没有改动配置，调用方直接提示并中止。
+/// 提交「设备名称」编辑：校验新名字，把 `stats.json` 里旧设备名下的记录迁到新名下
+/// （每天取较大值合并，不产生重复设备），再把配置里的名字规范成校验后的结果。
+/// 校验失败或统计文件来自更高版本时退回已保存的名字并说明原因。
+fn commit_device_name(st: &mut WindowState) -> bool {
+    let raw = st.settings.sync.device.clone();
+    let saved = st.saved.sync.device.clone();
+    if raw == saved {
+        return false;
+    }
+    let old = srf_config::validate_device_name(&saved)
+        .unwrap_or_else(|_| srf_config::default_device_name());
+    let new = match srf_config::validate_device_name(&raw) {
+        Ok(name) => name,
+        Err(err) => {
+            st.settings.sync.device = saved;
+            st.toast(err);
+            return false;
+        }
+    };
+    if new == old {
+        st.settings.sync.device = new;
+        return true;
+    }
+    let usage_path = srf_stats::usage_path_in(&st.runtime.user_dir);
+    let stats_path = srf_stats::path_in(&st.runtime.user_dir);
+    let store = srf_stats::Store::load(&stats_path);
+    let mut usage = match srf_stats::Usage::load(&usage_path) {
+        Ok(usage) if usage.is_empty() && !store.is_empty() && !usage_path.exists() => {
+            // 旧版只有 stats.tsv：先按旧设备名建出记录，再一起迁到新名字
+            srf_stats::Usage::from_store(&store, &old)
+        }
+        Ok(usage) => usage,
+        Err(err) => {
+            // 更高版本或损坏的统计文件保持原样，不拿旧数据覆盖
+            st.settings.sync.device = saved;
+            st.toast(err);
+            return false;
+        }
+    };
+    let renamed = usage.rename_device(&old, &new);
+    if renamed && let Err(err) = usage.save(&usage_path) {
+        st.settings.sync.device = saved;
+        st.toast(format!("迁移统计设备名失败：{err}"));
+        return false;
+    }
+    st.settings.sync.device = new;
+    refresh_runtime(st);
+    true
+}
+
 fn consume_pending_token(st: &mut WindowState) -> std::result::Result<(), String> {
     let pending = st.settings.sync.token.trim().to_string();
     if pending.is_empty() {
@@ -1832,6 +1964,7 @@ fn sync_now(hwnd: HWND, st: &mut WindowState) {
     }
     st.text_edit = None;
     commit_chip(st, true);
+    commit_device_name(st);
     st.settings.sanitize();
     if let Err(err) = consume_pending_token(st) {
         st.toast(format!("保存访问令牌失败：{err}"));
@@ -2360,10 +2493,11 @@ fn pick_folder(hwnd: HWND, title: &str) -> Option<PathBuf> {
 }
 
 /// 目录里的用户数据文件（自造词、学习记录、统计）。
-const USER_DATA_FILES: [&str; 5] = [
+const USER_DATA_FILES: [&str; 6] = [
     "words.txt",
     "learning.txt",
     "stats.tsv",
+    "stats.json",
     "phrases.txt",
     "date_plugins.toml",
 ];
@@ -2640,6 +2774,7 @@ fn save(hwnd: HWND, st: &mut WindowState) {
     // 规则输入框里可能还留着没按回车的规则，保存前先收下。
     commit_chip(st, true);
     st.text_edit = None;
+    commit_device_name(st);
     st.settings.sanitize();
     if let Err(err) = consume_pending_token(st) {
         st.toast(format!("保存访问令牌失败：{err}"));
@@ -2834,6 +2969,56 @@ mod tests {
                 key: Vk(b'F' as u16)
             }
             .is_plausible_global()
+        );
+    }
+
+    #[test]
+    fn hotkey_recording_allows_bare_shift_clears_and_rejects() {
+        // Backspace 清空即停用；Esc 取消录制
+        assert_eq!(
+            record_action(0x08, false, Modifiers::NONE),
+            RecordAction::Disable
+        );
+        assert_eq!(
+            record_action(0x1B, false, Modifiers::NONE),
+            RecordAction::Cancel
+        );
+        // 单按 Shift 只有内置键位能录成「Shift 单击」
+        assert_eq!(
+            record_action(0x10, false, Modifiers::SHIFT),
+            RecordAction::Set(Hotkey {
+                modifiers: Modifiers::NONE,
+                key: Vk(0x10),
+            })
+        );
+        assert_eq!(
+            record_action(0x10, true, Modifiers::SHIFT),
+            RecordAction::Ignore
+        );
+        // 带 Ctrl 的 Shift 只是修饰键组合，继续等主键
+        assert_eq!(
+            record_action(0x10, false, Modifiers::CONTROL | Modifiers::SHIFT),
+            RecordAction::Ignore
+        );
+        // 普通键带上当前按住的修饰键
+        assert_eq!(
+            record_action(0x20, false, Modifiers::SHIFT),
+            RecordAction::Set(Hotkey {
+                modifiers: Modifiers::SHIFT,
+                key: Vk(0x20),
+            })
+        );
+        // 全局热键不接受裸键，带修饰键可以
+        assert_eq!(
+            record_action(b'J' as u16, true, Modifiers::NONE),
+            RecordAction::Rejected
+        );
+        assert_eq!(
+            record_action(b'J' as u16, true, Modifiers::CONTROL),
+            RecordAction::Set(Hotkey {
+                modifiers: Modifiers::CONTROL,
+                key: Vk(b'J' as u16),
+            })
         );
     }
 

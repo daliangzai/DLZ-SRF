@@ -21,7 +21,7 @@ use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
 
 use super::WindowState;
 use super::spec::{self, Action, DraftField, Id, Kind, Row, Value};
-use super::theme::{ACCENT_SWATCHES, Fonts, Palette, Rgb};
+use super::theme::{self, ACCENT_SWATCHES, Fonts, Palette, Rgb};
 
 /// 标题栏高度（逻辑像素）。
 pub const TITLE_H: f32 = 46.0;
@@ -90,6 +90,9 @@ pub enum Hit {
     PhraseRemove(usize),
     /// 草稿编辑器里的单行文本框。
     DraftText(DraftField),
+    /// 「启动与统计」仪表盘：区间标签页与分享按钮。
+    DashTab(usize),
+    DashShare,
     Action(Action),
     Save,
     Cancel,
@@ -1307,9 +1310,19 @@ fn measure_row(
         Kind::About => {
             height = p(104.0);
         }
-        Kind::Stats(items) => {
-            height = p(92.0);
-            let _ = items;
+        Kind::Dashboard => {
+            let rect = RECT {
+                left: card_left,
+                top,
+                right: card_left + card_w,
+                bottom: top + p(1.0),
+            };
+            let g = dash_geom(st, hdc, fonts, rect);
+            for (i, r) in g.tabs.iter().enumerate() {
+                put!(Hit::DashTab(i), *r);
+            }
+            put!(Hit::DashShare, g.share);
+            height = g.height;
         }
     }
 
@@ -2481,13 +2494,18 @@ unsafe fn draw_control(pt: &Painter, st: &WindowState, row: &RowBox) {
                 );
             }
             let text = if recording {
-                "按下组合键…".to_string()
+                "按下新按键…".to_string()
             } else {
-                hotkey_text(&row.row)
+                let cur = hotkey_text(&row.row);
+                if cur.is_empty() {
+                    "未设置（已停用）".to_string()
+                } else {
+                    cur
+                }
             };
             let color = if recording {
                 pal.accent
-            } else if disabled {
+            } else if disabled || (!recording && hotkey_text(&row.row).is_empty()) {
                 pal.txt3
             } else {
                 pal.txt1
@@ -2580,29 +2598,8 @@ unsafe fn draw_control(pt: &Painter, st: &WindowState, row: &RowBox) {
                 }
             }
         },
-        Kind::Stats(items) => unsafe {
-            let enabled = st.settings.stats.enabled;
-            for (i, (number, label)) in items.iter().enumerate() {
-                let x = row.rect.left + pt.p(ROW_PAD) + i as i32 * pt.p(158.0);
-                if i > 0 {
-                    pt.line(
-                        x - pt.p(24.0),
-                        row.rect.top + pt.p(20.0),
-                        x - pt.p(24.0),
-                        row.rect.bottom - pt.p(20.0),
-                        pal.line,
-                        1,
-                    );
-                }
-                pt.text(
-                    number,
-                    x,
-                    row.rect.top + pt.p(18.0),
-                    pt.f.num,
-                    if enabled { pal.txt1 } else { pal.txt3 },
-                );
-                pt.text(label, x, row.rect.top + pt.p(52.0), pt.f.small, pal.txt3);
-            }
+        Kind::Dashboard => unsafe {
+            draw_dashboard(pt, st, row);
         },
         Kind::Button { label, .. } => unsafe {
             let rect = row.ctl;
@@ -2838,6 +2835,378 @@ unsafe fn draw_control(pt: &Painter, st: &WindowState, row: &RowBox) {
                 pal.txt2,
             );
         },
+    }
+}
+
+/// 仪表盘几何：标签页、分享按钮、四张卡片、热力图网格与图例。
+/// 度量与绘制共用同一份数字，点在哪和画在哪始终一致。
+struct DashGeom {
+    tabs: Vec<RECT>,
+    share: RECT,
+    /// `stats.json` 读不出来（更高版本或损坏）时的提示行。
+    error: Option<RECT>,
+    cards: Vec<RECT>,
+    title: RECT,
+    months_top: i32,
+    grid: RECT,
+    cell: i32,
+    step: i32,
+    legend: Vec<RECT>,
+    height: i32,
+}
+
+/// 热力图一年有多少列（53 周）。
+const HEAT_COLS: i32 = 53;
+const HEAT_ROWS: i32 = 7;
+
+fn dash_geom(st: &WindowState, hdc: HDC, fonts: &Fonts, rect: RECT) -> DashGeom {
+    let p = |v: f32| px(v, st.scale);
+    let inner_l = rect.left + p(ROW_PAD);
+    let inner_r = rect.right - p(ROW_PAD);
+    let inner_w = (inner_r - inner_l).max(p(200.0));
+    let top = rect.top + p(16.0);
+
+    let tab_h = p(30.0);
+    let mut x = inner_l;
+    let mut tabs = Vec::new();
+    for label in spec::DASH_TABS {
+        let w = measure(hdc, label, fonts.button) + p(26.0);
+        tabs.push(RECT {
+            left: x,
+            top,
+            right: x + w,
+            bottom: top + tab_h,
+        });
+        x += w + p(4.0);
+    }
+    let share_w = measure(hdc, "分享", fonts.button) + p(28.0);
+    let share = RECT {
+        left: inner_r - share_w,
+        top,
+        right: inner_r,
+        bottom: top + tab_h,
+    };
+
+    let mut y = top + tab_h;
+    let error = if st.runtime.usage_error.is_some() {
+        y += p(8.0);
+        let r = RECT {
+            left: inner_l,
+            top: y,
+            right: inner_r,
+            bottom: y + p(20.0),
+        };
+        y += p(20.0);
+        Some(r)
+    } else {
+        None
+    };
+    y += p(14.0);
+
+    let card_gap = p(12.0);
+    let cw = (inner_w - card_gap * 3) / 4;
+    let ch = p(86.0);
+    let cards: Vec<RECT> = (0..4)
+        .map(|i| {
+            let left = inner_l + i * (cw + card_gap);
+            RECT {
+                left,
+                top: y,
+                right: left + cw,
+                bottom: y + ch,
+            }
+        })
+        .collect();
+    y += ch + p(18.0);
+
+    let title = RECT {
+        left: inner_l,
+        top: y,
+        right: inner_r,
+        bottom: y + p(22.0),
+    };
+    y += p(22.0) + p(2.0);
+
+    let label_h = p(18.0);
+    let months_top = y;
+    y += label_h;
+
+    let grid_l = inner_l + p(26.0);
+    let gap = p(3.0);
+    let avail = inner_r - grid_l - gap * (HEAT_COLS - 1);
+    let cell = (avail / HEAT_COLS).max(p(4.0));
+    let step = cell + gap;
+    let grid = RECT {
+        left: grid_l,
+        top: y,
+        right: grid_l + HEAT_COLS * step - gap,
+        bottom: y + HEAT_ROWS * step - gap,
+    };
+    y = grid.bottom + p(12.0);
+
+    let leg_cell = cell.min(p(12.0));
+    let leg_gap = p(3.0);
+    let mut lx = inner_r - (5 * (leg_cell + leg_gap) - leg_gap);
+    let mut legend = Vec::new();
+    for _ in 0..5 {
+        legend.push(RECT {
+            left: lx,
+            top: y,
+            right: lx + leg_cell,
+            bottom: y + leg_cell,
+        });
+        lx += leg_cell + leg_gap;
+    }
+    let height = y + leg_cell + p(16.0) - rect.top;
+
+    DashGeom {
+        tabs,
+        share,
+        error,
+        cards,
+        title,
+        months_top,
+        grid,
+        cell,
+        step,
+        legend,
+        height,
+    }
+}
+
+unsafe fn draw_dashboard(pt: &Painter, st: &WindowState, row: &RowBox) {
+    let pal = pt.pal;
+    let g = dash_geom(st, pt.hdc, pt.f, row.rect);
+    let today = srf_stats::today();
+    let tab = st.dash_tab.min(spec::DASH_TABS.len() - 1);
+    unsafe {
+        // ---- 区间标签页：一条浅色底轨，选中项浮一张小卡片 ----
+        if let (Some(first), Some(last)) = (g.tabs.first(), g.tabs.last()) {
+            let track = RECT {
+                left: first.left - pt.p(3.0),
+                top: first.top - pt.p(3.0),
+                right: last.right + pt.p(3.0),
+                bottom: first.bottom + pt.p(3.0),
+            };
+            pt.round(&track, pt.p(9.0), pal.track);
+        }
+        for (i, r) in g.tabs.iter().enumerate() {
+            if i == tab {
+                pt.panel(r, pt.p(7.0), pal.card, pal.ctl_border);
+                pt.text_in(
+                    spec::DASH_TABS[i],
+                    r,
+                    pt.f.button,
+                    pal.accent,
+                    0,
+                    Align::Center,
+                );
+            } else {
+                if st.hover == Some(Hit::DashTab(i)) {
+                    pt.round(r, pt.p(7.0), pal.hover);
+                }
+                pt.text_in(
+                    spec::DASH_TABS[i],
+                    r,
+                    pt.f.button,
+                    pal.txt2,
+                    0,
+                    Align::Center,
+                );
+            }
+        }
+
+        // ---- 分享 ----
+        let hovered = st.hover == Some(Hit::DashShare);
+        pt.panel(
+            &g.share,
+            pt.p(7.0),
+            if hovered { pal.hover } else { pal.ctl },
+            pal.ctl_border,
+        );
+        pt.text_in("分享", &g.share, pt.f.button, pal.txt1, 0, Align::Center);
+
+        // ---- 更高版本统计文件的提示 ----
+        if let Some(r) = g.error
+            && let Some(err) = st.runtime.usage_error.as_deref()
+        {
+            let text = truncate(pt, err, pt.f.desc, r.right - r.left);
+            pt.text_in(&text, &r, pt.f.desc, pal.danger, 0, Align::Left);
+        }
+
+        // ---- 四张统计卡片 ----
+        let s = spec::dash_summary(&st.runtime, tab, &today);
+        let speed = s
+            .speed
+            .map(|v| format!("{v:.0} 字/分"))
+            .unwrap_or_else(|| "—".into());
+        let cards: [(&str, String, &str); 4] = [
+            ("字", spec::format_count(s.chars), "上屏字数"),
+            ("次", spec::format_count(s.commits), "上屏次数"),
+            ("天", spec::format_count(s.active_days as u64), "活跃天数"),
+            ("速", speed, "平均速度"),
+        ];
+        for (i, c) in g.cards.iter().enumerate() {
+            let (glyph, value, label) = &cards[i];
+            pt.panel(c, pt.p(10.0), pal.ctl, pal.ctl_border);
+            let chip = pt.p(38.0);
+            let chip_rect = RECT {
+                left: c.left + pt.p(14.0),
+                top: c.top + (c.bottom - c.top - chip) / 2,
+                right: c.left + pt.p(14.0) + chip,
+                bottom: c.top + (c.bottom - c.top - chip) / 2 + chip,
+            };
+            pt.round(&chip_rect, pt.p(10.0), theme::DASH_CARD_COLORS[i]);
+            pt.text_in(
+                glyph,
+                &chip_rect,
+                pt.f.h2,
+                Rgb(255, 255, 255),
+                0,
+                Align::Center,
+            );
+            let tx = chip_rect.right + pt.p(12.0);
+            let right = c.right - pt.p(8.0);
+            let vh = pt.line_height(pt.f.num);
+            let lh = pt.line_height(pt.f.small);
+            let total = vh + pt.p(2.0) + lh;
+            let vy = c.top + (c.bottom - c.top - total) / 2;
+            let value_rect = RECT {
+                left: tx,
+                top: vy,
+                right,
+                bottom: vy + vh,
+            };
+            pt.text_in(value, &value_rect, pt.f.num, pal.txt1, 0, Align::Left);
+            let label_rect = RECT {
+                left: tx,
+                top: vy + vh + pt.p(2.0),
+                right,
+                bottom: vy + vh + pt.p(2.0) + lh,
+            };
+            pt.text_in(label, &label_rect, pt.f.small, pal.txt3, 0, Align::Left);
+        }
+
+        // ---- 年度活跃热力图（最近 371 天，按周分列，周一在上） ----
+        let end_day = srf_stats::parse_date(&today).unwrap_or(0);
+        let start_day = end_day - 364;
+        let wd = srf_stats::weekday_mon0(&srf_stats::format_date(start_day)).unwrap_or(0) as i64;
+        let grid_start = start_day - wd;
+
+        // 标题与区间
+        let t_rect = g.title;
+        pt.text_in(
+            "年度活跃热力图",
+            &RECT {
+                bottom: t_rect.top + pt.p(22.0),
+                ..t_rect
+            },
+            pt.f.h2,
+            pal.txt1,
+            0,
+            Align::Left,
+        );
+        let range = format!(
+            "{} ~ {}",
+            srf_stats::format_date(start_day),
+            srf_stats::format_date(end_day)
+        );
+        let rw = pt.text_width(&range, pt.f.small);
+        pt.text(
+            &range,
+            t_rect.right - rw,
+            t_rect.top + (pt.p(22.0) - pt.line_height(pt.f.small)) / 2,
+            pt.f.small,
+            pal.txt3,
+        );
+
+        // 月份标签：某列周一进入新月份时在列顶写「N月」。
+        // 最右一列如果顶到右上角的日期区间就跳过，免得两段字压在一起。
+        let range_left = t_rect.right - rw - pt.p(12.0);
+        let mut last_month = 0u32;
+        let mut last_label_x = i32::MIN / 2;
+        for col in 0..HEAT_COLS {
+            let (_, m, _) = srf_stats::civil_from_days(grid_start + col as i64 * 7);
+            if m != last_month {
+                let label = format!("{m}月");
+                let x = g.grid.left + col * g.step;
+                let lw = pt.text_width(&label, pt.f.small);
+                if x - last_label_x >= pt.p(30.0) && x + lw <= range_left {
+                    pt.text(&label, x, g.months_top + pt.p(2.0), pt.f.small, pal.txt3);
+                    last_label_x = x;
+                }
+                last_month = m;
+            }
+        }
+
+        // 星期标签：一、三、五
+        for (row_idx, label) in [(0usize, "一"), (2, "三"), (4, "五")] {
+            let y = g.grid.top + row_idx as i32 * g.step;
+            let r = RECT {
+                left: g.grid.left - pt.p(22.0),
+                top: y,
+                right: g.grid.left - pt.p(6.0),
+                bottom: y + g.cell,
+            };
+            pt.text_in(label, &r, pt.f.small, pal.txt3, 0, Align::Right);
+        }
+
+        // 先求这一年里的单日最大值，用来分四档
+        let mut max = 0u64;
+        let mut values: Vec<(i64, u64)> = Vec::with_capacity((HEAT_COLS * HEAT_ROWS) as usize);
+        for col in 0..HEAT_COLS {
+            for row_idx in 0..HEAT_ROWS {
+                let day = grid_start + col as i64 * 7 + row_idx as i64;
+                if day < start_day || day > end_day {
+                    continue;
+                }
+                let date = srf_stats::format_date(day);
+                let v = spec::dash_day_chars(&st.runtime, &date);
+                max = max.max(v);
+                values.push((day, v));
+            }
+        }
+        for (day, v) in values {
+            let off = day - grid_start;
+            let col = (off / 7) as i32;
+            let row_idx = (off % 7) as i32;
+            let x = g.grid.left + col * g.step;
+            let y = g.grid.top + row_idx * g.step;
+            let level = if v == 0 || max == 0 {
+                0
+            } else {
+                (((v as f64 / max as f64) * 4.0).ceil() as u8).clamp(1, 4)
+            };
+            let cell = RECT {
+                left: x,
+                top: y,
+                right: x + g.cell,
+                bottom: y + g.cell,
+            };
+            pt.round(&cell, pt.p(2.0), theme::heat_color(level, st.dark));
+        }
+
+        // 图例：少 ▪▪▪▪▪ 多
+        let lh = pt.line_height(pt.f.small);
+        for (i, r) in g.legend.iter().enumerate() {
+            pt.round(r, pt.p(2.0), theme::heat_color(i as u8, st.dark));
+        }
+        if let (Some(first), Some(last)) = (g.legend.first(), g.legend.last()) {
+            let less = RECT {
+                left: first.left - pt.p(26.0),
+                top: first.top - pt.p(4.0),
+                right: first.left - pt.p(6.0),
+                bottom: first.top + pt.p(4.0) + lh,
+            };
+            pt.text_in("少", &less, pt.f.small, pal.txt3, 0, Align::Right);
+            let more = RECT {
+                left: last.right + pt.p(6.0),
+                top: last.top - pt.p(4.0),
+                right: last.right + pt.p(26.0),
+                bottom: last.top + pt.p(4.0) + lh,
+            };
+            pt.text_in("多", &more, pt.f.small, pal.txt3, 0, Align::Left);
+        }
     }
 }
 
@@ -3729,6 +4098,7 @@ mod tests {
             text_edit: None,
             draft: None,
             ui_family,
+            dash_tab: 0,
         }
     }
 
