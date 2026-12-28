@@ -16,6 +16,7 @@ pub const GITHUB_URL: &str = "https://github.com/daliangzai/DLZ-SRF";
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Id {
     PageSize,
+    IdleExit,
     MixedEn,
     FullWidth,
     Punct,
@@ -72,8 +73,9 @@ pub enum Id {
 }
 
 impl Id {
-    pub const ALL: [Id; 54] = [
+    pub const ALL: [Id; 55] = [
         Id::PageSize,
+        Id::IdleExit,
         Id::MixedEn,
         Id::FullWidth,
         Id::Punct,
@@ -624,6 +626,7 @@ pub fn get(s: &Settings, id: Id) -> Value {
     use Value::*;
     match id {
         Id::PageSize => Int(s.engine.page_size as i64),
+        Id::IdleExit => Int(s.engine.idle_exit_secs as i64),
         Id::MixedEn => Bool(s.engine.enable_mixed_en),
         Id::FullWidth => Bool(s.engine.full_width),
         Id::Punct => Bool(s.engine.chinese_punct),
@@ -720,6 +723,7 @@ pub fn set(s: &mut Settings, id: Id, value: Value) {
     use Value::*;
     match (id, value) {
         (Id::PageSize, Int(v)) => s.engine.page_size = v.clamp(3, 15) as usize,
+        (Id::IdleExit, Int(v)) => s.engine.idle_exit_secs = v.clamp(0, 7200) as u64,
         (Id::MixedEn, Bool(v)) => s.engine.enable_mixed_en = v,
         (Id::FullWidth, Bool(v)) => s.engine.full_width = v,
         (Id::Punct, Bool(v)) => s.engine.chinese_punct = v,
@@ -932,6 +936,19 @@ pub fn panes_with_draft(s: &Settings, rt: &Runtime, draft: Option<&Draft>) -> Ve
                                 max: 15,
                                 step: 1,
                                 suffix: "个",
+                            },
+                            s,
+                            true,
+                        ),
+                        row(
+                            Id::IdleExit,
+                            "空闲退出引擎",
+                            "闲置超过该秒数后释放词库内存，下次按键自动重载；0 表示常驻",
+                            Kind::Spin {
+                                min: 0,
+                                max: 7200,
+                                step: 60,
+                                suffix: "秒",
                             },
                             s,
                             true,

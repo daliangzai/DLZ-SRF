@@ -28,8 +28,8 @@ const RESPONSE_TIMEOUT_MS: u32 = 80;
 /// 学习消息的超时。它在上屏之后才发，慢一点无所谓，但不能无限等。
 const LEARN_TIMEOUT_MS: u32 = 40;
 
-/// 引擎空闲多久自己退出（秒）。半小时内没人打字就放开词库内存。
-const ENGINE_IDLE_EXIT_SECS: &str = "1800";
+/// 引擎空闲多久自己退出（秒）。配置里读不到时的默认值。
+const ENGINE_IDLE_EXIT_SECS: u64 = 1800;
 
 /// 两次拉起引擎之间的最短间隔。引擎启动失败（词库缺失、路径不对）时
 /// 别每次按键都起一个进程，那样会把系统拖垮。
@@ -448,14 +448,31 @@ pub fn dict_for(install_dir: &Path) -> PathBuf {
 /// `bInheritHandles = FALSE`，再加 `CREATE_NO_WINDOW`，引擎彻底独立。
 fn spawn_engine(exe: &Path, install_dir: &Path) {
     let _ = install_dir;
-    let idle_exit = std::env::var("SRF_IDLE_EXIT")
-        .ok()
-        .filter(|v| v.parse::<u64>().is_ok())
-        .unwrap_or_else(|| ENGINE_IDLE_EXIT_SECS.to_string());
     // 不传 --dict：引擎自己读配置文件里的 dict.dir / user_dir，
     // 这样设置界面改了存储位置后，重拉起来的引擎自然用新目录。
-    let args = format!("serve --idle-exit {idle_exit}");
+    let args = engine_serve_args();
     spawn_detached(exe, &args);
+}
+
+/// 引擎空闲退出的秒数：`SRF_IDLE_EXIT` 环境变量优先，其次配置里的
+/// `engine.idle_exit_secs`；配置读不出来时用 30 分钟。0 表示常驻。
+pub fn engine_idle_exit_secs() -> u64 {
+    if let Some(v) = std::env::var("SRF_IDLE_EXIT")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+    {
+        return v;
+    }
+    let path = srf_config::Settings::default_path();
+    srf_config::Settings::load_or_create(&path)
+        .map(|s| s.engine.idle_exit_secs)
+        .unwrap_or(ENGINE_IDLE_EXIT_SECS)
+}
+
+/// 拉起引擎用的命令行参数。各入口（自启、启动器、设置窗重启、TIP 按需拉起）
+/// 都走这里，保证空闲退出时长统一跟随配置。
+pub fn engine_serve_args() -> String {
+    format!("serve --idle-exit {}", engine_idle_exit_secs())
 }
 
 /// 拉起一个独立进程：不继承句柄、不显示窗口、不占当前进程的资源。

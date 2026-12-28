@@ -2674,7 +2674,7 @@ fn save(hwnd: HWND, st: &mut WindowState) {
                 if srf_ipc::shm::Channel::connect().is_ok_and(|channel| channel.engine_alive()) {
                     return JobOutcome::SaveReload { started: true };
                 }
-                if !srf_client::spawn_detached(&srf_exe(), "serve --idle-exit 0") {
+                if !srf_client::spawn_detached(&srf_exe(), &srf_client::engine_serve_args()) {
                     return JobOutcome::SaveReload { started: false };
                 }
                 let deadline = Instant::now() + std::time::Duration::from_secs(10);
@@ -2701,9 +2701,9 @@ fn save(hwnd: HWND, st: &mut WindowState) {
 
 /// 开机自启：写 `HKCU\...\Run` 里的常驻命令（引擎、面板、托盘）。
 ///
-/// 只写 HKCU，不需要管理员。引擎常驻（`--idle-exit 0`）意味着开机后第一次切到
-/// 输入法就能立刻出候选，不必等那 1 秒的词库加载；更重要的是，登录后引擎就已经
-/// 在跑了，不会出现「语言栏看得见、按键全落进应用」的空窗期。
+/// 只写 HKCU，不需要管理员。自启拉起引擎时按配置里的 `engine.idle_exit_secs`
+/// 决定空闲多久退出（默认 1800 秒）；登录后引擎先在跑，第一次切到输入法不用等
+/// 词库加载，长时间不用时再自动释放内存，下次按键由 TIP 重新拉起。
 fn apply_autostart(on: bool, panel: bool, tray: bool) {
     let exe = srf_exe();
     if !on {

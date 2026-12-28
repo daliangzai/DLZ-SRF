@@ -531,7 +531,7 @@ checksum = "3244542535d5de959d90ec55d1b5ff0fd2bb7b1310223907d5f11932847f7b59"
 
 [[package]]
 name = "srf-cli"
-version = "0.3.7"
+version = "0.3.8"
 dependencies = [
  "anyhow",
  "bytemuck",
@@ -552,8 +552,9 @@ dependencies = [
 
 [[package]]
 name = "srf-client"
-version = "0.3.7"
+version = "0.3.8"
 dependencies = [
+ "srf-config",
  "srf-engine",
  "srf-ipc",
  "windows",
@@ -561,7 +562,7 @@ dependencies = [
 
 [[package]]
 name = "srf-config"
-version = "0.3.7"
+version = "0.3.8"
 dependencies = [
  "dirs",
  "serde",
@@ -573,7 +574,7 @@ dependencies = [
 
 [[package]]
 name = "srf-data"
-version = "0.3.7"
+version = "0.3.8"
 dependencies = [
  "bytemuck",
  "memmap2",
@@ -583,7 +584,7 @@ dependencies = [
 
 [[package]]
 name = "srf-engine"
-version = "0.3.7"
+version = "0.3.8"
 dependencies = [
  "cidian-rs",
  "parking_lot",
@@ -599,7 +600,7 @@ dependencies = [
 
 [[package]]
 name = "srf-ipc"
-version = "0.3.7"
+version = "0.3.8"
 dependencies = [
  "bytemuck",
  "parking_lot",
@@ -609,7 +610,7 @@ dependencies = [
 
 [[package]]
 name = "srf-stats"
-version = "0.3.7"
+version = "0.3.8"
 dependencies = [
  "tracing",
  "windows",
@@ -617,7 +618,7 @@ dependencies = [
 
 [[package]]
 name = "srf-sync"
-version = "0.3.7"
+version = "0.3.8"
 dependencies = [
  "serde",
  "serde_json",
@@ -630,7 +631,7 @@ dependencies = [
 
 [[package]]
 name = "srf-tip"
-version = "0.3.7"
+version = "0.3.8"
 dependencies = [
  "bytemuck",
  "srf-client",
@@ -646,7 +647,7 @@ dependencies = [
 
 [[package]]
 name = "srf-ui"
-version = "0.3.7"
+version = "0.3.8"
 dependencies = [
  "srf-client",
  "srf-config",

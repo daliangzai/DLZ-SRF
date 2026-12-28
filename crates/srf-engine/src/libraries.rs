@@ -1020,9 +1020,9 @@ pub fn load_enabled(
             continue;
         }
         if meta.kind == "bdict" {
-            if let Ok(text) = std::fs::read_to_string(&path) {
-                let (added, merged, skipped) =
-                    lex.load_library_str(&text, table, meta.weight_scale);
+            if let Ok((added, merged, skipped)) =
+                lex.load_library_file_pending(&path, table, meta.weight_scale)
+            {
                 if let Ok(english) = std::fs::read_to_string(path.with_file_name("english.txt")) {
                     english_sources.push(english);
                 }
@@ -1035,7 +1035,7 @@ pub fn load_enabled(
             }
             continue;
         }
-        match lex.load_library_file(&path, table, meta.weight_scale) {
+        match lex.load_library_file_pending(&path, table, meta.weight_scale) {
             Ok((added, merged, skipped)) => out.push(LoadedLibrary {
                 meta,
                 added,
@@ -1047,6 +1047,8 @@ pub fn load_enabled(
             }
         }
     }
+    // 所有启用的导入词库共用一个待压缩倒排表，循环结束再压平一次。
+    lex.freeze();
     crate::en_dict::load_user_words(&english_sources.join("\n"));
     out
 }

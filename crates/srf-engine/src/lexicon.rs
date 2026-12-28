@@ -13,22 +13,132 @@
 //! 三列：词、空格分开的音节、权重。权重是整数，越大越靠前。
 
 use crate::syllable::{Syl, SyllableTable};
+use smallvec::SmallVec;
+use std::borrow::Cow;
 use std::collections::HashMap;
+use std::io::{BufRead, BufReader};
 use std::path::Path;
 
-/// 一个词条。
-#[derive(Debug, Clone)]
-pub struct Word {
-    pub text: String,
+/// 一个词条的只读视图：文本与音节直接指向词库内部的池，不额外分配。
+#[derive(Debug, Clone, Copy)]
+pub struct Word<'a> {
+    pub text: &'a str,
     /// 音节序列。长度即"词跨几个音节"。
-    pub syls: Box<[Syl]>,
+    pub syls: &'a [Syl],
     /// 权重，取对数前的原始分。
     pub weight: f32,
     /// 该词是否来自用户层（用于 UI 标记）。
     pub user: bool,
 }
 
-/// 最多 12 个字母的简拼编码到 u64；更长的自造句保留字符串索引。
+/// 词条在池里的紧凑记录：16 字节，文本和音节都放在共享池里。
+#[derive(Debug, Clone, Copy, Default)]
+struct WordSlot {
+    text_off: u32,
+    syl_off: u32,
+    weight: f32,
+    text_len: u16,
+    syl_len: u8,
+    flags: u8,
+}
+
+const USER_FLAG: u8 = 1;
+const NO_WORD: u32 = u32::MAX;
+
+impl WordSlot {
+    fn user(&self) -> bool {
+        self.flags & USER_FLAG != 0
+    }
+
+    fn set_user(&mut self) {
+        self.flags |= USER_FLAG;
+    }
+}
+
+/// 扁平倒排表：键升序排列，`starts[i]..starts[i + 1]` 是第 i 个键的 posting 区间。
+///
+/// 词库有上百万个键，绝大多数只挂一两个词条。`HashMap<Key, Vec<u32>>` 每个键都要
+/// 一个独立的堆分配，光分配器开销就比 posting 本身大一个数量级；压平成两张连续数组后
+/// 每个键只花键本身 + 4 字节下标，查询用一次二分，在按键请求的毫秒预算里可以忽略。
+#[derive(Debug, Clone)]
+struct FlatIndex<K> {
+    keys: Vec<K>,
+    starts: Vec<u32>,
+    posts: Vec<u32>,
+}
+
+impl<K> Default for FlatIndex<K> {
+    fn default() -> Self {
+        Self {
+            keys: Vec::new(),
+            starts: Vec::new(),
+            posts: Vec::new(),
+        }
+    }
+}
+
+impl<K: Copy + Ord> FlatIndex<K> {
+    fn get(&self, key: &K) -> &[u32] {
+        match self.keys.binary_search(key) {
+            Ok(i) => &self.posts[self.starts[i] as usize..self.starts[i + 1] as usize],
+            Err(_) => &[],
+        }
+    }
+
+    fn from_sorted(pairs: Vec<(K, u32)>) -> Self {
+        let mut keys: Vec<K> = Vec::new();
+        let mut starts: Vec<u32> = Vec::with_capacity(pairs.len() + 1);
+        let mut posts: Vec<u32> = Vec::with_capacity(pairs.len());
+        let mut last: Option<K> = None;
+        for (key, id) in pairs {
+            if last != Some(key) {
+                keys.push(key);
+                starts.push(posts.len() as u32);
+                last = Some(key);
+            }
+            posts.push(id);
+        }
+        starts.push(posts.len() as u32);
+        keys.shrink_to_fit();
+        starts.shrink_to_fit();
+        posts.shrink_to_fit();
+        Self {
+            keys,
+            starts,
+            posts,
+        }
+    }
+
+    /// 把一批新 posting 并进已有索引。空键时直接压平；已有内容时按 (键, 词条)
+    /// 归并排序，保证同一个键下的词条仍按词条下标升序（与插入顺序一致）。
+    fn extend_pairs(&mut self, mut pairs: Vec<(K, u32)>) {
+        if pairs.is_empty() {
+            return;
+        }
+        pairs.sort_unstable();
+        pairs.dedup();
+        if self.keys.is_empty() {
+            *self = Self::from_sorted(pairs);
+            return;
+        }
+        let mut merged = Vec::with_capacity(self.posts.len() + pairs.len());
+        for (i, &key) in self.keys.iter().enumerate() {
+            let from = self.starts[i] as usize;
+            let to = self.starts[i + 1] as usize;
+            for &id in &self.posts[from..to] {
+                merged.push((key, id));
+            }
+        }
+        merged.extend(pairs);
+        merged.sort_unstable();
+        merged.dedup();
+        // 先放掉旧表再建新表，转换期的峰值内存少一份旧索引。
+        *self = Self::default();
+        *self = Self::from_sorted(merged);
+    }
+}
+
+/// 最多 12 个字母的简拼/短混拼编码到 u64；更长的自造句保留字符串索引。
 fn pack_initials(input: &str) -> Option<u64> {
     if input.len() > 12 {
         return None;
@@ -39,6 +149,22 @@ fn pack_initials(input: &str) -> Option<u64> {
             return None;
         }
         key = (key << 5) | u64::from(byte - b'a' + 1);
+    }
+    Some(key)
+}
+
+/// 直接从音节串的首字母生成简拼键，省掉每个词临时拼一个 `initials` 字符串。
+fn pack_initials_parts(syllables: &[&str]) -> Option<u64> {
+    if syllables.len() > 12 {
+        return None;
+    }
+    let mut key = 1u64;
+    for s in syllables {
+        let ch = s.chars().next()?;
+        if !ch.is_ascii_lowercase() {
+            return None;
+        }
+        key = (key << 5) | u64::from(ch as u8 - b'a' + 1);
     }
     Some(key)
 }
@@ -75,17 +201,45 @@ fn pack_syllables(syls: &[Syl]) -> Option<u128> {
     Some(key)
 }
 
+fn merge_slices<'a>(a: &'a [u32], b: &'a [u32]) -> Cow<'a, [u32]> {
+    if b.is_empty() {
+        Cow::Borrowed(a)
+    } else if a.is_empty() {
+        Cow::Borrowed(b)
+    } else {
+        let mut v = Vec::with_capacity(a.len() + b.len());
+        v.extend_from_slice(a);
+        v.extend_from_slice(b);
+        Cow::Owned(v)
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct Lexicon {
-    words: Vec<Word>,
-    /// 常见短词用紧凑整数键；长词与超出编码范围的音节保留原索引。
-    by_syllables: HashMap<u128, Vec<u32>>,
+    words: Vec<WordSlot>,
+    text_pool: Vec<u8>,
+    syl_pool: Vec<Syl>,
+
+    /// 音节 → 词条。批量加载时先用 `syl_head` + `next_same_syl` 的同音节链
+    /// 做同音同形归并，`freeze` 时压进 `by_syllables_flat`；冻结后只装运行期
+    /// 新插入的词（自造词等）。
+    by_syllables_flat: FlatIndex<u128>,
+    by_syllables_delta: HashMap<u128, Vec<u32>>,
+    /// 批量加载期的同音节链头：音节键 → 该音节下最新词条下标。
+    /// 只存 `u128 -> u32`，不占每个键一次堆分配。
+    syl_head: HashMap<u128, u32>,
+    /// 与 `words` 等长的同音节链：每个词条指向同音节的上一个词条。
+    next_same_syl: Vec<u32>,
+    /// 音节 id 超出 10 位或超过 8 个音节的词保留原索引。
     by_syllables_long: HashMap<Box<[Syl]>, Vec<u32>>,
-    /// 简拼 → 词条下标。大多数键不再分配 String。
-    by_initials: HashMap<u64, Vec<u32>>,
+
+    /// 简拼 → 词条下标。
+    by_initials_flat: FlatIndex<u64>,
+    by_initials_delta: HashMap<u64, Vec<u32>>,
     by_initials_long: HashMap<String, Vec<u32>>,
     /// 九字以上自造句的完整拼音索引。
     by_long_pinyin: HashMap<String, Vec<u32>>,
+
     /// 混拼 → 词条下标：前面几个音节打全拼，后面的只打首字母。
     ///
     /// `中国` → `zhongg`、`zhongguo`；`北京大学` → `beijdx`、`beijingdx`、
@@ -94,11 +248,19 @@ pub struct Lexicon {
     ///
     /// 为什么在导入时建而不是查询时枚举：混拼的候选空间是「每个音节 20 多种可能」
     /// 的笛卡尔积，`beijdx` 这种四段输入在查询期展开要上万次哈希，实测 140 ms。
-    /// 建成索引后查询是一次哈希，导入多花几百毫秒，只花一次。
-    /// 常见的短键直接编码为整数，省去每个 String 键的堆分配。
-    by_mixed: HashMap<u128, Vec<u32>>,
-    /// 极长混拼键（超过 25 个字母）保留完整字符串。
+    /// 建成索引后查询是一次二分，导入多花几百毫秒，只花一次。
+    /// 12 个字母以内的键压进 u64，13~25 个字母的压进 u128，更长的留字符串表。
+    by_mixed_flat: FlatIndex<u64>,
+    by_mixed_delta: HashMap<u64, Vec<u32>>,
+    by_mixed_mid_flat: FlatIndex<u128>,
+    by_mixed_mid_delta: HashMap<u128, Vec<u32>>,
     by_mixed_long: HashMap<String, Vec<u32>>,
+
+    /// 批量加载期攒下的未排序 posting，`freeze` 时排序压平。
+    pending_initials: Vec<(u64, u32)>,
+    pending_mixed: Vec<(u64, u32)>,
+    pending_mixed_mid: Vec<(u128, u32)>,
+
     /// 音节 → 该音节下所有词条权重之和。
     ///
     /// 切分用：`xian` 是 `xian` 还是 `xi'an`、`nihao` 是 `ni'hao` 还是 `niha'o`，
@@ -126,6 +288,35 @@ impl Lexicon {
         Self::default()
     }
 
+    /// 把批量加载攒下的倒排表排序压平，并收回增长期多留的容量。
+    ///
+    /// `load_file` / `load_library_*` / `load_user_*` / `load_enabled` 结束时自己会调用；
+    /// 之后的单条插入（自造词、运行期补词）转存进小规模增量表，查询会同时看两边。
+    pub fn freeze(&mut self) {
+        if !self.syl_head.is_empty() {
+            let head = std::mem::take(&mut self.syl_head);
+            let mut pairs: Vec<(u128, u32)> = Vec::with_capacity(self.words.len());
+            for (key, start) in head {
+                let mut id = start;
+                while id != NO_WORD {
+                    pairs.push((key, id));
+                    id = self.next_same_syl[id as usize];
+                }
+            }
+            self.by_syllables_flat.extend_pairs(pairs);
+        }
+        self.next_same_syl = Vec::new();
+        let initials = std::mem::take(&mut self.pending_initials);
+        self.by_initials_flat.extend_pairs(initials);
+        let mixed = std::mem::take(&mut self.pending_mixed);
+        self.by_mixed_flat.extend_pairs(mixed);
+        let mid = std::mem::take(&mut self.pending_mixed_mid);
+        self.by_mixed_mid_flat.extend_pairs(mid);
+        self.words.shrink_to_fit();
+        self.text_pool.shrink_to_fit();
+        self.syl_pool.shrink_to_fit();
+    }
+
     /// 加一个词。音节必须是音节表里的合法音节，否则丢弃并计数。
     pub fn insert(
         &mut self,
@@ -134,7 +325,8 @@ impl Lexicon {
         weight: f32,
         table: &SyllableTable,
     ) -> bool {
-        self.insert_with(text, syllables, weight, table, false, false) == InsertOutcome::Added
+        self.insert_with(text, syllables, weight, table, false, false, false)
+            == InsertOutcome::Added
     }
 
     /// 插入导入词库的词条：同音同形的词已经在库里时把权重合到已有条目上，
@@ -151,7 +343,7 @@ impl Lexicon {
         table: &SyllableTable,
         user: bool,
     ) -> InsertOutcome {
-        self.insert_with(text, syllables, weight, table, user, true)
+        self.insert_with(text, syllables, weight, table, user, true, false)
     }
 
     fn insert_with(
@@ -162,11 +354,16 @@ impl Lexicon {
         table: &SyllableTable,
         user: bool,
         merge: bool,
+        bulk: bool,
     ) -> InsertOutcome {
-        if text.is_empty() || syllables.is_empty() {
+        if text.is_empty()
+            || syllables.is_empty()
+            || text.len() > u16::MAX as usize
+            || syllables.len() > u8::MAX as usize
+        {
             return InsertOutcome::Invalid;
         }
-        let mut syls = Vec::with_capacity(syllables.len());
+        let mut syls: SmallVec<[Syl; 8]> = SmallVec::with_capacity(syllables.len());
         for s in syllables {
             match table.lookup(s) {
                 Some(syl) => syls.push(syl),
@@ -177,17 +374,17 @@ impl Lexicon {
             }
         }
         let w = weight.max(0.0) as f64;
+        let packed = pack_syllables(&syls);
         if merge {
-            let existing = self
-                .by_syls(&syls)
-                .iter()
-                .copied()
-                .find(|&id| self.words[id as usize].text == text);
+            let existing = match packed {
+                Some(key) => self.find_existing_short(key, text),
+                None => self.find_existing_long(&syls, text),
+            };
             if let Some(id) = existing {
                 let word = &mut self.words[id as usize];
                 word.weight += weight.max(0.0);
                 if user {
-                    word.user = true;
+                    word.set_user();
                 }
                 self.total_weight += w;
                 for &syl in &syls {
@@ -198,24 +395,38 @@ impl Lexicon {
             }
         }
         let id = self.words.len() as u32;
-        let initials: String = syllables.iter().filter_map(|s| s.chars().next()).collect();
-
-        if let Some(key) = pack_syllables(&syls) {
-            self.by_syllables.entry(key).or_default().push(id);
-        } else {
-            self.by_syllables_long
-                .entry(syls.clone().into_boxed_slice())
-                .or_default()
-                .push(id);
+        if bulk && self.next_same_syl.len() != id as usize {
+            self.next_same_syl.resize(id as usize, NO_WORD);
+        }
+        match packed {
+            Some(key) if bulk => {
+                let prev = self.syl_head.insert(key, id);
+                self.next_same_syl.push(prev.unwrap_or(NO_WORD));
+            }
+            Some(key) => {
+                self.by_syllables_delta.entry(key).or_default().push(id);
+            }
+            None => {
+                if bulk {
+                    self.next_same_syl.push(NO_WORD);
+                }
+                self.by_syllables_long
+                    .entry(syls.to_vec().into_boxed_slice())
+                    .or_default()
+                    .push(id);
+            }
         }
         // 单字不建简拼索引：一个字母对应几百个字，查了也没意义
         if syllables.len() > 1 {
-            if let Some(key) = pack_initials(&initials) {
-                self.by_initials.entry(key).or_default().push(id);
-            } else {
-                self.by_initials_long.entry(initials).or_default().push(id);
+            match pack_initials_parts(syllables) {
+                Some(key) => self.push_initials(key, id, bulk),
+                None => {
+                    let initials: String =
+                        syllables.iter().filter_map(|s| s.chars().next()).collect();
+                    self.by_initials_long.entry(initials).or_default().push(id);
+                }
             }
-            self.index_mixed(id, syllables);
+            self.index_mixed(id, syllables, bulk);
             if user && syllables.len() > 8 {
                 self.by_long_pinyin
                     .entry(syllables.concat())
@@ -230,13 +441,69 @@ impl Lexicon {
             // 这样 sum(音节) / 总音节权重 才是一个概率
             self.syllable_total += w;
         }
-        self.words.push(Word {
-            text: text.to_string(),
-            syls: syls.into_boxed_slice(),
+        let text_off = self.text_pool.len() as u32;
+        self.text_pool.extend_from_slice(text.as_bytes());
+        let syl_off = self.syl_pool.len() as u32;
+        self.syl_pool.extend_from_slice(&syls);
+        self.words.push(WordSlot {
+            text_off,
+            syl_off,
             weight,
-            user,
+            text_len: text.len() as u16,
+            syl_len: syls.len() as u8,
+            flags: if user { USER_FLAG } else { 0 },
         });
         InsertOutcome::Added
+    }
+
+    fn push_initials(&mut self, key: u64, id: u32, bulk: bool) {
+        if bulk {
+            self.pending_initials.push((key, id));
+        } else {
+            self.by_initials_delta.entry(key).or_default().push(id);
+        }
+    }
+
+    fn text_eq(&self, id: u32, text: &str) -> bool {
+        let slot = &self.words[id as usize];
+        let off = slot.text_off as usize;
+        &self.text_pool[off..off + slot.text_len as usize] == text.as_bytes()
+    }
+
+    /// 批量归并时找同音同形的已有词条：短音节走待压平链、已冻结表、增量表三条路。
+    fn find_existing_short(&self, key: u128, text: &str) -> Option<u32> {
+        if let Some(&head) = self.syl_head.get(&key) {
+            let mut cur = head;
+            while cur != NO_WORD {
+                if self.text_eq(cur, text) {
+                    return Some(cur);
+                }
+                cur = self.next_same_syl[cur as usize];
+            }
+        }
+        for &id in self.by_syllables_flat.get(&key) {
+            if self.text_eq(id, text) {
+                return Some(id);
+            }
+        }
+        for &id in self
+            .by_syllables_delta
+            .get(&key)
+            .map_or(&[][..], Vec::as_slice)
+        {
+            if self.text_eq(id, text) {
+                return Some(id);
+            }
+        }
+        None
+    }
+
+    fn find_existing_long(&self, syls: &[Syl], text: &str) -> Option<u32> {
+        self.by_syllables_long
+            .get(syls)?
+            .iter()
+            .copied()
+            .find(|&id| self.text_eq(id, text))
     }
 
     pub fn len(&self) -> usize {
@@ -247,34 +514,55 @@ impl Lexicon {
         self.words.is_empty()
     }
 
-    pub fn word(&self, id: u32) -> &Word {
-        &self.words[id as usize]
+    pub fn word(&self, id: u32) -> Word<'_> {
+        let slot = &self.words[id as usize];
+        let text_off = slot.text_off as usize;
+        let text =
+            std::str::from_utf8(&self.text_pool[text_off..text_off + slot.text_len as usize])
+                .expect("词库文本池只存合法 UTF-8");
+        let syl_off = slot.syl_off as usize;
+        let syls = &self.syl_pool[syl_off..syl_off + slot.syl_len as usize];
+        Word {
+            text,
+            syls,
+            weight: slot.weight,
+            user: slot.user(),
+        }
     }
 
     /// 按音节序列精确查词。
-    pub fn by_syls(&self, syls: &[Syl]) -> &[u32] {
+    pub fn by_syls(&self, syls: &[Syl]) -> Cow<'_, [u32]> {
         if let Some(key) = pack_syllables(syls) {
-            self.by_syllables
-                .get(&key)
-                .map(Vec::as_slice)
-                .unwrap_or(&[])
+            merge_slices(
+                self.by_syllables_flat.get(&key),
+                self.by_syllables_delta
+                    .get(&key)
+                    .map_or(&[][..], Vec::as_slice),
+            )
         } else {
-            self.by_syllables_long
-                .get(syls)
-                .map(Vec::as_slice)
-                .unwrap_or(&[])
+            Cow::Borrowed(
+                self.by_syllables_long
+                    .get(syls)
+                    .map_or(&[][..], Vec::as_slice),
+            )
         }
     }
 
     /// 简拼查词（`nh` → 你好、女孩）。
-    pub fn by_initials(&self, initials: &str) -> &[u32] {
+    pub fn by_initials(&self, initials: &str) -> Cow<'_, [u32]> {
         if let Some(key) = pack_initials(initials) {
-            self.by_initials.get(&key).map(Vec::as_slice).unwrap_or(&[])
+            merge_slices(
+                self.by_initials_flat.get(&key),
+                self.by_initials_delta
+                    .get(&key)
+                    .map_or(&[][..], Vec::as_slice),
+            )
         } else {
-            self.by_initials_long
-                .get(initials)
-                .map(Vec::as_slice)
-                .unwrap_or(&[])
+            Cow::Borrowed(
+                self.by_initials_long
+                    .get(initials)
+                    .map_or(&[][..], Vec::as_slice),
+            )
         }
     }
 
@@ -292,7 +580,7 @@ impl Lexicon {
     pub fn has_word(&self, syls: &[Syl], text: &str) -> bool {
         self.by_syls(syls)
             .iter()
-            .any(|&id| self.words[id as usize].text == text)
+            .any(|&id| self.word(id).text == text)
     }
 
     /// 查「这个词是哪个音节的字」：`('长', zhang)`、`('长', chang)` 都可能为真。
@@ -301,8 +589,7 @@ impl Lexicon {
     /// 「张三风」，就会造出一条读音对不上的词。
     pub fn has_char_syllable(&self, ch: char, syl: Syl) -> bool {
         self.by_syls(&[syl]).iter().any(|&id| {
-            let text = &self.words[id as usize].text;
-            let mut it = text.chars();
+            let mut it = self.word(id).text.chars();
             it.next() == Some(ch) && it.next().is_none()
         })
     }
@@ -318,8 +605,7 @@ impl Lexicon {
         for i in 0..table.len() {
             let syl = Syl(i as u16);
             let hit = self.by_syls(&[syl]).iter().any(|&id| {
-                let text = &self.words[id as usize].text;
-                let mut it = text.chars();
+                let mut it = self.word(id).text.chars();
                 it.next() == Some(ch) && it.next().is_none()
             });
             if hit {
@@ -330,14 +616,21 @@ impl Lexicon {
     }
 
     /// 混拼查词（`zhongg` → 中国，`beijdx` → 北京大学）。
-    pub fn by_mixed(&self, input: &str) -> &[u32] {
-        if let Some(key) = pack_mixed_key(input) {
-            self.by_mixed.get(&key).map(Vec::as_slice).unwrap_or(&[])
+    pub fn by_mixed(&self, input: &str) -> Cow<'_, [u32]> {
+        if let Some(key) = pack_initials(input) {
+            merge_slices(
+                self.by_mixed_flat.get(&key),
+                self.by_mixed_delta.get(&key).map_or(&[][..], Vec::as_slice),
+            )
+        } else if let Some(key) = pack_mixed_key(input) {
+            merge_slices(
+                self.by_mixed_mid_flat.get(&key),
+                self.by_mixed_mid_delta
+                    .get(&key)
+                    .map_or(&[][..], Vec::as_slice),
+            )
         } else {
-            self.by_mixed_long
-                .get(input)
-                .map(Vec::as_slice)
-                .unwrap_or(&[])
+            Cow::Borrowed(self.by_mixed_long.get(input).map_or(&[][..], Vec::as_slice))
         }
     }
 
@@ -345,7 +638,7 @@ impl Lexicon {
     ///
     /// `k` 从 1 数到 `n-1`：`k=0` 是纯简拼（`by_initials` 已经有了），
     /// `k=n` 是纯全拼（`by_syllables` 已经有了）。
-    fn index_mixed(&mut self, id: u32, syllables: &[&str]) {
+    fn index_mixed(&mut self, id: u32, syllables: &[&str], bulk: bool) {
         let n = syllables.len();
         if !(2..=8).contains(&n) {
             return;
@@ -362,8 +655,18 @@ impl Lexicon {
                     key.push(c);
                 }
             }
-            if let Some(packed) = pack_mixed_key(&key) {
-                self.by_mixed.entry(packed).or_default().push(id);
+            if let Some(packed) = pack_initials(&key) {
+                if bulk {
+                    self.pending_mixed.push((packed, id));
+                } else {
+                    self.by_mixed_delta.entry(packed).or_default().push(id);
+                }
+            } else if let Some(packed) = pack_mixed_key(&key) {
+                if bulk {
+                    self.pending_mixed_mid.push((packed, id));
+                } else {
+                    self.by_mixed_mid_delta.entry(packed).or_default().push(id);
+                }
             } else {
                 self.by_mixed_long.entry(key.clone()).or_default().push(id);
             }
@@ -401,7 +704,7 @@ impl Lexicon {
     /// 标记录入的词来自用户层。导入个人词库时用。
     pub fn mark_user(&mut self, id: u32) {
         if let Some(w) = self.words.get_mut(id as usize) {
-            w.user = true;
+            w.set_user();
         }
     }
 
@@ -413,16 +716,59 @@ impl Lexicon {
         weight: f32,
         table: &SyllableTable,
     ) -> bool {
-        if !self.insert(text, syllables, weight, table) {
-            return false;
+        self.insert_with(text, syllables, weight, table, true, false, false) == InsertOutcome::Added
+    }
+
+    /// 流式解析 KVD 文本。返回 `(新增, 合并, 跳过)`。
+    ///
+    /// 用 `BufRead::read_line` 复用同一个行缓冲逐行读，不把整个词库文本
+    /// （主词库 26 MB、全部导入词库更大）读成一个 String 再切行。
+    fn load_reader<R: BufRead>(
+        &mut self,
+        mut reader: R,
+        table: &SyllableTable,
+        scale: f32,
+        user: bool,
+        merge: bool,
+    ) -> std::io::Result<(usize, usize, usize)> {
+        let scale = scale.max(0.0);
+        let mut added = 0;
+        let mut merged = 0;
+        let mut skipped = 0;
+        let mut line = String::new();
+        loop {
+            line.clear();
+            if reader.read_line(&mut line)? == 0 {
+                break;
+            }
+            let raw = line.trim();
+            if raw.is_empty() || raw.starts_with('#') {
+                continue;
+            }
+            let mut parts = raw.split('\t');
+            let (Some(word), Some(syllables), weight) = (parts.next(), parts.next(), parts.next())
+            else {
+                skipped += 1;
+                continue;
+            };
+            let weight: f32 = weight.and_then(|w| w.trim().parse().ok()).unwrap_or(1.0) * scale;
+            let syllables: SmallVec<[&str; 12]> = syllables.split_whitespace().collect();
+            match self.insert_with(word.trim(), &syllables, weight, table, user, merge, true) {
+                InsertOutcome::Added => added += 1,
+                InsertOutcome::Merged => merged += 1,
+                InsertOutcome::Invalid => skipped += 1,
+            }
         }
-        self.mark_user(self.words.len() as u32 - 1);
-        true
+        Ok((added, merged, skipped))
     }
 
     /// 解析 KVD 文本。返回 `(词条数, 丢弃行数)`。
     pub fn load_str(&mut self, text: &str, table: &SyllableTable) -> (usize, usize) {
-        self.load_lines(text, table, false)
+        let (added, _merged, skipped) = self
+            .load_reader(text.as_bytes(), table, 1.0, false, false)
+            .expect("读取内存词库不会失败");
+        self.freeze();
+        (added, skipped)
     }
 
     /// 解析用户词库（同 KVD 格式），词条全部标成用户层。
@@ -430,7 +776,11 @@ impl Lexicon {
     /// 用户词库是「词库不够」的补丁层：装好的主词库是只读快照，
     /// 手加的词、自造词都落在 `user/words.txt`，加载完主词库再叠上去。
     pub fn load_user_str(&mut self, text: &str, table: &SyllableTable) -> (usize, usize) {
-        self.load_lines(text, table, true)
+        let (added, _merged, skipped) = self
+            .load_reader(text.as_bytes(), table, 1.0, true, false)
+            .expect("读取内存词库不会失败");
+        self.freeze();
+        (added, skipped)
     }
 
     pub fn load_user_file(
@@ -438,38 +788,16 @@ impl Lexicon {
         path: &Path,
         table: &SyllableTable,
     ) -> std::io::Result<(usize, usize)> {
-        let text = std::fs::read_to_string(path)?;
-        Ok(self.load_user_str(&text, table))
-    }
-
-    fn load_lines(&mut self, text: &str, table: &SyllableTable, user: bool) -> (usize, usize) {
-        let mut added = 0;
-        let mut skipped = 0;
-        for raw in text.lines() {
-            let line = raw.trim();
-            if line.is_empty() || line.starts_with('#') {
-                continue;
-            }
-            let mut parts = line.split('\t');
-            let (Some(word), Some(syllables), weight) = (parts.next(), parts.next(), parts.next())
-            else {
-                skipped += 1;
-                continue;
-            };
-            let weight: f32 = weight.and_then(|w| w.trim().parse().ok()).unwrap_or(1.0);
-            let syllables: Vec<&str> = syllables.split_whitespace().collect();
-            let ok = if user {
-                self.insert_user(word.trim(), &syllables, weight, table)
-            } else {
-                self.insert(word.trim(), &syllables, weight, table)
-            };
-            if ok {
-                added += 1;
-            } else {
-                skipped += 1;
-            }
-        }
-        (added, skipped)
+        let file = std::fs::File::open(path)?;
+        let (added, _merged, skipped) = self.load_reader(
+            BufReader::with_capacity(1 << 16, file),
+            table,
+            1.0,
+            true,
+            false,
+        )?;
+        self.freeze();
+        Ok((added, skipped))
     }
 
     pub fn load_file(
@@ -477,8 +805,16 @@ impl Lexicon {
         path: &Path,
         table: &SyllableTable,
     ) -> std::io::Result<(usize, usize)> {
-        let text = std::fs::read_to_string(path)?;
-        Ok(self.load_str(&text, table))
+        let file = std::fs::File::open(path)?;
+        let (added, _merged, skipped) = self.load_reader(
+            BufReader::with_capacity(1 << 16, file),
+            table,
+            1.0,
+            false,
+            false,
+        )?;
+        self.freeze();
+        Ok((added, skipped))
     }
 
     /// 加载一本导入词库（KVD 文本），`scale` 是权重缩放。
@@ -490,30 +826,21 @@ impl Lexicon {
         table: &SyllableTable,
         scale: f32,
     ) -> (usize, usize, usize) {
-        let scale = scale.max(0.0);
-        let mut added = 0;
-        let mut merged = 0;
-        let mut skipped = 0;
-        for raw in text.lines() {
-            let line = raw.trim();
-            if line.is_empty() || line.starts_with('#') {
-                continue;
-            }
-            let mut parts = line.split('\t');
-            let (Some(word), Some(syllables), weight) = (parts.next(), parts.next(), parts.next())
-            else {
-                skipped += 1;
-                continue;
-            };
-            let weight: f32 = weight.and_then(|w| w.trim().parse().ok()).unwrap_or(1.0) * scale;
-            let syllables: Vec<&str> = syllables.split_whitespace().collect();
-            match self.insert_merged(word.trim(), &syllables, weight, table, false) {
-                InsertOutcome::Added => added += 1,
-                InsertOutcome::Merged => merged += 1,
-                InsertOutcome::Invalid => skipped += 1,
-            }
-        }
-        (added, merged, skipped)
+        let out = self.load_library_str_pending(text, table, scale);
+        self.freeze();
+        out
+    }
+
+    /// 同 [`Lexicon::load_library_str`]，但把 posting 留在待压缩表里。
+    /// 批量导入多本词库时用，调用方最后统一 `freeze()`。
+    pub(crate) fn load_library_str_pending(
+        &mut self,
+        text: &str,
+        table: &SyllableTable,
+        scale: f32,
+    ) -> (usize, usize, usize) {
+        self.load_reader(text.as_bytes(), table, scale, false, true)
+            .expect("读取内存词库不会失败")
     }
 
     pub fn load_library_file(
@@ -522,8 +849,26 @@ impl Lexicon {
         table: &SyllableTable,
         scale: f32,
     ) -> std::io::Result<(usize, usize, usize)> {
-        let text = std::fs::read_to_string(path)?;
-        Ok(self.load_library_str(&text, table, scale))
+        let out = self.load_library_file_pending(path, table, scale)?;
+        self.freeze();
+        Ok(out)
+    }
+
+    /// 同 [`Lexicon::load_library_file`]，但把 posting 留在待压缩表里。
+    pub(crate) fn load_library_file_pending(
+        &mut self,
+        path: &Path,
+        table: &SyllableTable,
+        scale: f32,
+    ) -> std::io::Result<(usize, usize, usize)> {
+        let file = std::fs::File::open(path)?;
+        self.load_reader(
+            BufReader::with_capacity(1 << 16, file),
+            table,
+            scale,
+            false,
+            true,
+        )
     }
 }
 
@@ -597,11 +942,11 @@ mod tests {
         let table = SyllableTable::new(&[]);
         let mut lex = Lexicon::new();
         assert!(lex.insert("你好", &["ni", "hao"], 1.0, &table));
-        assert_eq!(lex.by_initials("nh"), &[0]);
+        assert_eq!(&*lex.by_initials("nh"), &[0]);
         assert!(lex.by_initials("nH").is_empty());
         let long = ["ni"; 13];
         assert!(lex.insert("你你你你你你你你你你你你你", &long, 1.0, &table));
-        assert_eq!(lex.by_initials(&"n".repeat(13)), &[1]);
+        assert_eq!(&*lex.by_initials(&"n".repeat(13)), &[1]);
     }
     #[test]
     fn packed_syllable_keys_keep_length_order_and_long_words() {
@@ -620,7 +965,7 @@ mod tests {
         let short = ["ni", "hao"];
         assert!(lex.insert("你好", &short, 1.0, &table));
         let ids: Vec<_> = short.iter().map(|s| table.lookup(s).unwrap()).collect();
-        assert_eq!(lex.by_syls(&ids), &[0]);
+        assert_eq!(&*lex.by_syls(&ids), &[0]);
         assert_eq!(
             lex.insert_merged("你好", &short, 2.0, &table, false),
             super::InsertOutcome::Merged
@@ -629,7 +974,7 @@ mod tests {
         let long = ["ni"; 9];
         assert!(lex.insert("你你你你你你你你你", &long, 1.0, &table));
         let long_ids: Vec<_> = long.iter().map(|s| table.lookup(s).unwrap()).collect();
-        assert_eq!(lex.by_syls(&long_ids), &[1]);
+        assert_eq!(&*lex.by_syls(&long_ids), &[1]);
     }
     #[test]
     fn packed_mixed_keys_preserve_length_and_long_fallback() {
@@ -645,12 +990,12 @@ mod tests {
         let table = SyllableTable::new(&[]);
         let mut lex = Lexicon::new();
         assert!(lex.insert("中国", &["zhong", "guo"], 1.0, &table));
-        assert_eq!(lex.by_mixed("zhongg"), &[0]);
+        assert_eq!(&*lex.by_mixed("zhongg"), &[0]);
 
         let syllables = ["zhuang"; 8];
         assert!(lex.insert("长长长长长长长长", &syllables, 1.0, &table));
         let long = format!("{}z", "zhuang".repeat(7));
-        assert_eq!(lex.by_mixed(&long), &[1]);
+        assert_eq!(&*lex.by_mixed(&long), &[1]);
         assert!(lex.by_mixed("zhongG").is_empty());
     }
     use super::*;
@@ -671,7 +1016,7 @@ mod tests {
         assert_eq!(ids.len(), 1);
         assert_eq!(lex.word(ids[0]).text, "你好");
         // 简拼
-        assert_eq!(lex.by_initials("nh"), ids);
+        assert_eq!(&*lex.by_initials("nh"), &ids[..]);
     }
 
     #[test]

@@ -279,6 +279,16 @@ pub struct Engine {
     pub enable_phrases: bool,
     /// 英文词库：给英文前缀补全常见单词。
     pub enable_en_dict: bool,
+    /// 引擎空闲多少秒后退出、释放词库占用的内存；下次按键由 TIP 自动重新拉起。
+    ///
+    /// 0 表示常驻不退出。默认 30 分钟：既能在长时间不用时归还内存，
+    /// 又不影响连续使用；重启加载主词库约 1 秒。
+    #[serde(default = "default_idle_exit_secs")]
+    pub idle_exit_secs: u64,
+}
+
+fn default_idle_exit_secs() -> u64 {
+    1800
 }
 
 impl Default for Engine {
@@ -313,6 +323,7 @@ impl Default for Engine {
             enable_date_plugin: true,
             enable_phrases: true,
             enable_en_dict: true,
+            idle_exit_secs: default_idle_exit_secs(),
         }
     }
 }
@@ -1009,6 +1020,7 @@ impl Settings {
             }
         }
         self.engine.page_size = self.engine.page_size.clamp(1, 20);
+        self.engine.idle_exit_secs = self.engine.idle_exit_secs.min(86_400);
         self.appearance.opacity = self.appearance.opacity.clamp(0.0, 1.0);
         self.appearance.blur_radius = self.appearance.blur_radius.clamp(0.0, 80.0);
         self.appearance.glass_blur_radius = self.appearance.glass_blur_radius.clamp(0.0, 16.0);

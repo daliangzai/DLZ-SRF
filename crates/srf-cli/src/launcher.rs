@@ -16,13 +16,13 @@ fn main() {
     let mode = std::env::args().nth(1);
     match mode.as_deref() {
         Some("serve") => {
-            srf_client::spawn_detached(&exe, "serve --idle-exit 0");
+            srf_client::spawn_detached(&exe, &srf_client::engine_serve_args());
         }
         Some("tray") | Some("panel") => {
             srf_client::spawn_detached(&exe, mode.as_deref().unwrap());
         }
         None => {
-            srf_client::spawn_detached(&exe, "serve --idle-exit 0");
+            srf_client::spawn_detached(&exe, &srf_client::engine_serve_args());
             srf_client::spawn_detached(&exe, "tray");
         }
         _ => {}

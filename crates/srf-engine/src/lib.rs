@@ -368,12 +368,12 @@ impl Engine {
     /// 所有查询入口共用的单词分：对数词频 + 用户学习（含自造词默认分与手动调权）。
     fn word_score(&self, id: u32, ln_total: f32) -> f32 {
         let word = self.lexicon.word(id);
-        ln_prob(word.weight, ln_total) + self.learning.boost(&word.text)
+        ln_prob(word.weight, ln_total) + self.learning.boost(word.text)
     }
 
     /// 是否是学习层记着的自造词（区别于 `user/words.txt` 里普通用户词）。
-    fn is_self_made(&self, word: &crate::lexicon::Word) -> bool {
-        word.user && self.learning.has_phrase(&word.text)
+    fn is_self_made(&self, word: crate::lexicon::Word<'_>) -> bool {
+        word.user && self.learning.has_phrase(word.text)
     }
 
     /// 缩写查询的单词分：只按「真正缩写的音节数」扣分，自造词再补一档。
@@ -427,7 +427,7 @@ impl Engine {
         self.bigram.score(prev, next)
             + self
                 .learning
-                .pair_boost(&self.lexicon.word(prev).text, &self.lexicon.word(next).text)
+                .pair_boost(self.lexicon.word(prev).text, self.lexicon.word(next).text)
     }
 
     /// 前文 `context` 之后接 `word` 的语言模型增量。没挂模型或权重为 0 时恒为 0。
@@ -1081,7 +1081,7 @@ impl Engine {
             .map(|(score, id)| {
                 let w = self.lexicon.word(id);
                 Candidate {
-                    text: w.text.clone(),
+                    text: w.text.to_string(),
                     score,
                     kind: if w.user {
                         CandidateKind::User
@@ -1098,7 +1098,7 @@ impl Engine {
     ///
     /// 混拼索引键是「前 k 个音节全拼 + 其余音节首字母」；同一输入偶尔
     /// 能由不同 k 拼出来，取缩写最少（k 最大）的那种切法来扣分。
-    fn mixed_key_abbreviated(&self, input: &str, word: &crate::lexicon::Word) -> usize {
+    fn mixed_key_abbreviated(&self, input: &str, word: crate::lexicon::Word<'_>) -> usize {
         let n = word.syls.len();
         if n <= 1 {
             return n;
@@ -1250,11 +1250,12 @@ impl Engine {
         let mut hits = Vec::new();
         let ln_total = self.lexicon.ln_total_weight();
         let mut seen = std::collections::HashSet::new();
+        let initials = self.lexicon.by_initials(input);
         for &id in self
             .lexicon
             .by_long_pinyin(input)
             .iter()
-            .chain(self.lexicon.by_initials(input))
+            .chain(initials.iter())
         {
             if !seen.insert(id) {
                 continue;
@@ -1265,7 +1266,7 @@ impl Engine {
             }
             let score = self.word_score(id, ln_total);
             hits.push(Candidate {
-                text: word.text.clone(),
+                text: word.text.to_string(),
                 score,
                 kind: CandidateKind::User,
                 consumed: input.len(),
@@ -1326,7 +1327,7 @@ impl Engine {
                 }
                 paths = next;
                 for path in &paths {
-                    choices[start].extend(self.lexicon.by_syls(path));
+                    choices[start].extend(self.lexicon.by_syls(path).iter().copied());
                 }
                 if paths.is_empty() {
                     break;
@@ -1385,16 +1386,13 @@ impl Engine {
             .filter(|(_, path)| path.len() > 1)
             .take(limit)
             .map(|(score, path)| {
-                let text: String = path
-                    .iter()
-                    .map(|&id| self.lexicon.word(id).text.as_str())
-                    .collect();
+                let text: String = path.iter().map(|&id| self.lexicon.word(id).text).collect();
                 let mut tail = Tail::default();
                 let mut grammar = 0.0;
                 for (i, &id) in path.iter().enumerate() {
                     let word = self.lexicon.word(id);
-                    grammar += self.grammar_delta(tail.as_slice(), &word.text, i + 1 == path.len());
-                    tail = tail.push_word(&word.text);
+                    grammar += self.grammar_delta(tail.as_slice(), word.text, i + 1 == path.len());
+                    tail = tail.push_word(word.text);
                 }
                 let mut final_score =
                     *score + grammar + self.learning.boost(&text) + self.time_bonus(&text);
@@ -1453,14 +1451,14 @@ impl Engine {
                 if tokens.len() < 2 {
                     continue;
                 }
-                for &id in self.lexicon.by_initials(&key) {
+                for id in self.lexicon.by_initials(&key).iter().copied() {
                     let w = self.lexicon.word(id);
                     if w.syls.len() != tokens.len() {
                         continue;
                     }
                     let mut ok = true;
                     let mut abbreviated = 0usize;
-                    for (&(a, b), &syl) in tokens.iter().zip(&w.syls) {
+                    for (&(a, b), &syl) in tokens.iter().zip(w.syls) {
                         let tok = &input[a..b];
                         let name = self.table.name(syl);
                         if tok.len() == 1 {
@@ -1533,7 +1531,7 @@ impl Engine {
             .map(|(score, id)| {
                 let w = self.lexicon.word(id);
                 Candidate {
-                    text: w.text.clone(),
+                    text: w.text.to_string(),
                     score,
                     kind: if w.user {
                         CandidateKind::User
@@ -1567,15 +1565,15 @@ impl Engine {
         let mut seen = std::collections::HashSet::new();
         let mut out = Vec::new();
         for syl in self.table.expand_prefix(tail) {
-            for &id in self.lexicon.by_syls(&[syl]) {
+            for id in self.lexicon.by_syls(&[syl]).iter().copied() {
                 let w = self.lexicon.word(id);
                 // 同一个字可能挂在多个音节下（`这` 有 zhe / zhei），按文字去重
-                if !seen.insert(w.text.clone()) {
+                if !seen.insert(w.text.to_string()) {
                     continue;
                 }
                 let score = self.word_score(id, ln_total) + ABBREV_PENALTY;
                 out.push(Candidate {
-                    text: w.text.clone(),
+                    text: w.text.to_string(),
                     score,
                     kind: if w.user {
                         CandidateKind::User
@@ -1632,7 +1630,7 @@ impl Engine {
                         // 语言模型：前文最后几个字 + 当前词。`is_rear` 只在整句收尾时
                         // 才让「词出现在句末」这条证据参与打分。
                         let is_rear = span.end == n;
-                        score += self.grammar_delta(state.tail.as_slice(), &word.text, is_rear);
+                        score += self.grammar_delta(state.tail.as_slice(), word.text, is_rear);
 
                         let mut words = state.words.clone();
                         words.push(id);
@@ -1641,7 +1639,7 @@ impl Engine {
                             repair,
                             words,
                             last: id,
-                            tail: state.tail.push_word(&word.text),
+                            tail: state.tail.push_word(word.text),
                         });
                     }
                 }
@@ -1665,7 +1663,7 @@ impl Engine {
                 let text: String = state
                     .words
                     .iter()
-                    .map(|&id| self.lexicon.word(id).text.as_str())
+                    .map(|&id| self.lexicon.word(id).text)
                     .collect();
                 state.score += self.time_bonus(&text);
             }
@@ -1677,7 +1675,7 @@ impl Engine {
             let text: String = state
                 .words
                 .iter()
-                .map(|&id| self.lexicon.word(id).text.as_str())
+                .map(|&id| self.lexicon.word(id).text)
                 .collect();
             state.score += self.learning.boost(&text);
 
@@ -1701,7 +1699,7 @@ impl Engine {
             let text: String = state
                 .words
                 .iter()
-                .map(|&id| self.lexicon.word(id).text.as_str())
+                .map(|&id| self.lexicon.word(id).text)
                 .collect();
             if text.is_empty() || !seen.insert(text.clone()) {
                 continue;
@@ -1761,7 +1759,7 @@ impl Engine {
             .map(|&id| {
                 let w = self.lexicon.word(id);
                 Candidate {
-                    text: w.text.clone(),
+                    text: w.text.to_string(),
                     score: score_of(id),
                     kind: if w.user {
                         CandidateKind::User

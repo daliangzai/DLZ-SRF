@@ -87,9 +87,9 @@ enum Command {
         /// 词库文件；省略时按配置里的主词库目录定位
         #[arg(long)]
         dict: Option<PathBuf>,
-        /// 空闲多少秒后退出（0 = 永不退出）
-        #[arg(long, default_value_t = 0)]
-        idle_exit: u64,
+        /// 空闲多少秒后退出（0 = 永不退出）；省略时用配置里的 `engine.idle_exit_secs`
+        #[arg(long)]
+        idle_exit: Option<u64>,
         /// 处理完多少个请求后退出，用于自动化测试
         #[arg(long, default_value_t = 0)]
         max_requests: u64,
@@ -934,7 +934,7 @@ fn launch() -> Result<()> {
         .map(|c| c.engine_alive())
         .unwrap_or(false);
     if !engine_up {
-        srf_client::spawn_detached(&exe, "serve --idle-exit 0");
+        srf_client::spawn_detached(&exe, &srf_client::engine_serve_args());
     }
     if srf_ipc::shm::InstanceGuard::try_acquire_named("tray").is_some() {
         srf_client::spawn_detached(&exe, "tray");
@@ -1145,7 +1145,7 @@ fn install(
         .map(|c| c.engine_alive())
         .unwrap_or(false);
     if !engine_up {
-        srf_client::spawn_detached(&exe, "serve --idle-exit 0");
+        srf_client::spawn_detached(&exe, &srf_client::engine_serve_args());
     }
     if srf_ipc::shm::InstanceGuard::try_acquire_named("tray").is_some() {
         srf_client::spawn_detached(&exe, "tray");
@@ -1912,7 +1912,7 @@ fn find_grammar(dict: &Path) -> Option<PathBuf> {
 /// 引擎进程：加载词库后挂在共享内存上等请求。
 /// 这里只做一件事——把请求翻译成候选。分词、上屏、光标跟随都在 TIP 那边；
 /// 引擎进程没有窗口、不碰 UI，崩溃了也不会带走正在打字的程序。
-fn serve(dict_arg: Option<&Path>, idle_exit: u64, max_requests: u64) -> Result<()> {
+fn serve(dict_arg: Option<&Path>, idle_exit: Option<u64>, max_requests: u64) -> Result<()> {
     use srf_ipc::shm::{Channel, InstanceGuard};
     use srf_ipc::{Op, Response};
 
@@ -1943,6 +1943,8 @@ fn serve(dict_arg: Option<&Path>, idle_exit: u64, max_requests: u64) -> Result<(
     // 引擎必须读和 TIP 同一份配置。以前这里写的是 `Settings::default()`，
     // 结果是「TIP 里改的模糊音、每页候选数、纠错在引擎这边完全不生效」。
     let settings = load_settings();
+    // 空闲退出时长：命令行显式给了就用它，否则跟随配置（0 = 常驻）。
+    let idle_exit = idle_exit.unwrap_or(settings.engine.idle_exit_secs);
     // 显式 --dict 优先（命令行测试、开发）；否则用配置里的主词库目录，
     // 目录里没找到时退回安装根目录的 data（兼容老配置）。
     let dict = match dict_arg {

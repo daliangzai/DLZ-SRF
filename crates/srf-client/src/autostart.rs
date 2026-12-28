@@ -50,9 +50,9 @@ pub fn enable(exe: &Path, panel: bool, tray: bool) -> bool {
         .file_name()
         .is_some_and(|name| name.eq_ignore_ascii_case("srf-launcher.exe"))
     {
-        "serve"
+        "serve".to_string()
     } else {
-        "serve --idle-exit 0"
+        crate::engine_serve_args()
     };
     let engine = format!("\"{}\" {command}", exe.display());
     let ok = set(ENGINE_VALUE, &engine);

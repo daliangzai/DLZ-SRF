@@ -2,59 +2,102 @@
 //!
 //! 词表按权重顺序保存在 `data/en_dict.txt`，每行一个单词（保留原始大小写）。
 //! 启动后第一次用到时解析一次。
+//!
+//! 内置词表编译进二进制（`&'static str`），解析时直接借用原文，不再给每个
+//! 键和拼写各分配一份堆内存；只有导入词库里的动态英文词才拷贝成 `Cow::Owned`。
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::sync::{OnceLock, RwLock};
 
 static RAW: &str = include_str!("../../../data/en_dict.txt");
 
+type Variant<'a> = (usize, Cow<'a, str>, u32);
+
 #[derive(Debug)]
-struct EnDict {
+struct EnDict<'a> {
     /// 小写形式 → (词表顺序, 原始写法, 权重)。
-    by_lower: BTreeMap<String, Vec<(usize, String, u32)>>,
+    by_lower: BTreeMap<Cow<'a, str>, Vec<Variant<'a>>>,
 }
 
-static DICT: OnceLock<EnDict> = OnceLock::new();
-static USER: OnceLock<RwLock<EnDict>> = OnceLock::new();
+static DICT: OnceLock<EnDict<'static>> = OnceLock::new();
+static USER: OnceLock<RwLock<EnDict<'static>>> = OnceLock::new();
 
-fn parse_words<'a>(sources: impl IntoIterator<Item = &'a str>) -> EnDict {
-    let mut by_lower: BTreeMap<String, Vec<(usize, String, u32)>> = BTreeMap::new();
+fn empty_dict() -> EnDict<'static> {
+    EnDict {
+        by_lower: BTreeMap::new(),
+    }
+}
+
+/// 拆一行 `单词\t权重`。注释、空行和非纯字母词返回 `None`。
+fn clean_line(line: &str) -> Option<(&str, u32)> {
+    let (word, weight) = line
+        .split_once('\t')
+        .map_or((line, None), |(word, weight)| {
+            (word, weight.trim().parse::<u32>().ok())
+        });
+    let word = word.trim();
+    if word.is_empty() || word.starts_with('#') || !word.bytes().all(|b| b.is_ascii_alphabetic()) {
+        return None;
+    }
+    Some((word, weight.unwrap_or(1)))
+}
+
+/// 解析内置词表：键和拼写都借用静态文本，全小写的常见词不再分配。
+fn parse_static(source: &'static str) -> EnDict<'static> {
+    let mut by_lower: BTreeMap<Cow<'static, str>, Vec<Variant<'static>>> = BTreeMap::new();
     let mut rank = 0;
-    for source in sources {
-        for line in source.lines() {
-            let (word, weight) = line
-                .split_once('\t')
-                .map_or((line, None), |(word, weight)| {
-                    (word, weight.trim().parse::<u32>().ok())
-                });
-            let word = word.trim();
-            if word.is_empty()
-                || word.starts_with('#')
-                || !word.bytes().all(|b| b.is_ascii_alphabetic())
-            {
-                continue;
-            }
-            by_lower
-                .entry(word.to_ascii_lowercase())
-                .or_default()
-                .push((rank, word.to_string(), weight.unwrap_or(1)));
-            rank += 1;
-        }
+    for line in source.lines() {
+        let Some((word, weight)) = clean_line(line) else {
+            continue;
+        };
+        let key = if word.bytes().all(|b| !b.is_ascii_uppercase()) {
+            Cow::Borrowed(word)
+        } else {
+            Cow::Owned(word.to_ascii_lowercase())
+        };
+        by_lower
+            .entry(key)
+            .or_default()
+            .push((rank, Cow::Borrowed(word), weight));
+        rank += 1;
     }
-    for variants in by_lower.values_mut() {
-        variants.sort_by_key(|(rank, _, _)| *rank);
-    }
+    sort_variants(&mut by_lower);
     EnDict { by_lower }
 }
 
-fn dict() -> &'static EnDict {
-    DICT.get_or_init(|| parse_words([RAW]))
+/// 解析动态来源（导入词库里的英文词），换成本结构自有的字符串。
+fn parse_owned(source: &str) -> EnDict<'static> {
+    let mut by_lower: BTreeMap<Cow<'static, str>, Vec<Variant<'static>>> = BTreeMap::new();
+    let mut rank = 0;
+    for line in source.lines() {
+        let Some((word, weight)) = clean_line(line) else {
+            continue;
+        };
+        by_lower
+            .entry(Cow::Owned(word.to_ascii_lowercase()))
+            .or_default()
+            .push((rank, Cow::Owned(word.to_string()), weight));
+        rank += 1;
+    }
+    sort_variants(&mut by_lower);
+    EnDict { by_lower }
+}
+
+fn sort_variants<'a>(by_lower: &mut BTreeMap<Cow<'a, str>, Vec<Variant<'a>>>) {
+    for variants in by_lower.values_mut() {
+        variants.sort_by_key(|(rank, _, _)| *rank);
+    }
+}
+
+fn dict() -> &'static EnDict<'static> {
+    DICT.get_or_init(|| parse_static(RAW))
 }
 
 /// 用所有启用词库的合并文本替换用户英文词表；空文本清除旧词条。
 pub fn load_user_words(source: &str) {
-    let lock = USER.get_or_init(|| RwLock::new(parse_words(std::iter::empty())));
-    let extra = parse_words([source]);
+    let lock = USER.get_or_init(|| RwLock::new(empty_dict()));
+    let extra = parse_owned(source);
     *lock.write().expect("英文词库锁中毒") = extra;
 }
 
@@ -68,23 +111,24 @@ pub fn prefix_candidates(input: &str, limit: usize) -> Vec<String> {
         return Vec::new();
     }
     let d = dict();
-    let user = USER.get_or_init(|| RwLock::new(parse_words(std::iter::empty())));
+    let user = USER.get_or_init(|| RwLock::new(empty_dict()));
     let mut hits: Vec<(u32, usize, &str)> = Vec::new();
-    for (lower, variants) in d.by_lower.range(key.clone()..) {
+    let start = Cow::Borrowed(key.as_str());
+    for (lower, variants) in d.by_lower.range(start.clone()..) {
         if !lower.starts_with(&key) {
             break;
         }
         for (rank, word, weight) in variants {
-            hits.push((*weight, *rank, word.as_str()));
+            hits.push((*weight, *rank, word.as_ref()));
         }
     }
     let user = user.read().expect("英文词库锁中毒");
-    for (lower, variants) in user.by_lower.range(key.clone()..) {
+    for (lower, variants) in user.by_lower.range(start..) {
         if !lower.starts_with(&key) {
             break;
         }
         for (rank, word, weight) in variants {
-            hits.push((*weight, *rank, word.as_str()));
+            hits.push((*weight, *rank, word.as_ref()));
         }
     }
     hits.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
