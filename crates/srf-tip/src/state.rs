@@ -255,12 +255,14 @@ impl TipState {
         let full_width = settings.engine.full_width;
         let settings_mtime = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
         let display_table = SyllableTable::new(&settings.engine.fuzzy_pairs());
+        let mut session = Session::new(settings.engine.page_size);
+        session.set_syllable_table(display_table.clone());
         Self {
             thread_mgr: None,
             client_id: 0,
             key_sink: None,
             context: None,
-            session: Session::new(settings.engine.page_size),
+            session,
             composition: None,
             caret: None,
             open: true,
@@ -589,7 +591,9 @@ impl TipState {
         self.settings_mtime = mtime;
         // 页长只影响排版，不需要重查候选
         self.session.set_page_size(fresh.engine.page_size);
-        self.display_table = SyllableTable::new(&fresh.engine.fuzzy_pairs());
+        let display_table = SyllableTable::new(&fresh.engine.fuzzy_pairs());
+        self.session.set_syllable_table(display_table.clone());
+        self.display_table = display_table;
         self.settings = fresh;
         crate::log::log("配置已更新（设置界面保存）");
     }
@@ -1303,18 +1307,9 @@ impl TipState {
         if foreground {
             return;
         }
-        if let Some(ctx) = self.context.clone() {
-            if self.committed_prefix.is_empty() {
-                self.end_composition(&ctx, None);
-            } else {
-                self.cancel_keeping_prefix(&ctx);
-            }
-        }
-        self.session.cancel();
-        self.caret = None;
-        self.pending_caret_fix = None;
-        self.synthetic_arrows.clear();
-        self.hide_window();
+        // 离开输入框和右键进设置是同一种收尾：趁上下文还在手里，
+        // 主动把文档里的组字撤掉（已选定的中文前缀保留）。
+        self.discard_composition();
     }
 
     /// 重新读中英文隔间。用户按 Ctrl+Space 或点任务栏图标后由监听回调触达。
@@ -1336,6 +1331,38 @@ impl TipState {
         if self.open != open {
             self.open = open;
         }
+    }
+
+    /// 主动放弃当前组字：把文档里的拼音撤掉，已经逐段选定的中文前缀保留。
+    ///
+    /// 右键候选窗打开设置/关于之前调用：设置窗口会抢走焦点，等系统按「失去焦点」
+    /// 通知过来时组字可能已被应用或文档焦点回调清掉，文档里刚打进去的拼音就会
+    /// 留在原地像上了屏。趁文档还拿着焦点、组字对象还在手里，先走一次
+    /// `End(None)` 把组字区清空再收起输入法状态。
+    pub fn discard_composition(&mut self) {
+        if self.composition.is_none()
+            && !self.session.is_active()
+            && self.committed_prefix.is_empty()
+        {
+            self.hide_window();
+            return;
+        }
+        if let Some(ctx) = self.context.clone() {
+            if self.composition.is_some() && !self.committed_prefix.is_empty() {
+                // 已经逐段选定的前缀是用户明确要的字，保留它、只撤剩余拼音
+                self.cancel_keeping_prefix(&ctx);
+            } else {
+                self.end_composition(&ctx, None);
+            }
+        } else {
+            self.composition = None;
+            self.hide_window();
+        }
+        self.session.cancel();
+        self.committed_prefix.clear();
+        self.caret = None;
+        self.pending_caret_fix = None;
+        self.synthetic_arrows.clear();
     }
 
     /// 文档里已经没有组字（应用自己结束了它），把内存状态清掉。

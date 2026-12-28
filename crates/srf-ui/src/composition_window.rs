@@ -7,22 +7,25 @@
 //! 画法与候选窗共用一套：GDI、圆角区域、同一份配色、同一个字体缓存策略。
 
 use srf_config::Appearance;
+use srf_config::BackdropMode;
 use srf_config::color::Color;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, SIZE, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, CreateRoundRectRgn, CreateSolidBrush, DeleteObject, DrawTextW, EndPaint, FillRect,
-    GetDC, GetTextExtentPoint32W, HFONT, HGDIOBJ, InvalidateRect, PAINTSTRUCT, ReleaseDC,
-    SelectObject, SetBkMode, SetTextColor, SetWindowRgn, TRANSPARENT,
+    BeginPaint, CreatePen, CreateRoundRectRgn, CreateSolidBrush, DeleteObject, DrawTextW, EndPaint,
+    FillRect, GetDC, GetStockObject, GetTextExtentPoint32W, HDC, HFONT, HGDIOBJ, InvalidateRect,
+    NULL_BRUSH, PAINTSTRUCT, PS_SOLID, ReleaseDC, RoundRect, SelectObject, SetBkMode, SetTextColor,
+    SetWindowRgn, TRANSPARENT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA,
     GetWindowLongPtrW, HWND_TOPMOST, MA_NOACTIVATE, RegisterClassW, SW_HIDE, SW_SHOWNOACTIVATE,
     SWP_NOACTIVATE, SetWindowLongPtrW, SetWindowPos, ShowWindow, WM_ERASEBKGND, WM_MOUSEACTIVATE,
-    WM_PAINT, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    WM_PAINT, WM_PRINTCLIENT, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_POPUP,
 };
 use windows::core::{Result, w};
 
-use crate::candidate_window::{blend_over, colorref, ensure_topmost, system_dark, work_area};
+use crate::candidate_window::{blend_over, colorref, ensure_topmost, mix, system_dark, work_area};
 use crate::fonts;
 
 /// 拼音条窗口句柄。
@@ -54,6 +57,16 @@ struct WindowState {
     visible: bool,
     rgn_size: (i32, i32),
     pos: RECT,
+    /// 与候选窗同一套背景效果：模糊 / 亚克力 / 液态玻璃。
+    border: bool,
+    backdrop: crate::backdrop::Backdrop,
+    blur_wanted: bool,
+    blur_radius: i32,
+    backdrop_mode: BackdropMode,
+    glass: (i32, i32, i32),
+    blur_allowed: bool,
+    /// 蒙在模糊层上的底色，alpha 就是不透明度
+    tint: Color,
 }
 
 impl CompositionWindow {
@@ -91,6 +104,14 @@ impl CompositionWindow {
                 visible: false,
                 rgn_size: (0, 0),
                 pos: RECT::default(),
+                border: true,
+                backdrop: Default::default(),
+                blur_wanted: false,
+                blur_radius: 0,
+                backdrop_mode: BackdropMode::Solid,
+                glass: (3, 8, 50),
+                blur_allowed: false,
+                tint: Color::rgba(28, 28, 30, 0.9),
             }));
 
             // DPI 意识跟随宿主，理由见 `candidate_window.rs` 建窗处那段注释
@@ -109,6 +130,13 @@ impl CompositionWindow {
                 None,
             )?;
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, state as isize);
+            // 和候选窗一样：抓屏前先把自己从截图里排除，否则会抓到上一帧的自己。
+            // 拿不到这个能力就退回实色绘制，宁可没有模糊也不糊出鬼影。
+            let blur_allowed = crate::backdrop::Backdrop::exclude_from_capture(hwnd);
+            if !blur_allowed {
+                tracing::info!("拼音条拿不到截图排除能力，背景模糊改成实色");
+            }
+            (*state).blur_allowed = blur_allowed;
             Ok(Self { hwnd, state })
         }
     }
@@ -134,14 +162,27 @@ impl CompositionWindow {
             let theme = appearance.theme(dark);
             let bg = appearance.background(dark);
             st.bg = blend_over(bg, if theme.is_dark() { 18 } else { 246 });
-            st.fg = theme.foreground.unwrap_or_else(|| {
-                if theme.is_dark() {
-                    Color::rgb(236, 236, 241)
-                } else {
-                    Color::rgb(28, 28, 30)
-                }
-            });
-            st.accent = theme.accent;
+            // 模糊层上的底色与候选窗同一公式：常规/亚克力按 0.7 比例，
+            // 液态玻璃按 0.28 比例，把后面的模糊纹理留出来
+            let mut tint = bg;
+            tint.a = if appearance.effective_mode(st.blur_allowed) == BackdropMode::Refraction {
+                (bg.a * 0.28).clamp(0.0, 0.35)
+            } else {
+                (bg.a * 0.7).clamp(0.0, 0.75)
+            };
+            st.tint = tint;
+            st.fg = crate::palette::foreground(
+                theme.foreground.unwrap_or_else(|| {
+                    if theme.is_dark() {
+                        Color::rgb(236, 236, 241)
+                    } else {
+                        Color::rgb(28, 28, 30)
+                    }
+                }),
+                st.bg,
+            );
+            st.accent = crate::palette::accent(theme.accent, st.bg);
+            st.border = appearance.border;
 
             let family = fonts::family(&appearance.ui_family);
             if st.font_family != family {
@@ -154,8 +195,16 @@ impl CompositionWindow {
                 st.font_size = size;
                 st.font_dirty = true;
             }
-            // 和候选窗同一把尺子：圆角也按 DPI 放大
+            // 和候选窗同一把尺子：圆角、模糊半径、玻璃参数都按 DPI 放大
             st.corner = (appearance.corner_radius * dpi_scale).round() as i32;
+            st.backdrop_mode = appearance.effective_mode(st.blur_allowed);
+            st.blur_wanted = st.backdrop_mode != BackdropMode::Solid && st.blur_allowed;
+            st.blur_radius = (appearance.blur_radius * dpi_scale).round().max(0.0) as i32;
+            st.glass = (
+                (appearance.glass_blur_radius * dpi_scale).round() as i32,
+                (appearance.glass_refraction * dpi_scale).round() as i32,
+                appearance.glass_highlight.round() as i32,
+            );
             layout(self.hwnd);
         }
     }
@@ -182,6 +231,15 @@ impl CompositionWindow {
                 right: x + st.width,
                 bottom: y + st.height,
             };
+            // 位置变了才重抓屏幕。窗口这时还没移动，抓的是「接下来要盖住的那块」
+            // 背后原来的画面；因为窗口已把自己排除出截图，就算它此刻正压在那儿，
+            // 抓到也不会是自己。和候选窗完全同一套刷新条件。
+            if st.blur_wanted {
+                st.backdrop
+                    .refresh(&rect, st.blur_radius, st.tint, st.backdrop_mode, st.glass);
+            } else if st.backdrop.is_active() {
+                st.backdrop.release();
+            }
             if rect != st.pos {
                 let _ = SetWindowPos(
                     self.hwnd,
@@ -210,6 +268,8 @@ impl CompositionWindow {
             if st.visible {
                 let _ = ShowWindow(self.hwnd, SW_HIDE);
                 st.visible = false;
+                // 藏起来后快照没用了，和候选窗一样释放
+                st.backdrop.release();
             }
         }
     }
@@ -280,6 +340,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 paint(hwnd);
                 LRESULT(0)
             }
+            // 离屏渲染：排版自检、截图工具和任务栏预览都走这条
+            WM_PRINTCLIENT => {
+                paint_to(hwnd, HDC(wparam.0 as *mut _));
+                LRESULT(0)
+            }
             // 点拼音条不该把焦点从正在打字的窗口抢走
             WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
             WM_ERASEBKGND => LRESULT(1),
@@ -290,9 +355,17 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
 
 unsafe fn paint(hwnd: HWND) {
     unsafe {
-        let st = &mut *state_of(hwnd);
         let mut ps = PAINTSTRUCT::default();
         let hdc = BeginPaint(hwnd, &mut ps);
+        paint_to(hwnd, hdc);
+        let _ = EndPaint(hwnd, &ps);
+    }
+}
+
+/// 把拼音条画到给定 DC 上。`WM_PAINT` 与 `WM_PRINTCLIENT` 共用这一份。
+unsafe fn paint_to(hwnd: HWND, hdc: HDC) {
+    unsafe {
+        let st = &mut *state_of(hwnd);
 
         if st.rgn_size != (st.width, st.height) {
             let rgn = CreateRoundRectRgn(
@@ -307,15 +380,37 @@ unsafe fn paint(hwnd: HWND) {
             st.rgn_size = (st.width, st.height);
         }
 
-        let bg = CreateSolidBrush(colorref(st.bg));
-        let rect = RECT {
-            left: 0,
-            top: 0,
-            right: st.width,
-            bottom: st.height,
-        };
-        FillRect(hdc, &rect, bg);
-        let _ = DeleteObject(HGDIOBJ(bg.0));
+        // 和候选窗一致：有模糊层就铺模糊层（底色已烘在里面），没有就刷实色。
+        if !st.backdrop.draw(hdc) {
+            let bg = CreateSolidBrush(colorref(st.bg));
+            let rect = RECT {
+                left: 0,
+                top: 0,
+                right: st.width,
+                bottom: st.height,
+            };
+            FillRect(hdc, &rect, bg);
+            let _ = DeleteObject(HGDIOBJ(bg.0));
+        }
+
+        // 外边框与候选窗同样处理：模糊在浅色桌面上边界会糊，描一圈细线界定范围。
+        if st.border {
+            let pen = CreatePen(PS_SOLID, 1, colorref(mix(st.fg, st.bg, 0.78)));
+            let old_pen = SelectObject(hdc, HGDIOBJ(pen.0));
+            let old_brush = SelectObject(hdc, GetStockObject(NULL_BRUSH));
+            let _ = RoundRect(
+                hdc,
+                0,
+                0,
+                st.width - 1,
+                st.height - 1,
+                st.corner * 2,
+                st.corner * 2,
+            );
+            SelectObject(hdc, old_brush);
+            SelectObject(hdc, old_pen);
+            let _ = DeleteObject(HGDIOBJ(pen.0));
+        }
 
         let font = if st.font.is_invalid() || st.font_size_built != st.font_size {
             fonts::create(st.font_size, &st.font_family)
@@ -365,7 +460,6 @@ unsafe fn paint(hwnd: HWND) {
         if font != st.font {
             let _ = DeleteObject(HGDIOBJ(font.0));
         }
-        let _ = EndPaint(hwnd, &ps);
     }
 }
 

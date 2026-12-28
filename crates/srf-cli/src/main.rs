@@ -1154,6 +1154,7 @@ fn install(
     println!();
     println!("已安装。按 Win+Space（或点任务栏输入法图标）选「DLZ-SRF 中文输入法」。");
     println!("首次切过去时引擎要读词库，约 1 秒后开始出候选。");
+    println!("如果刚完成升级，请重启已打开的应用或重新登录 Windows，让新版输入法界面生效。");
     println!("安装目录：{}", root.display());
     println!("启动器  ：{}", root.join(install::LAUNCHER_NAME).display());
     println!("配置文件：{}", config_path.display());

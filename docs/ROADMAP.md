@@ -13,10 +13,10 @@
 | 55 万词条词库、波束搜索、bigram、用户学习 | `srf-engine` |
 | 词级语言模型（Rime octagram `.gram`）| `srf-engine` + `srf-data/src/gram.rs` |
 | 简拼、混拼、整句、无限翻页 | `srf-engine` + `srf-tip` |
-| 强制分词（单引号）、音节分隔显示、拼音内光标 | `session.rs`、`syllable.rs` |
+| 强制分词（单引号）、音节分隔显示、拼音内光标（左右键按音节跳转）| `session.rs`、`syllable.rs` |
 | 逐字组词：段落候选、首字候选、整句学习 | `lib.rs` `prefix_candidates()` |
 | 中文标点成对补全、反引号、引号交替 | `srf-ui/src/keys.rs`、`srf-tip/src/edit.rs` |
-| 中文模式末尾原样英文候选 | `lib.rs` `candidates()` |
+| 英文候选（第 4 位起列英文词库补全、已学英文词与原样字母，参与学习升权）| `lib.rs` `candidates()`、`learning.rs` |
 | Shift 单击切中英文、全角/半角、Shift+Space | `srf-tip/src/state.rs` |
 | 候选窗（GDI）、光标跟随、点击上屏、方向键高亮 | `srf-ui/src/candidate_window.rs` |
 | 通知区托盘图标（右键「设置」/「退出」，可在设置里关掉）| `srf-ui/src/tray.rs`、`srf-cli` `tray` |
@@ -24,6 +24,7 @@
 | 候选窗背景模糊（抓屏 + 三遍盒式模糊，跟着不透明度走）| `srf-ui/src/backdrop.rs`，设置界面「背景模糊」「模糊半径」|
 | 候选横排 / 竖排（竖排一行一词，点整行都选中）| `srf-ui/src/candidate_window.rs` `layout()`，`examples/candidates.rs` 可单独预览 |
 | 中英混输开关（关掉后候选里不再附原样英文）| `srf-engine` `candidates()`，设置界面「中英混输」|
+| 右键候选窗打开设置/关于前撤销组字（文档不留已打拼音）| `candidate_window.rs` `set_dismiss_handler()`、`srf-tip` `discard_composition()` |
 | 时间感知排序（早上先出「早上」，深夜先出「晚安」）| `srf-engine` `TimeSlot`/`time_bonus()`，`srf-cli` 每轮按时钟刷新；`DLZ-SRF type --hour N` 可对照 |
 | 自造词（打全拼选了词库外的新词，下次它就成了候选）| `srf-engine` `learn_phrase()`/`canonical_syllables()`、`Learning` 的 `u` 行、`srf-ipc` `Op::LearnPhrase` |
 | 输入统计（每日字数、上屏次数、打字速度）| `crates/srf-stats`，`srf-cli` `serve` 收 `Op::Stats`，`srf stats` 查看 |

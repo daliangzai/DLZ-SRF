@@ -665,16 +665,8 @@ impl Engine {
         if lattice.is_empty() {
             let mut out = Vec::new();
             self.apply_plugins(&normalized, &mut out, limit);
-            if out.is_empty()
-                || (self.config.enable_mixed_en && !out.iter().any(|c| c.text == input))
-            {
-                out.push(Candidate {
-                    text: input.to_string(),
-                    score: 0.0,
-                    kind: CandidateKind::English,
-                    consumed: n,
-                });
-            }
+            let english = self.english_candidates(input, limit);
+            self.place_english(input, &mut out, english, limit);
             return out;
         }
         let mut out = self.search(&normalized, &lattice);
@@ -815,42 +807,21 @@ impl Engine {
             // 音节展开。
             out = self.partial_syllable_candidates(&normalized, lattice.prefix_len, limit);
         }
-        if out.is_empty() && !lattice.complete {
-            // 打了一半还没成形：原样透传，让 UI 显示输入串
-            out.push(Candidate {
-                text: input.to_string(),
-                score: 0.0,
-                kind: CandidateKind::English,
-                consumed: n,
-            });
-        }
         // 学习层自造词可能用全拼、简拼或任意混拼打出；按实际缩写数算分补进候选，
         // 覆盖混拼索引/枚举因全拼优先剪枝或音节数上限漏掉的形态。
         self.merge_self_made_phrases(&normalized, &mut out);
-        // 插件候选：自定义短语置顶，日期固定第 3 位，英文词库补在尾部（都受 limit 约束）
+        // 插件候选：自定义短语置顶，日期固定第 3 位（都受 limit 约束）
         self.apply_plugins(&normalized, &mut out, limit);
-        out.truncate(limit);
-        // 中文输入里也给一个英文候选：搜狗把原样字母挂在候选表末尾，想打出这串
-        // 英文选它就行，不用切到英文再打回来。追加在 `limit` 之后，所以它永远
-        // 落在最后一个位置，不挤占中文候选。
-        //
-        // 「中英混输」关掉时这条也一起去掉：关掉这个开关的用户要的是
-        // 「候选里全是中文」，留着一条英文反而碍眼。
-        if self.config.enable_mixed_en && !out.iter().any(|c| c.text == input) {
-            out.push(Candidate {
-                text: input.to_string(),
-                score: 0.0,
-                kind: CandidateKind::English,
-                consumed: n,
-            });
-        }
+        // 英文候选和中文候选一起参与学习升权，但只能从第 4 位（下标 3）开始出现。
+        // 中英混输关掉时只去掉原样字母，英文词库补全仍按开关走。
+        let english = self.english_candidates(input, limit);
+        self.place_english(input, &mut out, english, limit);
         out
     }
 
-    /// 把自定义短语、日期/农历、英文词库候选并入 `out`。
+    /// 把自定义短语、日期/农历并入 `out`。
     ///
-    /// 排列固定：自定义短语在最前；日期/农历从下标 2（第三个）开始插；
-    /// 英文词库补在普通候选之后，只占用剩余名额。
+    /// 排列固定：自定义短语在最前；日期/农历从下标 2（第三个）开始插。
     fn apply_plugins(&self, input: &str, out: &mut Vec<Candidate>, limit: usize) {
         if limit == 0 {
             return;
@@ -890,35 +861,100 @@ impl Engine {
                 insert_at = at + 1;
             }
         }
+    }
+
+    /// 英文候选：已学英文词、英文词库补全、原样字母，统一按学习分从高到低排。
+    ///
+    /// 选中次数与右键调权都经 `learning.boost` 进入 `score`，英文候选因此和
+    /// 中文候选一样可以被顶到前面；具体能出现在哪些位置由 [`place_english`] 约束。
+    fn english_candidates(&self, input: &str, limit: usize) -> Vec<Candidate> {
+        if limit == 0 {
+            return Vec::new();
+        }
+        let consumed = input.len();
+        let mut out = Vec::new();
         if self.config.enable_en_dict {
-            // 英文词库留出末尾最多 3 个名额：中文候选常把整页填满，不预留的话
-            // 英文单词永远挤不进第一屏，这个开关就等于没开。
             let words: Vec<String> = self
                 .learning
                 .english_prefix(input, 3)
                 .into_iter()
                 .chain(en_dict::prefix_candidates(input, 3))
-                .filter(|w| !out.iter().any(|c| c.text.eq_ignore_ascii_case(w)))
                 .collect();
-            if !words.is_empty() {
-                let mut seen = std::collections::HashSet::new();
-                let words: Vec<_> = words
-                    .into_iter()
-                    .filter(|w| seen.insert(w.to_ascii_lowercase()))
-                    .take(3)
-                    .collect();
-                let keep = limit.saturating_sub(words.len());
-                out.truncate(keep);
-                for word in words {
-                    out.push(Candidate {
-                        text: word,
-                        score: 0.0,
-                        kind: CandidateKind::English,
-                        consumed,
-                    });
+            let mut seen = std::collections::HashSet::new();
+            for word in words {
+                if !seen.insert(word.to_ascii_lowercase()) {
+                    continue;
+                }
+                let score = self.learning.boost(&word);
+                out.push(Candidate {
+                    text: word,
+                    score,
+                    kind: CandidateKind::English,
+                    consumed,
+                });
+                if out.len() >= 3 {
+                    break;
                 }
             }
         }
+        // 中文输入里也给一个原样字母候选，想直接打出这串英文时选它即可。
+        // 中英混输关掉时这条去掉。
+        if self.config.enable_mixed_en && !out.iter().any(|c| c.text == input) {
+            out.push(Candidate {
+                text: input.to_string(),
+                score: self.learning.boost(input),
+                kind: CandidateKind::English,
+                consumed,
+            });
+        }
+        // 学习分高的排前面；同分保持原顺序（已学词/词库词在前，原样字母在后）
+        out.sort_by(|a, b| b.score.total_cmp(&a.score));
+        out
+    }
+
+    /// 把英文候选放进总候选表：英文只能出现在第 4 位及以后（下标 ≥ 3）。
+    ///
+    /// 前三位凑满非英文候选时，英文候选从下标 3 开始插入，其余中文候选顺延；
+    /// 不足三位时没有合法的英文位置，就不列英文（原样字母仍可用回车直接上屏）。
+    /// 一个非英文候选都没有（纯英文或乱码）时直接透传英文候选，原样字母排第一。
+    fn place_english(
+        &self,
+        input: &str,
+        out: &mut Vec<Candidate>,
+        english: Vec<Candidate>,
+        limit: usize,
+    ) {
+        const ENGLISH_MIN_INDEX: usize = 3;
+        let mut english: Vec<Candidate> = english
+            .into_iter()
+            .filter(|c| !out.iter().any(|old| old.text.eq_ignore_ascii_case(&c.text)))
+            .collect();
+        if out.is_empty() {
+            if english.is_empty() && limit > 0 {
+                // 兜底：没有任何候选时仍把原样字母透传出去，屏幕上才有东西
+                english.push(Candidate {
+                    text: input.to_string(),
+                    score: 0.0,
+                    kind: CandidateKind::English,
+                    consumed: input.len(),
+                });
+            }
+            if let Some(pos) = english.iter().position(|c| c.text == input) {
+                let raw = english.remove(pos);
+                english.insert(0, raw);
+            }
+            out.extend(english);
+            out.truncate(limit);
+            return;
+        }
+        if limit <= ENGLISH_MIN_INDEX || out.len() < ENGLISH_MIN_INDEX {
+            out.truncate(limit);
+            return;
+        }
+        let tail = out.split_off(ENGLISH_MIN_INDEX);
+        out.extend(english);
+        out.extend(tail);
+        out.truncate(limit);
     }
 
     /// 按音节切分的位置（字节下标，升序，不含 0 与末尾）。
@@ -2733,9 +2769,21 @@ mod tests {
     fn raw_letters_are_offered_as_english_candidate() {
         let e = build();
         let c = e.candidates("nihao", 9);
-        let last = c.last().expect("至少有一个候选");
-        assert_eq!(last.text, "nihao", "原样字母要挂在候选表末尾: {c:?}");
-        assert_eq!(last.kind, CandidateKind::English);
+        // 前三位必须是非英文候选；原样字母从第 4 位（下标 3）开始出现
+        assert!(
+            c[..3].iter().all(|x| x.kind != CandidateKind::English),
+            "前三位不能出现英文候选: {c:?}"
+        );
+        let raw = c
+            .iter()
+            .find(|x| x.text == "nihao")
+            .expect("原样字母要在候选表里");
+        assert_eq!(raw.kind, CandidateKind::English);
+        assert_eq!(raw.score, 0.0);
+        assert!(
+            c.iter().position(|x| x.text == "nihao").unwrap() >= 3,
+            "原样字母只能在第 4 位及以后: {c:?}"
+        );
         // 中文候选照旧排在最前面
         assert_eq!(c[0].text, "你好", "{c:?}");
     }
@@ -2847,18 +2895,81 @@ mod tests {
         let c = e.candidates("h", 9);
         assert_eq!(c[0].text, "好", "{c:?}");
         assert!(c.iter().any(|x| x.text == "耗"), "{c:?}");
-        // 原样字母只出现在最后一位，前面的候选都是字
-        assert_eq!(
-            c.last().map(|x| x.kind),
-            Some(CandidateKind::English),
+        // 非英文候选不足三位，排不进第 4 位：英文候选（原样字母）不列出
+        assert_eq!(hits.len(), 2, "h 应给出 hao 下的两个字: {c:?}");
+        assert!(
+            c.iter().all(|x| x.kind != CandidateKind::English),
+            "前三位凑不满时不该出现英文候选: {c:?}"
+        );
+    }
+
+    #[test]
+    fn english_candidates_never_occupy_the_first_three_slots() {
+        let mut e = build();
+        // 用 aban 这类英文前缀：词库补全与原样字母都只能从第 4 位开始
+        e.set_phrases(phrase::PhraseBook::parse(
+            "阿办\taban\t1\n阿班\taban\t1\n阿版\taban\t1\n",
+        ));
+        let c = e.candidates("aban", 9);
+        assert!(c.len() <= 9 && c.len() >= 6, "{c:?}");
+        assert!(
+            c[..3].iter().all(|x| x.kind != CandidateKind::English),
             "{c:?}"
+        );
+        let english: Vec<_> = c
+            .iter()
+            .enumerate()
+            .filter(|(_, x)| x.kind == CandidateKind::English)
+            .collect();
+        assert!(english.len() >= 2, "英文候选要真正列进候选表: {c:?}");
+        assert!(
+            english.iter().all(|(i, _)| *i >= 3),
+            "英文候选只能出现在第 4 位及以后: {c:?}"
         );
         assert!(
-            c[..c.len() - 1]
-                .iter()
-                .all(|x| x.kind != CandidateKind::English),
-            "{c:?}"
+            english.iter().any(|(_, x)| x.text == "abandon"),
+            "英文词库补全要在候选表里: {c:?}"
         );
+        assert!(
+            english.iter().any(|(_, x)| x.text == "aban"),
+            "原样字母要在候选表里: {c:?}"
+        );
+        // 限制成 3 个候选时没有英文的位置
+        let short = e.candidates("aban", 3);
+        assert_eq!(short.len(), 3);
+        assert!(
+            short.iter().all(|x| x.kind != CandidateKind::English),
+            "{short:?}"
+        );
+    }
+
+    #[test]
+    fn english_candidates_are_promoted_by_learning_and_weight() {
+        let mut e = build();
+        e.set_phrases(phrase::PhraseBook::parse(
+            "阿办\taban\t1\n阿班\taban\t1\n阿版\taban\t1\n",
+        ));
+        // 给英文词库里的两个字各加一次权重差：被提升的排到英文候选最前
+        e.adjust_weight("abandoned", true);
+        let c = e.candidates("aban", 9);
+        let first_english = c
+            .iter()
+            .position(|x| x.kind == CandidateKind::English)
+            .expect("应有英文候选");
+        assert!(first_english >= 3, "{c:?}");
+        assert_eq!(c[first_english].text, "abandoned", "{c:?}");
+        assert!(c[first_english].score > 0.0, "{c:?}");
+
+        // 连续选中原样字母「aban」后，它的学习分反超被调过权的词库词
+        for _ in 0..40 {
+            e.observe("aban", None);
+        }
+        let c = e.candidates("aban", 9);
+        let first_english = c
+            .iter()
+            .position(|x| x.kind == CandidateKind::English)
+            .expect("应有英文候选");
+        assert_eq!(c[first_english].text, "aban", "{c:?}");
     }
 
     #[test]

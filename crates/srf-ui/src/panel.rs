@@ -255,15 +255,19 @@ fn apply_theme(hwnd: HWND, st: &mut PanelState, appearance: &Appearance) {
         appearance.background(dark),
         if theme.is_dark() { 18 } else { 246 },
     );
-    st.fg = theme.foreground.unwrap_or_else(|| {
-        if theme.is_dark() {
-            Color::rgb(236, 236, 241)
-        } else {
-            Color::rgb(28, 28, 30)
-        }
-    });
-    st.dim = mix(st.fg, st.bg, 0.45);
-    st.accent = theme.accent;
+    st.fg = crate::palette::foreground(
+        theme.foreground.unwrap_or_else(|| {
+            if theme.is_dark() {
+                Color::rgb(236, 236, 241)
+            } else {
+                Color::rgb(28, 28, 30)
+            }
+        }),
+        st.bg,
+    );
+    st.dim = crate::palette::hint(st.fg, st.bg, 0.35);
+    // 面板上的拼音、高亮候选和光标都用主题色，和候选窗一样按底色校正对比度
+    st.accent = crate::palette::accent(theme.accent, st.bg);
 
     let dpi_scale = crate::dpi::scale(hwnd);
     // 圆角和候选窗同一把尺子：不按 DPI 放大，150% 下就成了直角
@@ -826,11 +830,6 @@ unsafe fn paint(hwnd: HWND) {
 
 unsafe fn state_of(hwnd: HWND) -> *mut PanelState {
     unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut PanelState }
-}
-
-fn mix(a: Color, b: Color, t: f32) -> Color {
-    let f = |x: u8, y: u8| ((x as f32 * t) + (y as f32 * (1.0 - t))).round() as u8;
-    Color::rgb(f(a.r, b.r), f(a.g, b.g), f(a.b, b.b))
 }
 
 /// 把文字写进剪贴板。面板关掉之后再调用也安全。

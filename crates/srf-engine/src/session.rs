@@ -7,6 +7,7 @@
 //! [`Key`]，处理结果告诉调用方"该刷新候选"还是"该上屏"。
 
 use crate::Candidate;
+use crate::syllable::SyllableTable;
 
 /// 输入法认为的一个键。TIP 负责把虚拟键码翻译成它。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -108,6 +109,8 @@ pub struct Session {
     candidates: Vec<Candidate>,
     page: usize,
     page_size: usize,
+    /// 分词表：左右键按它算分词落点，与组字显示的分隔符保持一致。
+    table: SyllableTable,
     /// 上一次上屏的词，用于搭配学习。
     last_committed: Option<String>,
     /// 本次组字里已经逐段上屏的文字。整串上屏时把它和最后一段合起来
@@ -131,6 +134,7 @@ impl Session {
             candidates: Vec::new(),
             page: 0,
             page_size: page_size.clamp(1, 9),
+            table: SyllableTable::new(&[]),
             last_committed: None,
             committed: String::new(),
             committed_pinyin: String::new(),
@@ -166,6 +170,11 @@ impl Session {
         let first = self.page * self.page_size;
         self.page_size = size;
         self.page = first / size;
+    }
+
+    /// 换用与组字显示一致的分词表（模糊音规则随配置热更新）。
+    pub fn set_syllable_table(&mut self, table: SyllableTable) {
+        self.table = table;
     }
 
     pub fn input(&self) -> &str {
@@ -284,16 +293,21 @@ impl Session {
                 if !self.is_active() {
                     return Outcome::PassThrough;
                 }
-                // 在组字区里挪插入点，像编辑普通文本那样改拼音
-                if self.caret == 0 {
-                    // 已经在最前：吞掉，别让应用把光标移到组字外面
-                    Outcome::Updated
-                } else {
-                    self.caret -= 1;
-                    // 候选跟着光标走：挪一位就重查光标左边那段
+                // 按分词移动光标：跳到严格在当前光标之前的上一个落点，也就是
+                // 前一分词的末尾（`ni|hao` 按一次左键到 `ni` 末尾，再按到开头）。
+                if let Some(pos) = self
+                    .table
+                    .cursor_stops(&self.input)
+                    .into_iter()
+                    .rev()
+                    .find(|&p| p < self.caret)
+                {
+                    self.caret = pos;
+                    // 候选跟着光标走：挪到新落点就重查光标左边那段
                     self.refresh(source);
-                    Outcome::Updated
                 }
+                // 已经在最前：吞掉，别让应用把光标移到组字外面
+                Outcome::Updated
             }
             Key::Right => {
                 if !self.is_active() {
@@ -303,8 +317,17 @@ impl Session {
                     // 已经在末尾：往右翻页，和搜狗一样
                     self.handle(Key::PageDown, source)
                 } else {
-                    self.caret += 1;
-                    self.refresh(source);
+                    // 按分词移动光标：跳到严格在当前光标之后的下一个落点，
+                    // 也就是当前或下一分词的末尾。
+                    if let Some(pos) = self
+                        .table
+                        .cursor_stops(&self.input)
+                        .into_iter()
+                        .find(|&p| p > self.caret)
+                    {
+                        self.caret = pos;
+                        self.refresh(source);
+                    }
                     Outcome::Updated
                 }
             }
@@ -758,9 +781,9 @@ mod tests {
         let mut eng = engine();
         let mut sess = Session::new(9);
         type_str("nihao", &mut sess, &mut eng);
-        for _ in 0..3 {
-            sess.handle(Key::Left, &mut eng);
-        }
+        // 左键按分词移动：一次就从末尾跳到 `ni` 末尾
+        assert_eq!(sess.handle(Key::Left, &mut eng), Outcome::Updated);
+        assert_eq!(sess.caret(), 2);
         let first = sess
             .page_candidates()
             .iter()
@@ -787,9 +810,8 @@ mod tests {
         };
         let mut sess = Session::new(9);
         type_str("nihao", &mut sess, &mut rec.engine);
-        for _ in 0..3 {
-            sess.handle(Key::Left, &mut rec);
-        }
+        assert_eq!(sess.handle(Key::Left, &mut rec), Outcome::Updated);
+        assert_eq!(sess.caret(), 2);
         let first = sess
             .page_candidates()
             .iter()
@@ -813,9 +835,9 @@ mod tests {
         let mut eng = engine();
         let mut sess = Session::new(9);
         type_str("nihaohao", &mut sess, &mut eng);
-        for _ in 0..6 {
-            sess.handle(Key::Left, &mut eng);
-        }
+        // 按分词左移两次：haohao 末尾 → hao 末尾 → ni 末尾
+        assert_eq!(sess.handle(Key::Left, &mut eng), Outcome::Updated);
+        assert_eq!(sess.handle(Key::Left, &mut eng), Outcome::Updated);
         assert_eq!(sess.caret(), 2);
         let first = sess
             .page_candidates()
@@ -826,9 +848,9 @@ mod tests {
             sess.commit_candidate(first, &mut eng),
             Outcome::CommitPartial { .. }
         ));
-        for _ in 0..3 {
-            sess.handle(Key::Left, &mut eng);
-        }
+        // 剩下 haohao，光标在末尾；左键一次落到第一个 hao 末尾
+        assert_eq!(sess.handle(Key::Left, &mut eng), Outcome::Updated);
+        assert_eq!(sess.caret(), 3);
         let second = sess
             .page_candidates()
             .iter()
@@ -912,16 +934,18 @@ mod tests {
         let mut eng = engine();
         let mut sess = Session::new(9);
         type_str("nihao", &mut sess, &mut eng);
-        // 光标挪到中间：删的是右边那个字母
+        // 左键按分词移到 `ni` 末尾，Delete 删的是右边那个音节的首字母
         assert_eq!(sess.handle(Key::Left, &mut eng), Outcome::Updated);
-        assert_eq!(sess.handle(Key::Left, &mut eng), Outcome::Updated);
-        assert_eq!(sess.input(), "nihao");
+        assert_eq!(sess.caret(), 2);
         assert_eq!(sess.handle(Key::Delete, &mut eng), Outcome::Updated);
-        assert_eq!(sess.input(), "nihao".replace('a', ""));
-        // 删到空就取消组字：每次删完把光标往回挪一位，Delete 才会继续往后吃
+        assert_eq!(sess.input(), "niao", "应删掉光标后的 h");
+        // 光标移到最前，连续 Delete 把剩下的字母删空，组字取消
+        for _ in 0..2 {
+            sess.handle(Key::Left, &mut eng);
+        }
+        assert_eq!(sess.caret(), 0);
         for _ in 0..4 {
             let _ = sess.handle(Key::Delete, &mut eng);
-            let _ = sess.handle(Key::Left, &mut eng);
         }
         assert!(!sess.is_active(), "删空后应退出组字：{:?}", sess.input());
     }
@@ -1021,21 +1045,29 @@ mod tests {
         type_str("nihao", &mut sess, &mut eng);
         assert_eq!(sess.caret(), 5, "打完字插入点在末尾");
 
-        // 往左两次：插入点落在 ni 后面
-        sess.handle(Key::Left, &mut eng);
-        sess.handle(Key::Left, &mut eng);
-        assert_eq!(sess.caret(), 3);
+        // 左键按分词移动：末尾 → ni 末尾 → 开头，再按停在开头
         assert_eq!(sess.handle(Key::Left, &mut eng), Outcome::Updated);
-        assert_eq!(sess.handle(Key::Left, &mut eng), Outcome::Updated);
-        assert_eq!(sess.caret(), 1);
-
-        // 在插入点补一个字母，再退格删掉它
-        sess.handle(Key::Char('a'), &mut eng);
-        assert_eq!(sess.input(), "naihao");
         assert_eq!(sess.caret(), 2);
+        assert_eq!(sess.handle(Key::Left, &mut eng), Outcome::Updated);
+        assert_eq!(sess.caret(), 0);
+        assert_eq!(sess.handle(Key::Left, &mut eng), Outcome::Updated);
+        assert_eq!(sess.caret(), 0);
+
+        // 右键按分词回到末尾：开头 → ni 末尾 → 末尾
+        assert_eq!(sess.handle(Key::Right, &mut eng), Outcome::Updated);
+        assert_eq!(sess.caret(), 2);
+        assert_eq!(sess.handle(Key::Right, &mut eng), Outcome::Updated);
+        assert_eq!(sess.caret(), 5);
+
+        // 在 ni 末尾插入一个字母，再退格删掉它
+        sess.handle(Key::Left, &mut eng);
+        assert_eq!(sess.caret(), 2);
+        sess.handle(Key::Char('a'), &mut eng);
+        assert_eq!(sess.input(), "niahao");
+        assert_eq!(sess.caret(), 3);
         sess.handle(Key::Backspace, &mut eng);
         assert_eq!(sess.input(), "nihao");
-        assert_eq!(sess.caret(), 1);
+        assert_eq!(sess.caret(), 2);
 
         // 往右回到末尾，再往右就是翻页（页数够才生效）
         for _ in 0..10 {
@@ -1045,6 +1077,46 @@ mod tests {
             sess.handle(Key::Right, &mut eng);
         }
         assert_eq!(sess.caret(), sess.input().len());
+    }
+
+    #[test]
+    fn left_right_follow_syllables_manual_separators_and_unfinished_tail() {
+        let mut eng = engine();
+        let mut sess = Session::new(9);
+        type_str("zhegeci", &mut sess, &mut eng);
+        // 三个音节的末尾分别是 3、5、7；左键逐段跳到前一分词末尾
+        for want in [5, 3, 0] {
+            sess.handle(Key::Left, &mut eng);
+            assert_eq!(sess.caret(), want);
+        }
+        sess.handle(Key::Left, &mut eng);
+        assert_eq!(sess.caret(), 0, "开头再按左键不动");
+        for want in [3, 5, 7] {
+            sess.handle(Key::Right, &mut eng);
+            assert_eq!(sess.caret(), want);
+        }
+
+        // 手打分隔符：落点在各段末尾
+        let mut eng = engine();
+        let mut sess = Session::new(9);
+        type_str("zhe'ge'ci", &mut sess, &mut eng);
+        for want in [6, 3, 0] {
+            sess.handle(Key::Left, &mut eng);
+            assert_eq!(sess.caret(), want);
+        }
+        for want in [3, 6, 9] {
+            sess.handle(Key::Right, &mut eng);
+            assert_eq!(sess.caret(), want);
+        }
+
+        // 末尾切不开的尾巴按一段算，左键落在它前面
+        let mut eng = engine();
+        let mut sess = Session::new(9);
+        type_str("zhegec", &mut sess, &mut eng);
+        for want in [5, 3, 0] {
+            sess.handle(Key::Left, &mut eng);
+            assert_eq!(sess.caret(), want);
+        }
     }
 
     #[test]
@@ -1070,9 +1142,7 @@ mod tests {
         assert!(sess.candidates().iter().any(|c| c.text == "你好"));
 
         // 光标挪到 `ni` 后面：候选只剩这一段，选中只上屏「你」，`hao` 继续组字
-        for _ in 0..3 {
-            sess.handle(Key::Left, &mut eng);
-        }
+        assert_eq!(sess.handle(Key::Left, &mut eng), Outcome::Updated);
         assert_eq!(sess.caret(), 2);
         let first = sess.page_candidates()[0].text.clone();
         assert!(

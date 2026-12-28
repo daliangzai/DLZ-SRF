@@ -7,12 +7,15 @@ pub mod dpi;
 pub mod fonts;
 pub mod icon;
 pub mod keys;
+mod palette;
 pub mod panel;
 pub mod panel_host;
 pub mod settings_window;
 pub mod tray;
 
-pub use candidate_window::{CandidateWindow, set_pick_handler, set_weight_handler};
+pub use candidate_window::{
+    CandidateWindow, set_dismiss_handler, set_pick_handler, set_weight_handler,
+};
 pub use composition_window::CompositionWindow;
 pub use panel::{PastePanel, copy_to_clipboard};
 

@@ -73,6 +73,18 @@ fn on_weight(index: usize, raise: bool) {
     });
 }
 
+/// 右键候选窗打开设置/关于前：把当前组字从文档里撤掉，不留拼音。
+fn on_dismiss() {
+    CURRENT.with(|slot| {
+        if let Some(shared) = slot.borrow().as_ref()
+            && let Ok(mut st) = shared.try_borrow_mut()
+        {
+            crate::log::log("打开设置前撤销组字");
+            st.discard_composition();
+        }
+    });
+}
+
 /// 文本服务本体。
 #[implement(ITfTextInputProcessor, ITfTextInputProcessorEx, Agile = false)]
 pub struct TextService {
@@ -159,6 +171,7 @@ impl TextService {
         CURRENT.with(|slot| *slot.borrow_mut() = Some(self.state.clone()));
         srf_ui::set_pick_handler(Some(on_pick));
         srf_ui::set_weight_handler(Some(on_weight));
+        srf_ui::set_dismiss_handler(Some(on_dismiss));
 
         // 组字被应用终止、文档焦点切换：两个被动通知，只用来同步内存状态
         {
@@ -216,10 +229,11 @@ impl TextService {
         st.key_sink = None;
         st.doc_sink = None;
         st.comp_sink = None;
+        // 卸载/切走前先把文档里的组字撤掉，别让拼音固化成正文
+        st.discard_composition();
         st.thread_mgr = None;
         st.context = None;
         st.compartment = None;
-        st.session.cancel();
         st.composition = None;
         st.caret = None;
         st.pending_pair = None;
@@ -230,6 +244,7 @@ impl TextService {
         CURRENT.with(|slot| *slot.borrow_mut() = None);
         srf_ui::set_pick_handler(None);
         srf_ui::set_weight_handler(None);
+        srf_ui::set_dismiss_handler(None);
         Ok(())
     }
 }

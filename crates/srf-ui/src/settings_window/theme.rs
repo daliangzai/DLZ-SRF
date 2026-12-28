@@ -273,6 +273,32 @@ mod tests {
     }
 
     #[test]
+    fn every_accent_swatch_stays_readable_on_dark_light_and_custom_backgrounds() {
+        let bgs = [
+            ("dark", srf_config::Color::rgb(28, 28, 30)),
+            ("light", srf_config::Color::rgb(250, 250, 252)),
+            ("custom", srf_config::Color::rgb(48, 56, 65)),
+        ];
+        for (i, &(_, rgb)) in ACCENT_SWATCHES.iter().enumerate() {
+            let raw = srf_config::Color::rgb(rgb.0, rgb.1, rgb.2);
+            for (label, bg) in bgs {
+                // 对比度校正后（即真实候选窗里画出来的）必须达标
+                let fixed = crate::palette::accent(raw, bg);
+                assert!(
+                    fixed.contrast_ratio(bg) >= crate::palette::HIGHLIGHT_CONTRAST,
+                    "swatch {i} on {label}: {:.2}",
+                    fixed.contrast_ratio(bg)
+                );
+                // 亮色在高对比底色上要往底色对面调，不能仍糊在底色里
+                assert!(
+                    fixed.contrast_ratio(bg) >= raw.contrast_ratio(bg),
+                    "swatch {i} on {label} 校正后反而更差"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn colorref_is_bgr() {
         // COLORREF 是 0x00BBGGRR：内存低字节是红
         let c = Rgb(0x12, 0x34, 0x56).colorref();

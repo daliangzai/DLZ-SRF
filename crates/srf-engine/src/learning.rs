@@ -49,7 +49,8 @@ impl Learning {
         self.words.len()
     }
 
-    /// 已上屏至少三次的英文词，供英文前缀补全使用。
+    /// 已上屏至少三次的英文词，供英文前缀补全使用；按学习分（次数 + 右键调权）
+    /// 从高到低排，和中文候选的升权口径一致。
     pub fn english_prefix(&self, prefix: &str, limit: usize) -> Vec<String> {
         if prefix.len() < 2 || limit == 0 || !prefix.bytes().all(|b| b.is_ascii_alphabetic()) {
             return Vec::new();
@@ -65,7 +66,12 @@ impl Learning {
                     && word.to_ascii_lowercase().starts_with(&prefix)
             })
             .collect();
-        matches.sort_by(|a, b| b.1.cmp(a.1).then_with(|| a.0.cmp(b.0)));
+        matches.sort_by(|a, b| {
+            self.boost(b.0)
+                .total_cmp(&self.boost(a.0))
+                .then_with(|| b.1.cmp(a.1))
+                .then_with(|| a.0.cmp(b.0))
+        });
         matches
             .into_iter()
             .take(limit)

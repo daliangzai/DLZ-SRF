@@ -52,6 +52,57 @@ impl Color {
         };
         0.2126 * f(self.r) + 0.7152 * f(self.g) + 0.0722 * f(self.b)
     }
+
+    /// WCAG 相对对比度，1.0–21.0。文字相对背景一般要求至少 4.5。
+    pub fn contrast_ratio(self, other: Color) -> f32 {
+        let a = self.luminance();
+        let b = other.luminance();
+        let (hi, lo) = if a >= b { (a, b) } else { (b, a) };
+        (hi + 0.05) / (lo + 0.05)
+    }
+
+    /// 保证前景色在 `bg` 上至少有 `min_ratio` 的对比度。
+    ///
+    /// 已经达标就原样返回；不达标时往底色对面那头调——深底向白、浅底向黑，
+    /// 二分出刚好达标的最小偏移，尽量保住主题色相。带 alpha 的颜色先按底色
+    /// 合成再判断，因为实际看到的就是合成后的颜色。
+    pub fn ensure_contrast(self, bg: Color, min_ratio: f32) -> Color {
+        let a = self.a.clamp(0.0, 1.0);
+        let fg = if a >= 1.0 {
+            Color::rgb(self.r, self.g, self.b)
+        } else {
+            let over = |x: u8, y: u8| (x as f32 * a + y as f32 * (1.0 - a)).round() as u8;
+            Color::rgb(over(self.r, bg.r), over(self.g, bg.g), over(self.b, bg.b))
+        };
+        if fg.contrast_ratio(bg) >= min_ratio {
+            return fg;
+        }
+        // 白、黑哪个在底色上对比度更高就往哪边调
+        let toward_white =
+            Color::rgb(255, 255, 255).contrast_ratio(bg) > Color::rgb(0, 0, 0).contrast_ratio(bg);
+        let endpoint = if toward_white { 255.0 } else { 0.0 };
+        let shade = |t: f32| {
+            let ch = |v: u8| {
+                (v as f32 + (endpoint - v as f32) * t)
+                    .round()
+                    .clamp(0.0, 255.0) as u8
+            };
+            Color::rgb(ch(fg.r), ch(fg.g), ch(fg.b))
+        };
+        if shade(1.0).contrast_ratio(bg) < min_ratio {
+            return shade(1.0);
+        }
+        let (mut lo, mut hi) = (0.0_f32, 1.0_f32);
+        for _ in 0..20 {
+            let mid = (lo + hi) * 0.5;
+            if shade(mid).contrast_ratio(bg) >= min_ratio {
+                hi = mid;
+            } else {
+                lo = mid;
+            }
+        }
+        shade(hi)
+    }
 }
 
 impl FromStr for Color {
@@ -527,5 +578,38 @@ mod tests {
     fn luminance_picks_contrast() {
         assert!(Color::rgb(255, 255, 255).luminance() > 0.9);
         assert!(Color::rgb(0, 0, 0).luminance() < 0.01);
+        let white = Color::rgb(255, 255, 255);
+        let black = Color::rgb(0, 0, 0);
+        assert!((white.contrast_ratio(black) - 21.0).abs() < 0.01);
+        assert!((white.contrast_ratio(white) - 1.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn ensure_contrast_fixes_highlight_on_custom_backgrounds() {
+        // 用户自定义深蓝灰底 + 默认 macOS 蓝：原本只有 ~2.9:1，字糊在底色里
+        let bg: Color = "#303841".parse().unwrap();
+        let accent: Color = "#007AFF".parse().unwrap();
+        assert!(accent.contrast_ratio(bg) < 3.0);
+        let fixed = accent.ensure_contrast(bg, 4.5);
+        assert!(
+            fixed.contrast_ratio(bg) >= 4.5,
+            "调整后仍不够清晰：{fixed:?} ({:.2})",
+            fixed.contrast_ratio(bg)
+        );
+        assert!(fixed.luminance() > accent.luminance(), "深底应向白调");
+        assert!(
+            fixed.b > fixed.g && fixed.g > fixed.r,
+            "应保住蓝色色相：{fixed:?}"
+        );
+
+        // 浅底上同一个主题色要往黑调
+        let light_bg: Color = "#FAFAFC".parse().unwrap();
+        let on_light = accent.ensure_contrast(light_bg, 4.5);
+        assert!(on_light.contrast_ratio(light_bg) >= 4.5);
+        assert!(on_light.luminance() < accent.luminance(), "浅底应向黑调");
+
+        // 本来就达标的不改
+        let white = Color::rgb(255, 255, 255);
+        assert_eq!(white.ensure_contrast(Color::rgb(0, 0, 0), 4.5), white);
     }
 }

@@ -86,6 +86,29 @@ fn request_weight(index: usize, raise: bool) {
     }
 }
 
+/// 打开会抢焦点的窗口（设置、关于）前的回调：让 TIP 先把当前组字从文档里撤掉。
+type DismissHandler = fn();
+
+fn dismiss_handler() -> &'static Mutex<Option<DismissHandler>> {
+    static HANDLER: OnceLock<Mutex<Option<DismissHandler>>> = OnceLock::new();
+    HANDLER.get_or_init(|| Mutex::new(None))
+}
+
+/// 注册「打开设置前收掉组字」回调。传 `None` 取消。
+pub fn set_dismiss_handler(handler: Option<DismissHandler>) {
+    if let Ok(mut slot) = dismiss_handler().lock() {
+        *slot = handler;
+    }
+}
+
+fn request_dismiss() {
+    if let Ok(slot) = dismiss_handler().lock() {
+        if let Some(f) = *slot {
+            f();
+        }
+    }
+}
+
 /// 候选窗句柄。
 pub struct CandidateWindow {
     hwnd: HWND,
@@ -119,6 +142,8 @@ struct WindowState {
     bg: Color,
     fg: Color,
     accent: Color,
+    /// 页码提示文字，按底色动态算，固定灰色在自定义底色上会看不清
+    hint_color: Color,
     /// 外边框与候选之间的分隔线（配置项）
     border: bool,
     separator: bool,
@@ -183,6 +208,7 @@ impl CandidateWindow {
                 bg: Color::rgba(28, 28, 30, 1.0),
                 fg: Color::rgb(236, 236, 241),
                 accent: Color::rgb(10, 132, 255),
+                hint_color: Color::rgb(128, 128, 138),
                 border: true,
                 separator: true,
 
@@ -345,14 +371,18 @@ impl CandidateWindow {
                 (bg.a * 0.7).clamp(0.0, 0.75)
             };
             st.tint = tint;
-            st.fg = theme.foreground.unwrap_or_else(|| {
-                if theme.is_dark() {
-                    Color::rgb(236, 236, 241)
-                } else {
-                    Color::rgb(28, 28, 30)
-                }
-            });
-            st.accent = theme.accent;
+            st.fg = crate::palette::foreground(
+                theme.foreground.unwrap_or_else(|| {
+                    if theme.is_dark() {
+                        Color::rgb(236, 236, 241)
+                    } else {
+                        Color::rgb(28, 28, 30)
+                    }
+                }),
+                st.bg,
+            );
+            st.accent = crate::palette::accent(theme.accent, st.bg);
+            st.hint_color = crate::palette::hint(st.fg, st.bg, 0.35);
             st.border = appearance.border;
             st.separator = appearance.separator;
             let family = fonts::family(appearance.candidate_family());
@@ -896,9 +926,17 @@ unsafe fn show_context_menu(hwnd: HWND, hit: Option<usize>) {
         let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
 
         match cmd.0 as usize {
-            ID_MENU_SETTINGS => crate::settings_window::open(),
+            ID_MENU_SETTINGS => {
+                // 设置窗口会抢走焦点。先让 TIP 把文档里的组字撤掉，不然焦点切换
+                // 时组字对象可能先被清掉，刚打的拼音就留在文档里像上了屏。
+                request_dismiss();
+                crate::settings_window::open();
+            }
             ID_MENU_HIDE_TRAY => hide_tray_icon(),
-            ID_MENU_ABOUT => show_about(hwnd),
+            ID_MENU_ABOUT => {
+                request_dismiss();
+                show_about(hwnd);
+            }
             ID_MENU_WORD_RAISE => {
                 if let Some(idx) = hit {
                     request_weight(idx, true);
@@ -1079,7 +1117,7 @@ unsafe fn paint_to(hwnd: HWND, hdc: HDC) {
         }
 
         if !st.hint.is_empty() {
-            SetTextColor(hdc, colorref(Color::rgb(128, 128, 138)));
+            SetTextColor(hdc, colorref(st.hint_color));
             let mut wide: Vec<u16> = st.hint.encode_utf16().collect();
             // 页码用比候选小一档的字，宽度取排版时量好的那一份。
             let hint_font = st.hint_font;
@@ -1130,9 +1168,8 @@ pub(crate) fn colorref(c: Color) -> COLORREF {
 }
 
 /// 两色按 `t` 混（0 = 全 `a`，1 = 全 `b`）。GDI 没有 alpha，半透明色都预混成实色。
-fn mix(a: Color, b: Color, t: f32) -> Color {
-    let ch = |x: u8, y: u8| (x as f32 * (1.0 - t) + y as f32 * t).round() as u8;
-    Color::rgb(ch(a.r, b.r), ch(a.g, b.g), ch(a.b, b.b))
+pub(crate) fn mix(a: Color, b: Color, t: f32) -> Color {
+    crate::palette::mix(a, b, t)
 }
 
 /// 把带 alpha 的颜色压到一个假定底色上，得到 GDI 能画的不透明颜色。

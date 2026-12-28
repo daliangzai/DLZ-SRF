@@ -121,6 +121,7 @@ impl Lattice {
 /// 打 `zong` 能出「中」，打 `zhong` 也能出「总」，这正是搜狗的行为。
 ///
 /// 索引在构造期建完，查询期只有一次哈希查找，不做字符串替换、不分配。
+#[derive(Clone, Debug)]
 pub struct SyllableTable {
     by_text: HashMap<String, Syl>,
     names: Vec<&'static str>,
@@ -305,6 +306,40 @@ impl SyllableTable {
         }
         out.push_str(&input[last..]);
         (out, disp_caret)
+    }
+
+    /// 按分词移动光标时的落点（字节位置，升序，含 0 与末尾）。
+    ///
+    /// 每个音节（或手打分隔符之间的一段）的末尾都是一个落点：`nihao` → `[0, 2, 5]`，
+    /// `zhegeci` → `[0, 3, 5, 7]`，`zhe'ge'ci` → `[0, 3, 6, 9]`。左方向键跳到严格
+    /// 小于当前光标的最大落点（前一分词的末尾），右方向键跳到严格大于当前光标的
+    /// 最小落点（当前或下一分词的末尾）。切不开的尾巴按一段算。
+    pub fn cursor_stops(&self, input: &str) -> Vec<usize> {
+        let bytes = input.as_bytes();
+        let n = bytes.len();
+        let mut stops = vec![0usize];
+        let mut at = 0;
+        while at < n {
+            if bytes[at] == SEPARATOR {
+                at += 1;
+                continue;
+            }
+            let start = at;
+            while at < n && bytes[at] != SEPARATOR {
+                at += 1;
+            }
+            for b in self.syllable_bounds(&input[start..at]) {
+                stops.push(start + b);
+            }
+            // 这一段的末尾（分隔符前或整串末尾）也是落点
+            stops.push(at);
+        }
+        if stops.last().copied() != Some(n) {
+            stops.push(n);
+        }
+        stops.sort_unstable();
+        stops.dedup();
+        stops
     }
 
     /// 以 `prefix` 开头的全部音节（含模糊音变体）。
@@ -1091,5 +1126,22 @@ mod tests {
         assert!(t.syllable_bounds("zh").is_empty());
         // 手打的分隔符不重复报
         assert!(t.syllable_bounds("zhe'ge'ci").is_empty());
+    }
+
+    #[test]
+    fn cursor_stops_follow_words_and_manual_separators() {
+        let t = table();
+        // 每个音节的末尾都是落点，含 0 与末尾
+        assert_eq!(t.cursor_stops("nihao"), vec![0, 2, 5]);
+        assert_eq!(t.cursor_stops("zhegeci"), vec![0, 3, 5, 7]);
+        // 手打分隔符：落点在各段末尾，不单独停在分隔符后面
+        assert_eq!(t.cursor_stops("zhe'ge'ci"), vec![0, 3, 6, 9]);
+        // 混合：自动切分 + 手打分隔符
+        assert_eq!(t.cursor_stops("zhege'ci"), vec![0, 3, 5, 8]);
+        // 切不开的尾巴按一段算
+        assert_eq!(t.cursor_stops("zhegec"), vec![0, 3, 5, 6]);
+        assert_eq!(t.cursor_stops("zhon"), vec![0, 4]);
+        // 末尾分隔符保留自己的位置
+        assert_eq!(t.cursor_stops("nihao'"), vec![0, 2, 5, 6]);
     }
 }

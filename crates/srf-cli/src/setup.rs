@@ -2712,7 +2712,9 @@ unsafe fn draw_done(
     };
     let desc = if ok {
         match op {
-            Op::Install => "DLZ-SRF 已安装并注册到系统输入法列表。",
+            Op::Install => {
+                "DLZ-SRF 已安装并注册到系统输入法列表。如果刚完成升级，请重启已打开的应用或重新登录 Windows，让新版输入法界面生效。"
+            }
             Op::Repair => "程序文件与输入法注册已经恢复。",
             Op::Uninstall => "DLZ-SRF 已从系统输入法列表移除。",
         }

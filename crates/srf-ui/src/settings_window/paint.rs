@@ -3156,8 +3156,13 @@ unsafe fn draw_preview(pt: &Painter, st: &WindowState, row: &RowBox) {
         let solid_bg =
             crate::candidate_window::blend_over(bg, if theme.is_dark() { 18 } else { 246 });
         let bg_c = Rgb(solid_bg.r, solid_bg.g, solid_bg.b);
+        // 与真实候选窗同一套可读性校正：自定义底色或非默认主题色下文字同样清晰
+        let fg = crate::palette::foreground(fg, solid_bg);
+        let accent = crate::palette::accent(accent, solid_bg);
+        let hint = crate::palette::hint(fg, solid_bg, 0.35);
         let fg_c = Rgb(fg.r, fg.g, fg.b);
         let accent_c = Rgb(accent.r, accent.g, accent.b);
+        let hint_c = Rgb(hint.r, hint.g, hint.b);
 
         let size = (a.font_size.clamp(10.0, 48.0) * st.scale).round() as i32;
         let fam = crate::fonts::family(a.candidate_family());
@@ -3240,7 +3245,7 @@ unsafe fn draw_preview(pt: &Painter, st: &WindowState, row: &RowBox) {
             bar.right - pad - page_w,
             bar.top + pad,
             small,
-            Rgb(128, 128, 138),
+            hint_c,
         );
         let _ = RestoreDC(pt.hdc, saved);
         let _ = RestoreDC(pt.hdc, saved_stage);
