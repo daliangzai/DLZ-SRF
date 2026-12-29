@@ -16,7 +16,7 @@ use windows::Win32::Graphics::Gdi::{
     CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, CreateFontW, DEFAULT_CHARSET, DEFAULT_PITCH,
     DeleteObject, EnumFontFamiliesExW, FF_DONTCARE, FONTENUMPROCW, FW_BOLD, FW_NORMAL,
     GGI_MARK_NONEXISTING_GLYPHS, GetDC, GetGlyphIndicesW, HFONT, HGDIOBJ, LOGFONTW,
-    OUT_DEFAULT_PRECIS, ReleaseDC, SelectObject, TEXTMETRICW,
+    OUT_TT_ONLY_PRECIS, ReleaseDC, SelectObject, TEXTMETRICW,
 };
 use windows::core::PCWSTR;
 
@@ -64,7 +64,8 @@ pub fn create_weighted(size_px: i32, family: &[u16], weight: i32) -> HFONT {
             0,
             0,
             DEFAULT_CHARSET,
-            OUT_DEFAULT_PRECIS,
+            // 小字号也选轮廓字体，避免字体内嵌位图让 ClearType 退化成硬像素。
+            OUT_TT_ONLY_PRECIS,
             CLIP_DEFAULT_PRECIS,
             CLEARTYPE_QUALITY,
             DEFAULT_PITCH.0 as u32 | FF_DONTCARE.0 as u32,

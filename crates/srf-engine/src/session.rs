@@ -124,6 +124,7 @@ pub struct Session {
     exhausted: bool,
     /// 本页内的高亮下标。方向键移动它，空格上屏它。
     highlight: usize,
+    arrows_select_candidate: bool,
 }
 
 impl Session {
@@ -141,6 +142,7 @@ impl Session {
             phrase_prev: None,
             exhausted: false,
             highlight: 0,
+            arrows_select_candidate: false,
         }
     }
 
@@ -151,6 +153,17 @@ impl Session {
     /// 作为默认值自然满足这一点。
     pub fn highlight(&self) -> usize {
         self.highlight
+    }
+
+    pub fn set_arrows_select_candidate(&mut self, enabled: bool) {
+        if self.arrows_select_candidate != enabled {
+            self.arrows_select_candidate = enabled;
+            self.reset_highlight();
+        }
+    }
+
+    pub fn arrows_select_candidate(&self) -> bool {
+        self.arrows_select_candidate
     }
 
     /// 高亮位置清零。换页、换输入、上屏后都回到首选。
@@ -293,6 +306,10 @@ impl Session {
                 if !self.is_active() {
                     return Outcome::PassThrough;
                 }
+                if self.arrows_select_candidate {
+                    self.highlight = self.highlight.saturating_sub(1);
+                    return Outcome::Updated;
+                }
                 // 按分词移动光标：跳到严格在当前光标之前的上一个落点，也就是
                 // 前一分词的末尾（`ni|hao` 按一次左键到 `ni` 末尾，再按到开头）。
                 if let Some(pos) = self
@@ -312,6 +329,14 @@ impl Session {
             Key::Right => {
                 if !self.is_active() {
                     return Outcome::PassThrough;
+                }
+                if self.arrows_select_candidate {
+                    let last = self.page_candidates().len().saturating_sub(1);
+                    if self.highlight < last {
+                        self.highlight += 1;
+                        return Outcome::Updated;
+                    }
+                    return self.handle(Key::PageDown, source);
                 }
                 if self.caret >= self.input.len() {
                     // 已经在末尾：往右翻页，和搜狗一样
@@ -1077,6 +1102,30 @@ mod tests {
             sess.handle(Key::Right, &mut eng);
         }
         assert_eq!(sess.caret(), sess.input().len());
+    }
+
+    #[test]
+    fn candidate_arrow_mode_preserves_caret_and_supports_space_and_digits() {
+        let mut eng = engine();
+        let mut sess = Session::new(9);
+        sess.set_arrows_select_candidate(true);
+        type_str("ni", &mut sess, &mut eng);
+        let caret = sess.caret();
+        sess.handle(Key::Right, &mut eng);
+        assert_eq!(sess.highlight(), 1);
+        assert_eq!(sess.caret(), caret);
+        let second = sess.page_candidates()[1].text.clone();
+        assert_eq!(sess.handle(Key::Space, &mut eng), Outcome::Commit(second));
+        type_str("ni", &mut sess, &mut eng);
+        sess.handle(Key::Right, &mut eng);
+        let first = sess.page_candidates()[0].text.clone();
+        assert_eq!(sess.handle(Key::Digit(1), &mut eng), Outcome::Commit(first));
+        type_str("nihao", &mut sess, &mut eng);
+        sess.handle(Key::Right, &mut eng);
+        sess.set_arrows_select_candidate(false);
+        assert_eq!(sess.highlight(), 0);
+        sess.handle(Key::Left, &mut eng);
+        assert!(sess.caret() < sess.input().len());
     }
 
     #[test]

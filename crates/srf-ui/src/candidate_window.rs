@@ -18,11 +18,10 @@ use std::sync::{Mutex, OnceLock};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BeginPaint, CreateCompatibleDC, CreateDIBSection,
-    CreatePen, CreateSolidBrush, DIB_RGB_COLORS, DeleteDC, DeleteObject, DrawTextW, EndPaint,
-    FillRect, GetDC, GetMonitorInfoW, GetStockObject, GetTextExtentPoint32W, HDC, HFONT, HGDIOBJ,
-    InvalidateRect, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint, NULL_BRUSH,
-    PAINTSTRUCT, PS_SOLID, ReleaseDC, RoundRect, SelectObject, SetBkMode, SetTextColor,
-    TRANSPARENT,
+    CreatePen, CreateSolidBrush, DIB_RGB_COLORS, DeleteDC, DeleteObject, EndPaint, FillRect, GetDC,
+    GetMonitorInfoW, GetStockObject, GetTextExtentPoint32W, HDC, HFONT, HGDIOBJ, InvalidateRect,
+    MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint, NULL_BRUSH, PAINTSTRUCT, PS_SOLID,
+    ReleaseDC, RoundRect, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CS_HREDRAW, CS_VREDRAW, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
@@ -121,6 +120,7 @@ struct WindowState {
     hint: String,
     /// 本页里被高亮的候选下标，方向键移动它
     highlight: usize,
+    selection_color_enabled: bool,
     /// 横排（一行排开）还是竖排（每个候选一行）
     horizontal: bool,
     width: i32,
@@ -213,6 +213,7 @@ impl CandidateWindow {
                 bg: Color::rgba(28, 28, 30, 1.0),
                 fg: Color::rgb(236, 236, 241),
                 accent: Color::rgb(10, 132, 255),
+                selection_color_enabled: false,
                 hint_color: Color::rgb(128, 128, 138),
                 border: true,
                 separator: true,
@@ -324,7 +325,7 @@ impl CandidateWindow {
                 width,
                 height,
                 st.corner,
-                st.border.then(|| mix(st.fg, st.bg, 0.78)),
+                st.border.then(|| crate::palette::window_border(st.bg)),
             );
 
             let len = (width * height) as usize * 4;
@@ -355,6 +356,12 @@ impl CandidateWindow {
     ///
     /// `highlight` 是本页里要强调的那个，空格上屏的就是它。
     /// `horizontal` 决定横排还是竖排：横排一页一行，竖排每个候选占一行。
+    pub fn set_candidate_selection(&mut self, enabled: bool) {
+        unsafe {
+            (*self.state).selection_color_enabled = enabled;
+        }
+    }
+
     pub fn update(
         &mut self,
         items: &[String],
@@ -401,7 +408,7 @@ impl CandidateWindow {
                 }),
                 st.bg,
             );
-            st.accent = crate::palette::accent(theme.accent, st.bg);
+            st.accent = crate::palette::accent(appearance.accent_color(dark), st.bg);
             st.fg = crate::palette::candidate(appearance, dark, st.bg);
             st.hint_color = crate::palette::hint(st.fg, st.bg, 0.35);
             st.border = appearance.border;
@@ -935,7 +942,7 @@ unsafe fn paint(hwnd: HWND) {
         };
         let st = &*state_of(hwnd);
         let corner = st.corner;
-        let border = st.border.then(|| mix(st.fg, st.bg, 0.78));
+        let border = st.border.then(|| crate::palette::window_border(st.bg));
         if !buffer.paint_layered(hwnd, width, height, corner, border, |dc| {
             paint_content(hwnd, dc, false)
         }) {
@@ -1104,7 +1111,7 @@ unsafe fn paint_content(hwnd: HWND, hdc: HDC, gdi_border: bool) {
         // 外边框：模糊层在浅色桌面上边界会糊掉，描一圈细线界定窗口范围。
         // 屏幕路径在 PaintBuffer 中合成平滑边框；普通 DC 路径使用 GDI 描边。
         if st.border && gdi_border {
-            let pen = CreatePen(PS_SOLID, 1, colorref(mix(st.fg, st.bg, 0.78)));
+            let pen = CreatePen(PS_SOLID, 1, colorref(crate::palette::window_border(st.bg)));
             let old_pen = SelectObject(hdc, HGDIOBJ(pen.0));
             let old_brush = SelectObject(hdc, GetStockObject(NULL_BRUSH));
             // 收进 1 像素：GDI 的线以坐标为中心，画到 `width` 上会被裁掉一半。
@@ -1150,11 +1157,20 @@ unsafe fn paint_content(hwnd: HWND, hdc: HDC, gdi_border: bool) {
         for (i, item) in st.items.iter().enumerate() {
             let Some(rc) = st.rects.get(i) else { continue };
             // 保留方向键选词与空格上屏行为，所有候选统一着色。
-            SetTextColor(hdc, colorref(st.fg));
+            SetTextColor(
+                hdc,
+                colorref(crate::palette::candidate_item(
+                    st.fg,
+                    st.accent,
+                    st.selection_color_enabled,
+                    st.highlight,
+                    i,
+                )),
+            );
             let label = format!("{}.{}", i + 1, item);
             let mut wide: Vec<u16> = label.encode_utf16().collect();
             let mut r = *rc;
-            DrawTextW(
+            crate::text_render::draw_text(
                 hdc,
                 &mut wide,
                 &mut r,
@@ -1188,7 +1204,7 @@ unsafe fn paint_content(hwnd: HWND, hdc: HDC, gdi_border: bool) {
                 right: st.width - 6,
                 bottom,
             };
-            DrawTextW(
+            crate::text_render::draw_text(
                 hdc,
                 &mut wide,
                 &mut r,
@@ -1285,17 +1301,23 @@ mod tests {
         let mut appearance = Appearance::default();
         appearance.enable_blur = false;
         appearance.candidate_color = Some(Color::rgb(255, 128, 0));
+        win.set_candidate_selection(true);
         win.update(&["中国".into(), "中文".into()], "1/2", 1, true, &appearance);
         unsafe {
             let st = &*win.state;
-            assert_eq!(st.fg, Color::rgb(255, 128, 0));
+            assert_ne!(st.fg, Color::rgb(255, 128, 0));
+            assert_eq!(
+                st.accent,
+                crate::palette::accent(appearance.accent_color(system_dark()), st.bg)
+            );
+            assert!(st.selection_color_enabled);
             let mut buffer = crate::backdrop::PaintBuffer::default();
             assert!(buffer.paint_layered(
                 win.hwnd,
                 st.width,
                 st.height,
                 st.corner,
-                Some(mix(st.fg, st.bg, 0.78)),
+                Some(crate::palette::window_border(st.bg)),
                 |dc| paint_content(win.hwnd, dc, false)
             ));
         }

@@ -493,6 +493,7 @@ impl TipState {
         let settings_mtime = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
         let display_table = SyllableTable::new(&settings.engine.fuzzy_pairs());
         let mut session = Session::new(settings.engine.page_size);
+        session.set_arrows_select_candidate(settings.engine.arrows_select_candidate);
         session.set_syllable_table(display_table.clone());
         Self {
             thread_mgr: None,
@@ -772,6 +773,8 @@ impl TipState {
         self.settings_mtime = mtime;
         // 页长只影响排版，不需要重查候选
         self.session.set_page_size(fresh.engine.page_size);
+        self.session
+            .set_arrows_select_candidate(fresh.engine.arrows_select_candidate);
         let display_table = SyllableTable::new(&fresh.engine.fuzzy_pairs());
         self.session.set_syllable_table(display_table.clone());
         self.display_table = display_table;
@@ -1360,6 +1363,7 @@ impl TipState {
         let Some(win) = self.window.as_mut() else {
             return;
         };
+        win.set_candidate_selection(self.settings.engine.arrows_select_candidate);
         win.update(
             &items,
             &hint,

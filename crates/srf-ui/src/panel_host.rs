@@ -174,6 +174,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
         if let Some(panel) = state.panel.as_mut() {
             panel.open(appearance, page_size);
+            panel.set_candidate_selection(settings.engine.arrows_select_candidate);
         }
         LRESULT(0)
     }

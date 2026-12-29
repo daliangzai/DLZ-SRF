@@ -12,6 +12,7 @@
 
 use std::sync::{Mutex, OnceLock};
 
+use crate::text_render::draw_text as DrawTextW;
 use srf_client::EngineHandle;
 use srf_config::Appearance;
 use srf_config::color::Color;
@@ -19,7 +20,7 @@ use srf_engine::session::{Key, Outcome, Session};
 use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, RECT, SIZE, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, CreateRoundRectRgn, CreateSolidBrush, DT_LEFT, DT_RIGHT, DT_SINGLELINE, DT_VCENTER,
-    DrawTextW, EndPaint, FillRect, GetDC, GetMonitorInfoW, GetTextExtentPoint32W, HGDIOBJ,
+    EndPaint, FillRect, GetDC, GetMonitorInfoW, GetTextExtentPoint32W, HGDIOBJ,
     MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint, PAINTSTRUCT, ReleaseDC, SelectObject,
     SetBkMode, SetTextColor, SetWindowRgn, TRANSPARENT,
 };
@@ -197,6 +198,12 @@ impl PastePanel {
     }
 
     /// 每次呼出都从空状态开始：上一次残留的拼音留在面板里只会让人误上屏。
+    pub fn set_candidate_selection(&mut self, enabled: bool) {
+        unsafe {
+            (*self.state).session.set_arrows_select_candidate(enabled);
+        }
+    }
+
     pub fn open(&mut self, appearance: &Appearance, page_size: usize) {
         unsafe {
             let st = &mut *self.state;
@@ -268,7 +275,7 @@ fn apply_theme(hwnd: HWND, st: &mut PanelState, appearance: &Appearance) {
     st.dim = crate::palette::hint(st.fg, st.bg, 0.35);
     // 拼音和光标保留主题色；候选区统一使用候选文字颜色。
     st.fg = crate::palette::candidate(appearance, dark, st.bg);
-    st.accent = crate::palette::accent(theme.accent, st.bg);
+    st.accent = crate::palette::accent(appearance.accent_color(dark), st.bg);
 
     let dpi_scale = crate::dpi::scale(hwnd);
     // 圆角和候选窗同一把尺子：不按 DPI 放大，150% 下就成了直角
@@ -766,7 +773,16 @@ unsafe fn paint(hwnd: HWND) {
                 right: x + w,
                 bottom: top + st.row_gap,
             };
-            SetTextColor(hdc, colorref(st.fg));
+            SetTextColor(
+                hdc,
+                colorref(crate::palette::candidate_item(
+                    st.fg,
+                    st.accent,
+                    st.session.arrows_select_candidate(),
+                    st.session.highlight(),
+                    i,
+                )),
+            );
             DrawTextW(
                 hdc,
                 &mut wide,

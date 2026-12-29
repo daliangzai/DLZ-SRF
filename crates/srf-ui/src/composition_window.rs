@@ -11,9 +11,9 @@ use srf_config::color::Color;
 use srf_config::{AdvancedEffect, Appearance};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, SIZE, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, CreatePen, CreateRoundRectRgn, CreateSolidBrush, DeleteObject, DrawTextW, EndPaint,
-    FillRect, GetDC, GetStockObject, GetTextExtentPoint32W, HDC, HFONT, HGDIOBJ, InvalidateRect,
-    NULL_BRUSH, PAINTSTRUCT, PS_SOLID, ReleaseDC, RoundRect, SelectObject, SetBkMode, SetTextColor,
+    BeginPaint, CreatePen, CreateRoundRectRgn, CreateSolidBrush, DeleteObject, EndPaint, FillRect,
+    GetDC, GetStockObject, GetTextExtentPoint32W, HDC, HFONT, HGDIOBJ, InvalidateRect, NULL_BRUSH,
+    PAINTSTRUCT, PS_SOLID, ReleaseDC, RoundRect, SelectObject, SetBkMode, SetTextColor,
     SetWindowRgn, TRANSPARENT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -25,7 +25,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{Result, w};
 
-use crate::candidate_window::{blend_over, colorref, ensure_topmost, mix, system_dark, work_area};
+use crate::candidate_window::{blend_over, colorref, ensure_topmost, system_dark, work_area};
 use crate::fonts;
 
 /// 拼音条窗口句柄。
@@ -192,7 +192,7 @@ impl CompositionWindow {
                 }),
                 st.bg,
             );
-            st.accent = crate::palette::accent(theme.accent, st.bg);
+            st.accent = crate::palette::accent(appearance.accent_color(dark), st.bg);
             st.border = appearance.border;
 
             let family = fonts::family(&appearance.ui_family);
@@ -452,7 +452,7 @@ unsafe fn paint_to(hwnd: HWND, hdc: HDC) {
 
         // 外边框与候选窗同样处理：模糊在浅色桌面上边界会糊，描一圈细线界定范围。
         if st.border {
-            let pen = CreatePen(PS_SOLID, 1, colorref(mix(st.fg, st.bg, 0.78)));
+            let pen = CreatePen(PS_SOLID, 1, colorref(crate::palette::window_border(st.bg)));
             let old_pen = SelectObject(hdc, HGDIOBJ(pen.0));
             let old_brush = SelectObject(hdc, GetStockObject(NULL_BRUSH));
             let _ = RoundRect(
@@ -486,7 +486,7 @@ unsafe fn paint_to(hwnd: HWND, hdc: HDC) {
             right: st.width - pad,
             bottom: st.height - pad,
         };
-        DrawTextW(
+        crate::text_render::draw_text(
             hdc,
             &mut wide,
             &mut r,

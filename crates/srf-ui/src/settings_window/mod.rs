@@ -269,11 +269,7 @@ impl WindowState {
             theme::Palette::light()
         };
         let a = &self.settings.appearance;
-        let accent = if self.dark {
-            a.dark.accent
-        } else {
-            a.light.accent
-        };
+        let accent = a.accent_color(self.dark);
         let rgb = theme::Rgb(accent.r, accent.g, accent.b);
         pal.accent = rgb;
         pal.accent_soft = rgb.mix(pal.card, if self.dark { 0.20 } else { 0.12 });
@@ -1129,6 +1125,10 @@ unsafe fn on_click(hwnd: HWND, pt: POINT) {
             }
             paint::Hit::Switch(id) => toggle(st, id),
             paint::Hit::Seg(id, index) | paint::Hit::Swatch(id, index) => {
+                if id == Id::Accent {
+                    st.color_text = None;
+                    st.text_edit = None;
+                }
                 if id == Id::AdvancedEffect
                     && index == spec::ADVANCED_EFFECT_ULTRA
                     && spec::get(&st.settings, id) != Value::Index(index)

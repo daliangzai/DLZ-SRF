@@ -13,9 +13,8 @@ use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC,
     CreateDIBSection, CreatePen, CreateRoundRectRgn, CreateSolidBrush, DIB_RGB_COLORS, DeleteDC,
     DeleteObject, Ellipse, ExtSelectClipRgn, GetTextExtentPoint32W, GetTextMetricsW, HFONT,
-    HGDIOBJ, IntersectClipRect, LineTo, MoveToEx, NULL_BRUSH, PS_SOLID, RGN_AND, ReleaseDC,
-    RestoreDC, RoundRect, SRCCOPY, SaveDC, SelectObject, SetBkMode, SetTextColor, TEXTMETRICW,
-    TRANSPARENT, TextOutW,
+    HGDIOBJ, IntersectClipRect, LineTo, MoveToEx, PS_SOLID, RGN_AND, ReleaseDC, RestoreDC,
+    RoundRect, SRCCOPY, SaveDC, SelectObject, SetBkMode, SetTextColor, TEXTMETRICW, TRANSPARENT,
 };
 use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
 
@@ -1067,7 +1066,7 @@ fn measure_row(
             put!(Hit::Text(row.id.unwrap()), ctl);
         }
         Kind::Color => {
-            height = p(132.0);
+            height = p(174.0);
             let left = card_left + p(ROW_PAD);
             let y = top + p(66.0);
             ctl = RECT {
@@ -1094,6 +1093,18 @@ fn measure_row(
                     bottom: y + p(36.0),
                 }
             );
+            for (i, _) in theme::ACCENT_SWATCHES.iter().enumerate() {
+                let x = left + i as i32 * p(32.0);
+                put!(
+                    Hit::Swatch(Id::Accent, i),
+                    RECT {
+                        left: x,
+                        top: y + p(66.0),
+                        right: x + p(24.0),
+                        bottom: y + p(90.0)
+                    }
+                );
+            }
         }
         Kind::DraftText { field, .. } => {
             let w = p(320.0);
@@ -1500,6 +1511,30 @@ struct Painter<'a> {
 }
 
 impl<'a> Painter<'a> {
+    /// 几何画笔随世界变换缩放，1px 描边也在高分辨率表面保持完整宽度。
+    unsafe fn pen(&self, width: i32, color: Rgb) -> windows::Win32::Graphics::Gdi::HPEN {
+        use windows::Win32::Graphics::Gdi::{
+            BS_SOLID, ExtCreatePen, LOGBRUSH, PS_ENDCAP_ROUND, PS_GEOMETRIC, PS_JOIN_ROUND,
+        };
+        let brush = LOGBRUSH {
+            lbStyle: BS_SOLID,
+            lbColor: color.colorref(),
+            lbHatch: 0,
+        };
+        let pen = unsafe {
+            ExtCreatePen(
+                PS_GEOMETRIC | PS_SOLID | PS_ENDCAP_ROUND | PS_JOIN_ROUND,
+                width.max(1) as u32,
+                &brush,
+                None,
+            )
+        };
+        if pen.is_invalid() {
+            unsafe { CreatePen(PS_SOLID, width.max(1), color.colorref()) }
+        } else {
+            pen
+        }
+    }
     fn p(&self, v: f32) -> i32 {
         px(v, self.scale)
     }
@@ -1515,7 +1550,7 @@ impl<'a> Painter<'a> {
     /// 实心圆角矩形。`radius` 是像素。
     unsafe fn round(&self, r: &RECT, radius: i32, color: Rgb) {
         let brush = unsafe { CreateSolidBrush(color.colorref()) };
-        let pen = unsafe { CreatePen(PS_SOLID, 1, color.colorref()) };
+        let pen = unsafe { self.pen(1, color) };
         unsafe {
             let ob = SelectObject(self.hdc, HGDIOBJ(brush.0));
             let op = SelectObject(self.hdc, HGDIOBJ(pen.0));
@@ -1531,7 +1566,7 @@ impl<'a> Painter<'a> {
     /// 圆角矩形 + 1 像素描边。
     unsafe fn panel(&self, r: &RECT, radius: i32, fill: Rgb, border: Rgb) {
         let brush = unsafe { CreateSolidBrush(fill.colorref()) };
-        let pen = unsafe { CreatePen(PS_SOLID, 1, border.colorref()) };
+        let pen = unsafe { self.pen(1, border) };
         unsafe {
             let ob = SelectObject(self.hdc, HGDIOBJ(brush.0));
             let op = SelectObject(self.hdc, HGDIOBJ(pen.0));
@@ -1545,7 +1580,7 @@ impl<'a> Painter<'a> {
     }
 
     unsafe fn stroke(&self, r: &RECT, radius: i32, color: Rgb, width: i32) {
-        let pen = unsafe { CreatePen(PS_SOLID, width.max(1), color.colorref()) };
+        let pen = unsafe { self.pen(width, color) };
         let null = unsafe {
             windows::Win32::Graphics::Gdi::GetStockObject(windows::Win32::Graphics::Gdi::NULL_BRUSH)
         };
@@ -1562,7 +1597,7 @@ impl<'a> Painter<'a> {
 
     unsafe fn circle(&self, cx: i32, cy: i32, radius: i32, color: Rgb) {
         let brush = unsafe { CreateSolidBrush(color.colorref()) };
-        let pen = unsafe { CreatePen(PS_SOLID, 1, color.colorref()) };
+        let pen = unsafe { self.pen(1, color) };
         unsafe {
             let ob = SelectObject(self.hdc, HGDIOBJ(brush.0));
             let op = SelectObject(self.hdc, HGDIOBJ(pen.0));
@@ -1575,7 +1610,7 @@ impl<'a> Painter<'a> {
     }
 
     unsafe fn ring(&self, cx: i32, cy: i32, radius: i32, color: Rgb, width: i32) {
-        let pen = unsafe { CreatePen(PS_SOLID, width.max(1), color.colorref()) };
+        let pen = unsafe { self.pen(width, color) };
         let null = unsafe {
             windows::Win32::Graphics::Gdi::GetStockObject(windows::Win32::Graphics::Gdi::NULL_BRUSH)
         };
@@ -1590,7 +1625,7 @@ impl<'a> Painter<'a> {
     }
 
     unsafe fn line(&self, x1: i32, y1: i32, x2: i32, y2: i32, color: Rgb, width: i32) {
-        let pen = unsafe { CreatePen(PS_SOLID, width.max(1), color.colorref()) };
+        let pen = unsafe { self.pen(width, color) };
         unsafe {
             let op = SelectObject(self.hdc, HGDIOBJ(pen.0));
             let _ = MoveToEx(self.hdc, x1, y1, None);
@@ -1610,7 +1645,7 @@ impl<'a> Painter<'a> {
             // 度量函数自己会选完再还原，指望它顺手把字体留在 DC 里是错的。
             let old = SelectObject(self.hdc, HGDIOBJ(font.0));
             SetTextColor(self.hdc, color.colorref());
-            let _ = TextOutW(self.hdc, x, y, &wide);
+            crate::text_render::text_out(self.hdc, x, y, &wide);
             SelectObject(self.hdc, old);
         }
         measure(self.hdc, s, font)
@@ -1665,14 +1700,21 @@ impl<'a> Painter<'a> {
     /// 滚动后行就画到标题栏上去了，看起来像标题栏没有背景、文字互相压着。
     unsafe fn clip_card(&self, card: &RECT, radius: i32) -> i32 {
         unsafe {
+            use windows::Win32::Graphics::Gdi::{GetWorldTransform, XFORM};
+            let mut transform = XFORM::default();
+            let factor = if GetWorldTransform(self.hdc, &mut transform).as_bool() {
+                transform.eM11.max(1.0) as i32
+            } else {
+                1
+            };
             let saved = SaveDC(self.hdc);
             let rgn = CreateRoundRectRgn(
-                card.left,
-                card.top,
-                card.right + 1,
-                card.bottom + 1,
-                radius.max(1) * 2,
-                radius.max(1) * 2,
+                card.left * factor,
+                card.top * factor,
+                (card.right + 1) * factor,
+                (card.bottom + 1) * factor,
+                radius.max(1) * 2 * factor,
+                radius.max(1) * 2 * factor,
             );
             let _ = ExtSelectClipRgn(self.hdc, Some(rgn), RGN_AND);
             let _ = DeleteObject(HGDIOBJ(rgn.0));
@@ -1699,21 +1741,19 @@ unsafe fn paint_into(hdc: HDC, st: &WindowState, l: &Layout) {
         let _ = GetClientRect(st.hwnd, &mut client);
     }
     let (w, h) = (client.right.max(1), client.bottom.max(1));
+    let sample = 3;
     let Some(fonts) = st.fonts.as_ref() else {
         return;
     };
 
     let mem = unsafe { CreateCompatibleDC(Some(hdc)) };
-    // ClearType 的亚像素抗锯齿只在支持它的设备表面上生效。以前这里用
-    // `CreateCompatibleBitmap(hdc, ...)` 建的是设备相关位图（DDB），GDI 在 DDB 上
-    // 会悄悄退回成黑白/灰度抗锯齿，文字边缘就出现了明显的锯齿和毛边。
-    // 换成 32 位 top-down DIB section：它和屏幕表面同格式，GDI 才会真正走 ClearType。
-    // 万一创建失败（极老驱动/内存不足）再退回旧路径，至少界面还能画出来。
+    // 整页以 3× 轮廓绘制后做面积平均：文字、图标、开关和卡片共享覆盖率抗锯齿。
+    // 世界变换保持布局/命中坐标不变，原生 EDIT 继续使用屏幕尺寸 ClearType。
     let mut info = BITMAPINFO::default();
     info.bmiHeader = BITMAPINFOHEADER {
         biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-        biWidth: w,
-        biHeight: -h,
+        biWidth: w * sample,
+        biHeight: -h * sample,
         biPlanes: 1,
         biBitCount: 32,
         biCompression: BI_RGB.0 as u32,
@@ -1723,7 +1763,7 @@ unsafe fn paint_into(hdc: HDC, st: &WindowState, l: &Layout) {
     let dib = unsafe { CreateDIBSection(Some(hdc), &info, DIB_RGB_COLORS, &mut bits, None, 0) };
     let bmp = match dib {
         Ok(bmp) => bmp,
-        Err(_) => unsafe { CreateCompatibleBitmap(hdc, w, h) },
+        Err(_) => unsafe { CreateCompatibleBitmap(hdc, w * sample, h * sample) },
     };
     let old_bmp = unsafe { SelectObject(mem, HGDIOBJ(bmp.0)) };
 
@@ -1735,6 +1775,22 @@ unsafe fn paint_into(hdc: HDC, st: &WindowState, l: &Layout) {
         scale: st.scale,
     };
     unsafe {
+        use windows::Win32::Graphics::Gdi::{
+            GM_ADVANCED, GdiFlush, HALFTONE, SetGraphicsMode, SetStretchBltMode, SetWorldTransform,
+            StretchBlt, XFORM,
+        };
+        SetGraphicsMode(mem, GM_ADVANCED);
+        let transform = XFORM {
+            eM11: sample as f32,
+            eM22: sample as f32,
+            ..Default::default()
+        };
+        if !SetWorldTransform(mem, &transform).as_bool() {
+            SelectObject(mem, old_bmp);
+            let _ = DeleteObject(HGDIOBJ(bmp.0));
+            let _ = DeleteDC(mem);
+            return;
+        }
         SetBkMode(mem, TRANSPARENT);
         pt.fill(&client, pal.window);
         draw_title(&pt, st, l);
@@ -1744,10 +1800,67 @@ unsafe fn paint_into(hdc: HDC, st: &WindowState, l: &Layout) {
         draw_scrollbar(&pt, l);
         draw_select_panel(&pt, st, l);
         draw_toast(&pt, st, l);
-        let _ = BitBlt(hdc, 0, 0, w, h, Some(mem), 0, 0, SRCCOPY);
+        let _ = GdiFlush();
+        let identity = XFORM {
+            eM11: 1.0,
+            eM22: 1.0,
+            ..Default::default()
+        };
+        let _ = SetWorldTransform(mem, &identity);
+        // 精确面积平均保持细线能量，不依赖驱动的 StretchBlt 过滤质量。
+        if !bits.is_null() {
+            let pixels = std::slice::from_raw_parts_mut(
+                bits.cast::<u32>(),
+                (w * h * sample * sample) as usize,
+            );
+            downsample_settings(pixels, w as usize, h as usize, sample as usize);
+            let _ = BitBlt(hdc, 0, 0, w, h, Some(mem), 0, 0, SRCCOPY);
+        } else {
+            let old_mode = SetStretchBltMode(hdc, HALFTONE);
+            let _ = StretchBlt(
+                hdc,
+                0,
+                0,
+                w,
+                h,
+                Some(mem),
+                0,
+                0,
+                w * sample,
+                h * sample,
+                SRCCOPY,
+            );
+            SetStretchBltMode(
+                hdc,
+                windows::Win32::Graphics::Gdi::STRETCH_BLT_MODE(old_mode),
+            );
+        }
         SelectObject(mem, old_bmp);
         let _ = DeleteObject(HGDIOBJ(bmp.0));
         let _ = DeleteDC(mem);
+    }
+}
+
+fn downsample_settings(pixels: &mut [u32], width: usize, height: usize, factor: usize) {
+    assert!(factor > 0);
+    let stride = width * factor;
+    let count = (factor * factor) as u32;
+    for y in 0..height {
+        for x in 0..width {
+            let (mut r, mut g, mut b) = (0, 0, 0);
+            for sy in 0..factor {
+                for sx in 0..factor {
+                    let p = pixels[(y * factor + sy) * stride + x * factor + sx];
+                    r += (p >> 16) & 255;
+                    g += (p >> 8) & 255;
+                    b += p & 255;
+                }
+            }
+            pixels[y * stride + x] = 0xFF000000
+                | (((r + count / 2) / count) << 16)
+                | (((g + count / 2) / count) << 8)
+                | ((b + count / 2) / count);
+        }
     }
 }
 
@@ -2530,17 +2643,13 @@ unsafe fn draw_control(pt: &Painter, st: &WindowState, row: &RowBox) {
             let raw = super::text_input::color_value(st);
             let valid = raw.trim().is_empty() || raw.parse::<srf_config::Color>().is_ok();
             let a = &st.settings.appearance;
-            let bg = crate::candidate_window::blend_over(
-                a.background(st.dark),
-                if a.theme(st.dark).is_dark() { 18 } else { 246 },
-            );
-            let color = crate::palette::candidate(a, st.dark, bg);
+            let color = a.accent_color(st.dark);
             let chip = RECT {
                 right: ctl.left + pt.p(40.0),
                 bottom: ctl.top + pt.p(36.0),
                 ..*ctl
             };
-            let rgb = Rgb(color.r, color.g, color.b).mix(pal.card, 1.0 - color.a);
+            let rgb = Rgb(color.r, color.g, color.b).mix(pal.card, color.a);
             pt.panel(&chip, pt.p(7.0), rgb, pal.ctl_border);
             let format = RECT {
                 left: chip.right + pt.p(8.0),
@@ -2579,7 +2688,11 @@ unsafe fn draw_control(pt: &Painter, st: &WindowState, row: &RowBox) {
                     super::text_input::Target::Field(super::TextField::Id(Id::CandidateColor)),
                 ) {
                     pt.text_in(
-                        if raw.is_empty() { "跟随主题" } else { &raw },
+                        if raw.is_empty() {
+                            "预设主题色"
+                        } else {
+                            &raw
+                        },
                         input,
                         pt.f.value,
                         if raw.is_empty() { pal.txt3 } else { pal.txt1 },
@@ -2614,7 +2727,34 @@ unsafe fn draw_control(pt: &Painter, st: &WindowState, row: &RowBox) {
                     },
                     pal.ctl_border,
                 );
-                pt.text_in("跟随主题", reset, pt.f.button, pal.accent, 0, Align::Center);
+                pt.text_in("恢复预设", reset, pt.f.button, pal.accent, 0, Align::Center);
+            }
+            for (hit, rect) in &row.parts {
+                if let Hit::Swatch(Id::Accent, i) = hit {
+                    let color = spec::swatch_color(*i);
+                    let c = Rgb(color.0, color.1, color.2);
+                    pt.circle(
+                        (rect.left + rect.right) / 2,
+                        (rect.top + rect.bottom) / 2,
+                        pt.p(8.0),
+                        c,
+                    );
+                    if (color.0, color.1, color.2)
+                        == (
+                            a.accent_color(st.dark).r,
+                            a.accent_color(st.dark).g,
+                            a.accent_color(st.dark).b,
+                        )
+                    {
+                        pt.ring(
+                            (rect.left + rect.right) / 2,
+                            (rect.top + rect.bottom) / 2,
+                            pt.p(11.0),
+                            pal.txt1,
+                            1,
+                        );
+                    }
+                }
             }
         },
         Kind::Hotkey { .. } => unsafe {
@@ -3680,11 +3820,9 @@ unsafe fn draw_preview(pt: &Painter, st: &WindowState, row: &RowBox) {
         let bg = a.background(dark);
         let solid_bg =
             crate::candidate_window::blend_over(bg, if theme.is_dark() { 18 } else { 246 });
-        let bg_c = Rgb(solid_bg.r, solid_bg.g, solid_bg.b);
         // 与真实候选窗同一套可读性校正：自定义底色或非默认主题色下文字同样清晰
         let fg = crate::palette::candidate(a, dark, solid_bg);
         let hint = crate::palette::hint(fg, solid_bg, 0.35);
-        let fg_c = Rgb(fg.r, fg.g, fg.b);
         let hint_c = Rgb(hint.r, hint.g, hint.b);
 
         let size = (a.font_size.clamp(10.0, 48.0) * st.scale).round() as i32;
@@ -3723,38 +3861,28 @@ unsafe fn draw_preview(pt: &Painter, st: &WindowState, row: &RowBox) {
             bottom: (stage.top + stage.bottom + bar_h) / 2,
         };
         let radius = (a.corner_radius * st.scale).round() as i32;
-        pt.round(&bar, radius.max(1), bg_c);
         // 预览使用与真实候选窗相同的像素处理；背景用有纹理的示意图，
         // 这样切换类型或拖动折射/模糊滑块可以直接看出变化。
         draw_preview_material(pt, &stage, &bar, radius.max(1), a, bg);
 
-        if a.border {
-            // 与候选窗一样，材质完成后在内收一像素的位置描外边框。
-            let border = fg_c.mix(Rgb(bg.r, bg.g, bg.b), 0.78);
-            let pen = CreatePen(PS_SOLID, 1, border.colorref());
-            let old_pen = SelectObject(pt.hdc, HGDIOBJ(pen.0));
-            let old_brush = SelectObject(
-                pt.hdc,
-                windows::Win32::Graphics::Gdi::GetStockObject(NULL_BRUSH),
-            );
-            let _ = RoundRect(
-                pt.hdc,
-                bar.left,
-                bar.top,
-                bar.right - 1,
-                bar.bottom - 1,
-                radius * 2,
-                radius * 2,
-            );
-            SelectObject(pt.hdc, old_brush);
-            SelectObject(pt.hdc, old_pen);
-            let _ = DeleteObject(HGDIOBJ(pen.0));
-        }
-
         let saved = pt.clip_card(&bar, radius.max(1));
         let mut x = bar.left + pad;
         for (i, word) in words.iter().take(visible).enumerate() {
-            pt.text(&format!("{}.{}", i + 1, word), x, bar.top + pad, font, fg_c);
+            let accent = crate::palette::accent(a.accent_color(dark), solid_bg);
+            let color = crate::palette::candidate_item(
+                fg,
+                accent,
+                st.settings.engine.arrows_select_candidate,
+                1,
+                i,
+            );
+            pt.text(
+                &format!("{}.{}", i + 1, word),
+                x,
+                bar.top + pad,
+                font,
+                Rgb(color.r, color.g, color.b),
+            );
             x += slots[i];
         }
         pt.text(
@@ -3811,8 +3939,8 @@ unsafe fn draw_preview_material(
     bg: srf_config::Color,
 ) {
     use srf_config::BackdropMode;
-    let (w, h) = (bar.right - bar.left - 2, bar.bottom - bar.top - 2);
-    if w <= 0 || h <= 0 || appearance.effective_mode(true) == BackdropMode::Solid {
+    let (w, h) = (bar.right - bar.left, bar.bottom - bar.top);
+    if w <= 0 || h <= 0 {
         return;
     }
     let hdc = pt.hdc;
@@ -3838,8 +3966,8 @@ unsafe fn draw_preview_material(
         let px = unsafe { std::slice::from_raw_parts_mut(bits as *mut u32, (w * h) as usize) };
         for y in 0..h as usize {
             for x in 0..w as usize {
-                let sx = bar.left + 1 + x as i32 - stage.left;
-                let sy = bar.top + 1 + y as i32 - stage.top;
+                let sx = bar.left + x as i32 - stage.left;
+                let sy = bar.top + y as i32 - stage.top;
                 let t = sy as f32 / (stage.bottom - stage.top).max(1) as f32;
                 let from = Rgb(222, 232, 246);
                 let color = if (sx - pt.p(18.0)).rem_euclid(pt.p(44.0).max(1)) < pt.p(10.0) {
@@ -3875,20 +4003,47 @@ unsafe fn draw_preview_material(
                 appearance.glass_highlight.round() as i32,
             ),
         );
+        let solid =
+            crate::candidate_window::blend_over(bg, if bg.luminance() < 0.5 { 18 } else { 246 });
+        if mode == BackdropMode::Solid {
+            px.fill(
+                0xFF000000
+                    | (u32::from(solid.r) << 16)
+                    | (u32::from(solid.g) << 8)
+                    | u32::from(solid.b),
+            );
+        }
+        crate::backdrop::round_pixels(
+            px,
+            w,
+            h,
+            radius,
+            appearance
+                .border
+                .then(|| crate::palette::window_border(solid)),
+        );
         unsafe {
-            let saved = pt.clip_card(bar, radius);
-            let _ = BitBlt(
+            use windows::Win32::Graphics::Gdi::{
+                AC_SRC_ALPHA, AC_SRC_OVER, BLENDFUNCTION, GdiAlphaBlend,
+            };
+            let _ = GdiAlphaBlend(
                 hdc,
-                bar.left + 1,
-                bar.top + 1,
+                bar.left,
+                bar.top,
                 w,
                 h,
-                Some(mem),
+                mem,
                 0,
                 0,
-                SRCCOPY,
+                w,
+                h,
+                BLENDFUNCTION {
+                    BlendOp: AC_SRC_OVER as u8,
+                    BlendFlags: 0,
+                    SourceConstantAlpha: 255,
+                    AlphaFormat: AC_SRC_ALPHA as u8,
+                },
             );
-            let _ = RestoreDC(hdc, saved);
         }
     }
     unsafe {
@@ -4190,6 +4345,33 @@ mod tests {
     use super::*;
 
     #[test]
+    fn settings_downsample_preserves_rows_colors_and_edge_coverage() {
+        // 两行目标像素，防止原地缩采样覆盖尚未读取的源像素或弄错 DIB stride。
+        let mut pixels = vec![0; 6 * 6];
+        for y in 0..6 {
+            for x in 0..6 {
+                pixels[y * 6 + x] = match (y / 3, x / 3) {
+                    (0, 0) => 0xFF123456,
+                    (0, 1) => {
+                        if x == 3 {
+                            0xFFFFFFFF
+                        } else {
+                            0
+                        }
+                    }
+                    (1, 0) => 0xFFABCDEF,
+                    _ => 0xFFFFFFFF,
+                };
+            }
+        }
+        downsample_settings(&mut pixels, 2, 2, 3);
+        assert_eq!(pixels[0], 0xFF123456);
+        assert_eq!(pixels[1], 0xFF555555);
+        assert_eq!(pixels[6], 0xFFABCDEF);
+        assert_eq!(pixels[7], 0xFFFFFFFF);
+    }
+
+    #[test]
     fn px_rounds_to_physical_pixels() {
         assert_eq!(px(10.0, 1.0), 10);
         assert_eq!(px(10.0, 1.75), 18);
@@ -4259,6 +4441,7 @@ mod tests {
         let mut st = state(1.0);
         let target = Target::Field(TextField::Id(Id::CandidateColor));
         for (raw, format) in [
+            ("FF8000", "HEX"),
             ("#FF8000", "HEX"),
             ("rgb(255, 128, 0)", "RGB"),
             ("hsl(30, 100%, 50%)", "HSL"),
@@ -4338,6 +4521,14 @@ mod tests {
         assert!(input.right < reset.left);
         assert_eq!(input.top, reset.top);
         assert!(input.right - input.left >= 200);
+        assert_eq!(
+            layout
+                .parts
+                .iter()
+                .filter(|(hit, _)| matches!(hit, Hit::Swatch(Id::Accent, _)))
+                .count(),
+            6
+        );
     }
 
     #[test]

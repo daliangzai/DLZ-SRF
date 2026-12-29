@@ -76,7 +76,9 @@ pub(super) fn color_format(raw: &str) -> &'static str {
     let raw = raw.trim().to_ascii_lowercase();
     if raw.is_empty() {
         "自动"
-    } else if raw.starts_with('#') {
+    } else if raw.starts_with('#')
+        || (matches!(raw.len(), 3 | 6 | 8) && raw.bytes().all(|c| c.is_ascii_hexdigit()))
+    {
         "HEX"
     } else if raw.starts_with("rgb(") || raw.starts_with("rgba(") {
         "RGB"

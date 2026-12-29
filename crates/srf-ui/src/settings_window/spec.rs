@@ -83,10 +83,11 @@ pub enum Id {
     EnablePhrases,
     EnableEnDict,
     CandidateColor,
+    ArrowBehavior,
 }
 
 impl Id {
-    pub const ALL: [Id; 68] = [
+    pub const ALL: [Id; 69] = [
         Id::PageSize,
         Id::IdleExit,
         Id::MixedEn,
@@ -155,6 +156,7 @@ impl Id {
         Id::EnablePhrases,
         Id::EnableEnDict,
         Id::CandidateColor,
+        Id::ArrowBehavior,
     ];
 }
 
@@ -755,7 +757,7 @@ fn accent_index(c: srf_config::Color) -> usize {
         .unwrap_or(0)
 }
 
-fn swatch_color(index: usize) -> Rgb {
+pub(super) fn swatch_color(index: usize) -> Rgb {
     ACCENT_SWATCHES
         .get(index)
         .map(|(_, c)| *c)
@@ -780,6 +782,7 @@ pub fn get(s: &Settings, id: Id) -> Value {
         Id::FollowTheme => Bool(s.appearance.follow_system_theme),
         Id::ManualTheme => Index(usize::from(s.appearance.fixed_dark.unwrap_or(true))),
         Id::Accent => Index(accent_index(s.appearance.light.accent)),
+        Id::ArrowBehavior => Index(usize::from(s.engine.arrows_select_candidate)),
         Id::CandidateColor => Text(
             s.appearance
                 .candidate_color
@@ -881,6 +884,7 @@ pub fn set(s: &mut Settings, id: Id, value: Value) {
     use Value::*;
     match (id, value) {
         (Id::PageSize, Int(v)) => s.engine.page_size = v.clamp(3, 15) as usize,
+        (Id::ArrowBehavior, Index(v)) => s.engine.arrows_select_candidate = v == 1,
         (Id::IdleExit, Int(v)) => s.engine.idle_exit_secs = v.clamp(0, 7200) as u64,
         (Id::MixedEn, Bool(v)) => s.engine.enable_mixed_en = v,
         (Id::FullWidth, Bool(v)) => s.engine.full_width = v,
@@ -906,6 +910,7 @@ pub fn set(s: &mut Settings, id: Id, value: Value) {
             let rgb = srf_config::Color::rgb(c.0, c.1, c.2);
             s.appearance.light.accent = rgb;
             s.appearance.dark.accent = rgb;
+            s.appearance.candidate_color = Option::None;
         }
         (Id::Backdrop, Index(v)) => {
             s.appearance.mode = match v {
@@ -1112,6 +1117,14 @@ pub fn panes_with_draft(s: &Settings, rt: &Runtime, draft: Option<&Draft>) -> Ve
                 note: "影响每一次敲键".into(),
                 rows: vec![
                     row(
+                        Id::ArrowBehavior,
+                        "左右箭头",
+                        "A 移动拼音光标修改输入；B 移动候选，空格确认，数字仍可选词",
+                        Kind::Seg(vec!["A 光标偏移", "B 候选项偏移"]),
+                        s,
+                        true,
+                    ),
+                    row(
                         Id::PageSize,
                         "每页候选数",
                         "候选窗一屏显示多少个字词，超出的翻页查看",
@@ -1280,17 +1293,9 @@ pub fn panes_with_draft(s: &Settings, rt: &Runtime, draft: Option<&Draft>) -> Ve
                         !follow,
                     ),
                     row(
-                        Id::Accent,
-                        "主题色",
-                        "用于拼音串及设置界面的强调色",
-                        Kind::Swatches,
-                        s,
-                        true,
-                    ),
-                    row(
                         Id::CandidateColor,
-                        "全体候选颜色",
-                        "HEX、RGB、HSL 自动识别并实时预览；跟随主题时使用主题强调色",
+                        "主题色",
+                        "用于界面强调及 B 模式选中的后续候选；普通候选保持正文色",
                         Kind::Color,
                         s,
                         true,
@@ -1390,7 +1395,7 @@ pub fn panes_with_draft(s: &Settings, rt: &Runtime, draft: Option<&Draft>) -> Ve
                         title: String::new(),
                         desc: String::new(),
                         kind: Kind::Note {
-                            text: "动态背景会在候选窗显示期间持续抓取并模糊背后的桌面画面，让背景随内容实时更新。档位越高越流畅，CPU 占用与耗电也越高；选择「极致」时会再次确认。".into(),
+                            text: "动态背景会在候选窗显示期间持续抓取并模糊背后的桌面画面，让背景随内容实时更新。档位越高越流畅，CPU 占用与耗电也越高。".into(),
                         },
                         enabled: true,
                         value: Value::None,
@@ -1495,7 +1500,7 @@ pub fn panes_with_draft(s: &Settings, rt: &Runtime, draft: Option<&Draft>) -> Ve
                         s,
                         Id::Split,
                         "拼音与候选分窗",
-                        "拼音串独立一行显示，不与候选挤在一起",
+                        "拼音串独立一行显示",
                         true,
                     ),
                 ],
@@ -2984,6 +2989,9 @@ mod tests {
             for p in panes(&settings, &rt) {
                 for g in p.groups {
                     for r in g.rows {
+                        if matches!(r.kind, Kind::Color) {
+                            seen.push(Id::Accent);
+                        }
                         if let Some(id) = r.id {
                             seen.push(id);
                         }
@@ -3034,7 +3042,7 @@ mod tests {
         }
         assert!(rows[idx].desc.contains("30") && rows[idx].desc.contains("180"));
         assert!(
-            matches!(rows.get(idx + 1).map(|r| &r.kind), Some(Kind::Note { text }) if text.contains("再次确认")),
+            matches!(rows.get(idx + 1).map(|r| &r.kind), Some(Kind::Note { text }) if text.contains("CPU 占用与耗电")),
             "高级效果下方应有一行小字说明"
         );
         assert_eq!(get(&s, Id::AdvancedEffect), Value::Index(0));

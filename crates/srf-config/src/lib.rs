@@ -241,6 +241,11 @@ impl Default for Appearance {
 }
 
 impl Appearance {
+    /// 单一主题色；保留旧 candidate_color 字段作为自定义主题色的兼容存储。
+    pub fn accent_color(&self, system_dark: bool) -> Color {
+        self.candidate_color
+            .unwrap_or(self.theme(system_dark).accent)
+    }
     /// 候选文字实际用的字族名。
     ///
     /// 「候选字体」空着就是跟随全局字体；全局字体也空着（老配置理论上可能出现）
@@ -296,6 +301,8 @@ impl Appearance {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Engine {
+    /// 左右键：false 移动拼音光标，true 移动候选选中项。
+    pub arrows_select_candidate: bool,
     /// 每页候选数。搜狗实测值 9。
     pub page_size: usize,
     /// 模糊音规则，`原=替` 形式。默认值来自本机 `MoHuYin.ini`。
@@ -348,6 +355,7 @@ fn default_idle_exit_secs() -> u64 {
 impl Default for Engine {
     fn default() -> Self {
         Self {
+            arrows_select_candidate: false,
             page_size: 9,
             fuzzy: vec![
                 "zh=z".into(),

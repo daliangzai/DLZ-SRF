@@ -113,6 +113,9 @@ impl FromStr for Color {
         if let Some(hex) = s.strip_prefix('#') {
             return parse_hex(hex);
         }
+        if matches!(s.len(), 3 | 6 | 8) && s.bytes().all(|c| c.is_ascii_hexdigit()) {
+            return parse_hex(s);
+        }
         let lower = s.to_ascii_lowercase();
         if let Some(inner) = lower
             .strip_prefix("rgba(")
@@ -586,6 +589,13 @@ mod tests {
 
     #[test]
     fn parse_hex_colors() {
+        for raw in ["f80", "FF8000", "ff800080", "  Ff8000  "] {
+            let prefixed = format!("#{}", raw.trim());
+            assert_eq!(raw.parse::<Color>(), prefixed.parse::<Color>());
+        }
+        for raw in ["", "12", "fffff", "zz8800", "颜色"] {
+            assert!(raw.parse::<Color>().is_err());
+        }
         assert_eq!("#007AFF".parse::<Color>().unwrap(), Color::rgb(0, 122, 255));
         assert_eq!("#FFF".parse::<Color>().unwrap(), Color::rgb(255, 255, 255));
         let c = "#1C1C1E80".parse::<Color>().unwrap();

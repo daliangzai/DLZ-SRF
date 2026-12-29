@@ -7,12 +7,43 @@
 
 use srf_config::color::Color;
 
-/// 候选统一取色：显式输入保留原色，跟随主题时使用可读性校正后的强调色。
+/// 中性外框只由背景明暗决定，与候选色和主题强调色独立。
+pub fn window_border(bg: Color) -> Color {
+    let neutral = if bg.luminance() < 0.5 {
+        Color::rgb(255, 255, 255)
+    } else {
+        Color::rgb(0, 0, 0)
+    };
+    mix(bg, neutral, 0.22)
+}
+
+/// 普通候选使用主题正文色，强调色只用于被移动选中的后续候选。
 pub fn candidate(appearance: &srf_config::Appearance, dark: bool, bg: Color) -> Color {
-    appearance
-        .candidate_color
-        .map(|c| mix(bg, c, c.a))
-        .unwrap_or_else(|| accent(appearance.theme(dark).accent, bg))
+    let theme = appearance.theme(dark);
+    foreground(
+        theme.foreground.unwrap_or_else(|| {
+            if theme.is_dark() {
+                Color::rgb(236, 236, 241)
+            } else {
+                Color::rgb(28, 28, 30)
+            }
+        }),
+        bg,
+    )
+}
+
+pub fn candidate_item(
+    normal: Color,
+    accent: Color,
+    candidate_mode: bool,
+    selected: usize,
+    index: usize,
+) -> Color {
+    if candidate_mode && selected > 0 && index == selected {
+        accent
+    } else {
+        normal
+    }
 }
 
 /// 正文文字与底色的最低对比度（WCAG AA 正文）。
@@ -49,18 +80,32 @@ mod tests {
     use super::*;
 
     #[test]
+    fn neutral_window_border_has_no_accent_tint() {
+        for bg in [Color::rgb(28, 28, 30), Color::rgb(250, 250, 252)] {
+            let border = window_border(bg);
+            assert_eq!(border.r, border.g);
+            assert!(border.b.abs_diff(border.r) <= 2);
+            assert_ne!(border, bg);
+        }
+    }
+
+    #[test]
     fn candidate_follows_theme_accent_and_custom_color_can_be_cleared() {
         let mut a = srf_config::Appearance::default();
         let bg = Color::rgb(28, 28, 30);
         a.follow_system_theme = true;
         a.dark.accent = Color::rgb(255, 128, 0);
         a.light.accent = Color::rgb(0, 122, 255);
-        assert_eq!(candidate(&a, true, bg), accent(a.dark.accent, bg));
-        assert_eq!(candidate(&a, false, bg), accent(a.light.accent, bg));
+        let normal = candidate(&a, true, bg);
+        assert!(normal.contrast_ratio(bg) >= TEXT_CONTRAST);
         a.candidate_color = Some(Color::rgb(200, 90, 30));
-        assert_eq!(candidate(&a, true, bg), a.candidate_color.unwrap());
+        assert_eq!(candidate(&a, true, bg), normal);
+        let selected = accent(a.accent_color(true), bg);
+        assert_eq!(candidate_item(normal, selected, true, 1, 1), selected);
+        assert_eq!(candidate_item(normal, selected, true, 0, 0), normal);
+        assert_eq!(candidate_item(normal, selected, false, 1, 1), normal);
         a.candidate_color = None;
-        assert_eq!(candidate(&a, true, bg), accent(a.dark.accent, bg));
+        assert_eq!(candidate(&a, true, bg), normal);
     }
 
     #[test]

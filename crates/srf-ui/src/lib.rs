@@ -11,6 +11,7 @@ mod palette;
 pub mod panel;
 pub mod panel_host;
 pub mod settings_window;
+mod text_render;
 pub mod tray;
 
 pub use candidate_window::{
