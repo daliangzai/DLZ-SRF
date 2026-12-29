@@ -47,31 +47,34 @@ const TIMER_PERIOD_MS: u32 = 1;
 
 /// 动态背景节拍器：按目标帧率决定这一拍要不要真的重算背景。
 ///
-/// 定时器间隔取略高于目标频率的整数毫秒（例如极致 5 ms 对应 200 次/秒），
-/// 这里再按「每秒 fps 次」累计到期时间，跳过额外的那几拍，平均帧率就是配置
-/// 写明的 30 / 60 / 180 次/秒。界面忙碌时会丢掉已经错过的帧，不追赶补算。
+/// 定时器请求间隔取整数毫秒（低 33 ms、高 16 ms、极致 5 ms），
+/// 这里用「下一拍的理想时刻」做长期节拍表：允许提前 `period / 8` 触发，
+/// 减少整数毫秒间隔与目标周期之间的误差导致的跳拍。
+/// 界面卡顿时丢掉已经错过的节拍，不追补；实际频率还受系统定时器与负载限制。
 pub(crate) fn dynamic_due(due: &mut Option<Instant>, fps: u32) -> bool {
+    dynamic_due_at(due, fps, Instant::now())
+}
+
+/// 同 [`dynamic_due`]，时间由调用方给出，方便测试用假时钟验证节拍。
+pub(crate) fn dynamic_due_at(due: &mut Option<Instant>, fps: u32, now: Instant) -> bool {
     if fps == 0 {
         return false;
     }
-    let now = Instant::now();
     let period = Duration::from_nanos(1_000_000_000 / u64::from(fps));
-    let slack = Duration::from_millis(1);
+    let tolerance = period / 8;
     match due {
         None => {
-            *due = Some(now + period - slack.min(period));
+            // 第一次只定节拍基准：候选窗刚显示时那一帧已经在 show 里算过了。
+            *due = Some(now + period);
             false
         }
-        Some(target) if now < *target => false,
         Some(target) => {
-            let mut next = *target + period;
-            // 界面卡顿时只跳过已经错过的节拍，保持长期平均帧率不变
-            let mut guard = 0;
-            while next <= now && guard < 1000 {
-                next += period;
-                guard += 1;
+            if now + tolerance < *target {
+                return false;
             }
-            if next <= now {
+            let mut next = *target + period;
+            // 落后超过一整拍说明中间卡住了：不追补欠下的帧，以当前时间为新基准
+            if next + period < now {
                 next = now + period;
             }
             *due = Some(next);
@@ -688,16 +691,56 @@ mod tests {
     #[test]
     fn dynamic_due_respects_fps_and_first_tick() {
         let mut due = None;
+        let t0 = Instant::now();
         assert!(!dynamic_due(&mut due, 0), "关档不触发重算");
         assert!(due.is_none());
         // 第一次只是定节拍基准，展示时那一帧已经算过了
-        assert!(!dynamic_due(&mut due, 180));
+        assert!(!dynamic_due_at(&mut due, 180, t0));
         assert!(due.is_some());
         // 等到节拍点之后才会放行下一帧
-        let mut due = Some(Instant::now() - Duration::from_millis(1));
-        assert!(dynamic_due(&mut due, 30));
+        let mut due = Some(t0);
+        assert!(dynamic_due_at(&mut due, 30, t0 + Duration::from_millis(1)));
         let next = due.unwrap();
-        assert!(next > Instant::now(), "下一拍应排在未来");
+        assert!(next > t0, "下一拍应排在未来");
+    }
+
+    #[test]
+    fn dynamic_due_keeps_advertised_rate_with_integer_ms_timers() {
+        // 定时器按整数毫秒触发：低 33 ms、高 16 ms、极致 5 ms。
+        // 节拍器必须让长期平均帧率贴近 30 / 60 / 180，而不是每隔一拍漏掉一拍。
+        for (fps, timer_ms) in [(30u32, 33u64), (60, 16), (180, 5)] {
+            let t0 = Instant::now();
+            let mut due = None;
+            let mut now = t0;
+            assert!(!dynamic_due_at(&mut due, fps, now));
+            let mut fired = 0;
+            let end = t0 + Duration::from_secs(3);
+            let mut tick = 0u64;
+            while now < end {
+                tick += 1;
+                now = t0 + Duration::from_millis(tick * timer_ms);
+                if dynamic_due_at(&mut due, fps, now) {
+                    fired += 1;
+                }
+            }
+            let elapsed = tick as f64 * timer_ms as f64 / 1000.0;
+            let actual = fired as f64 / elapsed;
+            let target = fps as f64;
+            assert!(
+                (actual - target).abs() <= target * 0.12,
+                "{fps} fps 档在 {timer_ms} ms 定时器下实际 {actual:.1} fps"
+            );
+        }
+    }
+
+    #[test]
+    fn dynamic_due_drops_missed_ticks_without_catching_up() {
+        let t0 = Instant::now();
+        let mut due = Some(t0);
+        // 卡了半秒：这一拍放行，但下一拍排到当前之后，不会连续补算几十帧
+        let now = t0 + Duration::from_millis(500);
+        assert!(dynamic_due_at(&mut due, 60, now));
+        assert!(due.unwrap() > now + Duration::from_millis(10));
     }
 
     #[test]

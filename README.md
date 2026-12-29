@@ -294,7 +294,7 @@ DLZ-SRF sync set --provider gitea --api-base https://git.example.com/api/v1 --br
 DLZ-SRF sync logout                                             # 只删本机令牌，不动仓库
 ```
 
-也可以在设置窗「统计」页 →「账号同步」里选服务商、填 API 根地址（留空用默认地址）、
+也可以在设置窗「同步」页 →「账号同步」里选服务商、填 API 根地址（留空用默认地址）、
 仓库、分支和令牌，点「立即同步」。换服务商或自定义 API 地址后旧同步基线自动清掉，
 按首次同步处理。旧版 `config.toml` 没有 `provider` / `api_base` 字段时按 GitHub 与默认地址处理。
 勾上「启动时自动同步」后，引擎启动约 3 秒后、手上没有正在打的字时同步一次。

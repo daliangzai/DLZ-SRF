@@ -409,7 +409,8 @@ pub fn show() -> Result<()> {
             saved,
             path,
             runtime,
-            pane: 0,
+            // 默认打开「统计」页（导航顺序第 7 项：输入、外观、快捷键、词库、扩展、云输入、统计）
+            pane: 6,
             query: String::new(),
             search_focus: false,
             scroll: 0,

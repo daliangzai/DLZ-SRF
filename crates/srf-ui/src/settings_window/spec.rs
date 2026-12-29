@@ -1268,8 +1268,8 @@ pub fn panes_with_draft(s: &Settings, rt: &Runtime, draft: Option<&Draft>) -> Ve
                 ],
             },
             Group {
-                title: "材质".into(),
-                note: "模糊与圆角直接影响观感".into(),
+                title: "背景材质".into(),
+                note: "决定背景怎么抓、怎么糊；纯色不抓屏，最省电".into(),
                 rows: vec![
                     row(
                         Id::Backdrop,
@@ -1319,19 +1319,6 @@ pub fn panes_with_draft(s: &Settings, rt: &Runtime, draft: Option<&Draft>) -> Ve
                         s.appearance.mode == BackdropMode::Refraction,
                     ),
                     row(
-                        Id::Opacity,
-                        "不透明度",
-                        "越低越透背景，文字可读性会下降",
-                        Kind::Slider {
-                            min: 40,
-                            max: 100,
-                            step: 1,
-                            suffix: "%",
-                        },
-                        s,
-                        true,
-                    ),
-                    row(
                         Id::BlurRadius,
                         "模糊半径",
                         "取值越大越像毛玻璃，超过 32 在高分屏开销明显",
@@ -1344,6 +1331,21 @@ pub fn panes_with_draft(s: &Settings, rt: &Runtime, draft: Option<&Draft>) -> Ve
                         s,
                         s.appearance.mode == BackdropMode::Blur,
                     ),
+                ]
+                .into_iter()
+                .filter(|r| match r.id {
+                    Some(Id::BlurRadius) => s.appearance.mode == BackdropMode::Blur,
+                    Some(Id::GlassBlur | Id::GlassRefraction | Id::GlassHighlight) => {
+                        s.appearance.mode == BackdropMode::Refraction
+                    }
+                    _ => true,
+                })
+                .collect(),
+            },
+            Group {
+                title: "动态背景".into(),
+                note: "让背景在候选窗显示期间持续重算".into(),
+                rows: vec![
                     row(
                         Id::AdvancedEffect,
                         "高级效果",
@@ -1364,6 +1366,25 @@ pub fn panes_with_draft(s: &Settings, rt: &Runtime, draft: Option<&Draft>) -> Ve
                         value: Value::None,
                         gate_value: Value::None,
                     },
+                ],
+            },
+            Group {
+                title: "透明度与边框".into(),
+                note: "整窗的透光程度与轮廓线条".into(),
+                rows: vec![
+                    row(
+                        Id::Opacity,
+                        "不透明度",
+                        "越低越透背景，文字可读性会下降",
+                        Kind::Slider {
+                            min: 40,
+                            max: 100,
+                            step: 1,
+                            suffix: "%",
+                        },
+                        s,
+                        true,
+                    ),
                     row(
                         Id::Corner,
                         "圆角",
@@ -1391,16 +1412,7 @@ pub fn panes_with_draft(s: &Settings, rt: &Runtime, draft: Option<&Draft>) -> Ve
                         "相邻候选之间画一条浅色竖线，上下留白，不顶到边缘",
                         true,
                     ),
-                ]
-                .into_iter()
-                .filter(|r| match r.id {
-                    Some(Id::BlurRadius) => s.appearance.mode == BackdropMode::Blur,
-                    Some(Id::GlassBlur | Id::GlassRefraction | Id::GlassHighlight) => {
-                        s.appearance.mode == BackdropMode::Refraction
-                    }
-                    _ => true,
-                })
-                .collect(),
+                ],
             },
             Group {
                 title: "字体与布局".into(),
@@ -1729,44 +1741,46 @@ pub fn panes_with_draft(s: &Settings, rt: &Runtime, draft: Option<&Draft>) -> Ve
     };
     let stats = Pane {
         title: "统计".into(),
-        desc: "本地输入统计与多设备同步。".into(),
-        groups: vec![
-            Group {
-                title: "统计".into(),
-                note: "本地保存，可用自己的 git 仓库按设备合并".into(),
-                rows: vec![
-                    toggle(
-                        s,
-                        Id::Stats,
-                        "输入统计",
-                        "记录字数、选词与上屏时间，用于优化排序与仪表盘",
-                        true,
-                    ),
-                    row(
-                        Id::SyncDevice,
-                        "设备名称",
-                        "统计里标识这台电脑，默认取计算机名；改名会把已有记录一并迁移，不产生重复设备",
-                        Kind::Text {
-                            placeholder: "计算机名",
-                            secret: false,
-                        },
-                        s,
-                        true,
-                    ),
-                    Row {
-                        id: None,
-                        gate: None,
-                        title: String::new(),
-                        desc: String::new(),
-                        kind: Kind::Dashboard,
-                        enabled: true,
-                        value: Value::None,
-                        gate_value: Value::None,
+        desc: "本地输入统计：输入字数、上屏次数、打字速度与活跃热力图。".into(),
+        groups: vec![Group {
+            title: "统计".into(),
+            note: "只存本地，不上传服务器".into(),
+            rows: vec![
+                toggle(
+                    s,
+                    Id::Stats,
+                    "输入统计",
+                    "记录字数、选词与上屏时间，用于优化排序与仪表盘",
+                    true,
+                ),
+                row(
+                    Id::SyncDevice,
+                    "设备名称",
+                    "统计里标识这台电脑，默认取计算机名；改名会把已有记录一并迁移，不产生重复设备",
+                    Kind::Text {
+                        placeholder: "计算机名",
+                        secret: false,
                     },
-                ],
-            },
-            sync_group(s, rt),
-        ],
+                    s,
+                    true,
+                ),
+                Row {
+                    id: None,
+                    gate: None,
+                    title: String::new(),
+                    desc: String::new(),
+                    kind: Kind::Dashboard,
+                    enabled: true,
+                    value: Value::None,
+                    gate_value: Value::None,
+                },
+            ],
+        }],
+    };
+    let sync = Pane {
+        title: "同步".into(),
+        desc: "用自己的 Git 仓库在多台设备间合并配置、词库、学习记录与统计。".into(),
+        groups: vec![sync_group(s, rt)],
     };
     let about = Pane {
         title: "关于".into(),
@@ -1880,9 +1894,9 @@ pub fn panes_with_draft(s: &Settings, rt: &Runtime, draft: Option<&Draft>) -> Ve
             },
         ],
     };
-    // 设置分类顺序：统计置顶，其后依次是输入、外观、快捷键、词库、扩展、云输入，关于收尾。
+    // 设置分类顺序：输入、外观、快捷键、词库、扩展、云输入、统计、同步，关于收尾。
     vec![
-        stats, input, appearance, hotkeys, dict, extensions, cloud, about,
+        input, appearance, hotkeys, dict, extensions, cloud, stats, sync, about,
     ]
 }
 
@@ -2264,7 +2278,7 @@ fn library_row(index: usize, lib: &srf_engine::libraries::LibraryMeta) -> Row {
     }
 }
 
-/// 「统计」页的账号同步组（GitHub / Gitee / GitLab / Gitea）。
+/// 「同步」页的账号同步组（GitHub / Gitee / GitLab / Gitea）。
 fn sync_group(s: &Settings, rt: &Runtime) -> Group {
     let provider = s.sync.provider;
     let provider_name = provider.label();
@@ -2446,7 +2460,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn settings_categories_put_stats_first_and_move_startup_to_about() {
+    fn settings_categories_put_stats_after_cloud_and_sync_below_stats() {
         let s = Settings::default();
         let rt = Runtime::default();
         let panes = panes(&s, &rt);
@@ -2454,13 +2468,14 @@ mod tests {
         assert_eq!(
             titles,
             [
-                "统计",
                 "输入与引擎",
                 "候选窗外观",
                 "快捷键",
                 "词库",
                 "短语与插件",
                 "云输入",
+                "统计",
+                "同步",
                 "关于"
             ]
         );
@@ -2471,31 +2486,45 @@ mod tests {
             "左侧导航标题必须与页面顺序一致"
         );
 
-        let stats = &panes[0];
+        let cloud = panes.iter().position(|p| p.title == "云输入").unwrap();
+        let stats_index = panes.iter().position(|p| p.title == "统计").unwrap();
+        assert_eq!(stats_index, cloud + 1, "统计页应紧跟在云输入下面");
+        let stats = &panes[stats_index];
+        assert_eq!(stats.groups.len(), 1, "统计页只保留统计组");
         assert_eq!(stats.groups[0].title, "统计");
         assert!(
             stats.groups[0].rows.iter().any(|r| r.id == Some(Id::Stats)),
-            "统计组应在统计页最上面"
+            "统计组应在统计页里"
         );
-        let sync = stats
-            .groups
-            .iter()
-            .position(|g| g.title.ends_with("账号同步"))
-            .expect("统计页应有账号同步组");
-        assert_eq!(sync, 1, "账号同步应紧挨在统计组下面");
         assert!(
-            stats.groups[sync]
+            stats.groups.iter().all(|g| !g.title.contains("账号同步")),
+            "账号同步不再放在统计页"
+        );
+
+        let sync_index = panes.iter().position(|p| p.title == "同步").unwrap();
+        assert_eq!(sync_index, stats_index + 1, "同步页应紧跟在统计下面");
+        let sync = &panes[sync_index];
+        assert_eq!(sync.groups.len(), 1);
+        assert!(
+            sync.groups[0].title.ends_with("账号同步"),
+            "同步页放账号同步组"
+        );
+        assert!(
+            sync.groups[0]
                 .rows
                 .iter()
-                .any(|r| r.id == Some(Id::SyncEnabled))
+                .any(|r| r.id == Some(Id::SyncEnabled)),
+            "同步页应有同步开关"
         );
-        let dict = &panes[4];
+        let dict = &panes[3];
+        assert_eq!(dict.title, "词库");
         assert!(
             dict.groups.iter().all(|g| !g.title.contains("账号同步")),
             "词库页不再包含账号同步组"
         );
 
         let about = panes.last().unwrap();
+        assert_eq!(about.title, "关于");
         let startup = about
             .groups
             .iter()
@@ -2623,7 +2652,7 @@ mod tests {
             }],
             ..Default::default()
         };
-        let pane = &panes(&s, &rt)[4];
+        let pane = &panes(&s, &rt)[3];
         let online = pane
             .groups
             .iter()
@@ -2650,7 +2679,7 @@ mod tests {
             libraries: Vec::new(),
             ..Default::default()
         };
-        let pane = &panes(&s, &rt)[4];
+        let pane = &panes(&s, &rt)[3];
         let online = pane.groups.iter().find(|g| g.title == "在线词库").unwrap();
         assert!(matches!(
             online.rows[0].kind,
@@ -2676,7 +2705,7 @@ mod tests {
                 .collect(),
             ..Default::default()
         };
-        let pane = &panes(&s, &make(OFFLINE_BOX_THRESHOLD))[4];
+        let pane = &panes(&s, &make(OFFLINE_BOX_THRESHOLD))[3];
         let offline = pane.groups.iter().find(|g| g.title == "离线词库").unwrap();
         assert_eq!(offline.rows.len(), OFFLINE_BOX_THRESHOLD);
         assert!(
@@ -2685,7 +2714,7 @@ mod tests {
                 .iter()
                 .all(|r| matches!(r.kind, Kind::Library { .. }))
         );
-        let pane = &panes(&s, &make(OFFLINE_BOX_THRESHOLD + 1))[4];
+        let pane = &panes(&s, &make(OFFLINE_BOX_THRESHOLD + 1))[3];
         let offline = pane.groups.iter().find(|g| g.title == "离线词库").unwrap();
         assert_eq!(offline.rows.len(), 1);
         match &offline.rows[0].kind {
@@ -2703,7 +2732,7 @@ mod tests {
     fn import_row_offers_single_file_and_folder_batch() {
         let s = Settings::default();
         let rt = Runtime::default();
-        let pane = &panes(&s, &rt)[4];
+        let pane = &panes(&s, &rt)[3];
         let row = pane
             .groups
             .iter()
@@ -2817,7 +2846,7 @@ mod tests {
             code: "mail".into(),
             weight: 5.0,
         }];
-        let pane = &panes(&s, &rt)[5];
+        let pane = &panes(&s, &rt)[4];
         assert_eq!(pane.title, "短语与插件");
         for id in [
             Id::EnablePhrases,
@@ -2858,7 +2887,7 @@ mod tests {
 
         // 打开插件草稿：列表让位给编辑表单，字段以 DraftText 出现
         let draft = Draft::Plugin(PluginDraft::from_plugin(&rt.date_plugins[0]));
-        let pane = &panes_with_draft(&s, &rt, Some(&draft))[5];
+        let pane = &panes_with_draft(&s, &rt, Some(&draft))[4];
         let rows = &pane.groups[1].rows;
         for field in [
             DraftField::PluginName,
@@ -2925,13 +2954,13 @@ mod tests {
         set(&mut s, Id::GlassBlur, Value::Int(4));
         set(&mut s, Id::GlassRefraction, Value::Int(12));
         set(&mut s, Id::GlassHighlight, Value::Int(70));
-        let rows = &panes(&s, &rt)[2].groups[2].rows;
+        let rows = &panes(&s, &rt)[1].groups[2].rows;
         assert!(rows.iter().any(|r| r.id == Some(Id::GlassRefraction)));
         assert!(!rows.iter().any(|r| r.id == Some(Id::BlurRadius)));
         set(&mut s, Id::Backdrop, Value::Index(0));
         assert_eq!(get(&s, Id::BlurRadius), Value::Int(37));
         assert_eq!(get(&s, Id::GlassRefraction), Value::Int(12));
-        let rows = &panes(&s, &rt)[2].groups[2].rows;
+        let rows = &panes(&s, &rt)[1].groups[2].rows;
         assert!(rows.iter().any(|r| r.id == Some(Id::BlurRadius)));
         assert!(!rows.iter().any(|r| r.id == Some(Id::GlassRefraction)));
     }
@@ -2940,11 +2969,11 @@ mod tests {
     fn advanced_effect_has_four_steps_and_a_small_note() {
         let mut s = Settings::default();
         let rt = Runtime::default();
-        let rows = &panes(&s, &rt)[2].groups[2].rows;
+        let rows = &panes(&s, &rt)[1].groups[3].rows;
         let idx = rows
             .iter()
             .position(|r| r.id == Some(Id::AdvancedEffect))
-            .expect("材质组应有高级效果");
+            .expect("动态背景组应有高级效果");
         match &rows[idx].kind {
             Kind::Seg(labels) => assert_eq!(*labels, ["关", "低", "高", "极致"]),
             _ => panic!("高级效果应为四挡分段控件"),
@@ -2970,18 +2999,50 @@ mod tests {
 
         // 纯色模式没有背景可算，高级效果置灰但仍显示当前档位。
         set(&mut s, Id::Backdrop, Value::Index(2));
-        let rows = &panes(&s, &rt)[2].groups[2].rows;
+        let rows = &panes(&s, &rt)[1].groups[3].rows;
         let advanced = rows
             .iter()
             .find(|r| r.id == Some(Id::AdvancedEffect))
             .unwrap();
         assert!(!advanced.enabled);
         set(&mut s, Id::Backdrop, Value::Index(0));
-        let rows = &panes(&s, &rt)[2].groups[2].rows;
+        let rows = &panes(&s, &rt)[1].groups[3].rows;
         let advanced = rows
             .iter()
             .find(|r| r.id == Some(Id::AdvancedEffect))
             .unwrap();
         assert!(advanced.enabled);
+    }
+
+    #[test]
+    fn appearance_material_options_are_grouped_by_category() {
+        let s = Settings::default();
+        let rt = Runtime::default();
+        let pane = &panes(&s, &rt)[1];
+        let titles: Vec<&str> = pane.groups.iter().map(|g| g.title.as_str()).collect();
+        assert_eq!(
+            titles,
+            [
+                "实时预览",
+                "主题",
+                "背景材质",
+                "动态背景",
+                "透明度与边框",
+                "字体与布局"
+            ]
+        );
+        let ids =
+            |i: usize| -> Vec<Id> { pane.groups[i].rows.iter().filter_map(|r| r.id).collect() };
+        assert_eq!(
+            ids(2),
+            vec![Id::Backdrop, Id::BlurRadius],
+            "背景材质组只放抓屏与模糊参数"
+        );
+        assert_eq!(ids(3), vec![Id::AdvancedEffect], "动态背景单独成组");
+        assert_eq!(
+            ids(4),
+            vec![Id::Opacity, Id::Corner, Id::Border, Id::Separator],
+            "透明度与边框单独成组"
+        );
     }
 }
