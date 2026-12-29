@@ -224,7 +224,7 @@ pub struct WindowState {
     pub draft: Option<spec::Draft>,
     /// 上一帧用的界面字族名。改「全局字体」时据此判断要不要重建 `fonts`。
     pub ui_family: String,
-    /// 「启动与统计」仪表盘选中的区间标签页（0..4）。
+    /// 「统计」仪表盘选中的区间标签页（0..4）。
     pub dash_tab: usize,
 }
 

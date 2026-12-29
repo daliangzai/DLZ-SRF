@@ -434,7 +434,7 @@ pub enum Kind {
     },
     Preview,
     About,
-    /// 「启动与统计」页的仪表盘：区间标签页、分享按钮、四张统计卡片与年度活跃热力图。
+    /// 「统计」页的仪表盘：区间标签页、分享按钮、四张统计卡片与年度活跃热力图。
     /// 具体数字由绘制时从 `WindowState::runtime` 现取，标签页选中项在窗口状态里。
     Dashboard,
 }
@@ -587,7 +587,7 @@ impl Runtime {
     }
 }
 
-// ---------------------------------------------------------------- 启动与统计仪表盘
+// ---------------------------------------------------------------- 统计仪表盘
 
 /// 仪表盘的区间标签页。
 pub const DASH_TABS: [&str; 4] = ["最近7天", "最近30天", "最近一年", "自安装以来"];
@@ -1054,354 +1054,368 @@ pub fn panes_with_draft(s: &Settings, rt: &Runtime, draft: Option<&Draft>) -> Ve
         format!("{} KB", rt.dict_size / 1024)
     };
 
-    vec![
-        Pane {
-            title: "输入与引擎".into(),
-            desc: "打字优先，其余都是可选项，随时可以关。".into(),
-            groups: vec![
-                Group {
-                    title: "基本输入".into(),
-                    note: "影响每一次敲键".into(),
-                    rows: vec![
-                        row(
-                            Id::PageSize,
-                            "每页候选数",
-                            "候选窗一屏显示多少个字词，超出的翻页查看",
-                            Kind::Spin {
-                                min: 3,
-                                max: 15,
-                                step: 1,
-                                suffix: "个",
-                            },
-                            s,
-                            true,
-                        ),
-                        row(
-                            Id::IdleExit,
-                            "空闲退出引擎",
-                            "闲置超过该秒数后释放词库内存，下次按键自动重载；0 表示常驻",
-                            Kind::Spin {
-                                min: 0,
-                                max: 7200,
-                                step: 60,
-                                suffix: "秒",
-                            },
-                            s,
-                            true,
-                        ),
-                        toggle(
-                            s,
-                            Id::MixedEn,
-                            "中英混输",
-                            "候选尾部附原样英文，wx 直接出微信",
-                            true,
-                        ),
-                        toggle(
-                            s,
-                            Id::FullWidth,
-                            "默认全角",
-                            "按 Shift + Space 可临时切换半角（键位可在快捷键里改）",
-                            true,
-                        ),
-                        toggle(
-                            s,
-                            Id::HalfWidthDigits,
-                            "数字与符号保持半角",
-                            "全角模式下只把字母转成全角，数字和标点仍按半角输入",
-                            true,
-                        ),
-                        toggle(
-                            s,
-                            Id::Punct,
-                            "中文标点",
-                            "，。；：？自动转中文全角标点",
-                            true,
-                        ),
-                    ],
-                },
-                Group {
-                    title: "纠错与联想".into(),
-                    note: "打错一点也能猜对".into(),
-                    rows: vec![
-                        row(
-                            Id::Fuzzy,
-                            "模糊音",
-                            "平翘舌、前后鼻音不分的地区适用",
-                            Kind::Chips {
-                                items: s.engine.fuzzy.clone(),
-                                defaults: Settings::default().engine.fuzzy,
-                                reset: Action::ResetFuzzy,
-                                addable: true,
-                            },
-                            s,
-                            true,
-                        ),
-                        row(
-                            Id::Correction,
-                            "智能纠错",
-                            "打错一个字母也能猜对，如 gn → ng",
-                            Kind::Chips {
-                                items: s.engine.correction.clone(),
-                                defaults: Settings::default().engine.correction,
-                                reset: Action::ResetCorrection,
-                                addable: true,
-                            },
-                            s,
-                            true,
-                        ),
-                        toggle(
-                            s,
-                            Id::Learning,
-                            "词频学习",
-                            "记住你常选的字词，越用越准",
-                            true,
-                        ),
-                        toggle(
-                            s,
-                            Id::AutoPhrase,
-                            "自造词",
-                            "连续选过的字自动成词，下次进入候选",
-                            true,
-                        ),
-                    ],
-                },
-                Group {
-                    title: "候选排序".into(),
-                    note: "决定谁排第一".into(),
-                    rows: vec![
-                        toggle(
-                            s,
-                            Id::TimeAware,
-                            "时间感知排序",
-                            "早上先出「早上」，深夜先出「早点睡」",
-                            true,
-                        ),
-                        toggle(
-                            s,
-                            Id::AppAware,
-                            "应用感知排序",
-                            "在代码编辑器里优先英文标识符，在聊天里优先口语（引擎尚未接入）",
-                            true,
-                        ),
-                        toggle(
-                            s,
-                            Id::Grammar,
-                            "整句搭配",
-                            "用本地语言模型判断整句通顺度，不联网",
-                            true,
-                        ),
-                    ],
-                },
-            ],
-        },
-        Pane {
-            title: "候选窗外观".into(),
-            desc: "调整即时生效，下方预览会跟着变。".into(),
-            groups: vec![
-                Group {
-                    title: "实时预览".into(),
-                    note: "取色与透明度按当前设置渲染".into(),
-                    rows: vec![Row {
-                        id: None,
-                        gate: None,
-                        title: String::new(),
-                        desc: String::new(),
-                        kind: Kind::Preview,
-                        enabled: true,
-                        value: Value::None,
-                        gate_value: Value::None,
-                    }],
-                },
-                Group {
-                    title: "主题".into(),
-                    note: String::new(),
-                    rows: vec![
-                        toggle(
-                            s,
-                            Id::FollowTheme,
-                            "跟随系统深浅色",
-                            "系统切换深色模式时候选窗自动跟随",
-                            true,
-                        ),
-                        row(
-                            Id::ManualTheme,
-                            "手动指定主题",
-                            "关闭跟随后，固定使用某一种深浅色",
-                            Kind::Seg(vec!["浅色", "深色"]),
-                            s,
-                            !follow,
-                        ),
-                        row(
-                            Id::Accent,
-                            "主题色",
-                            "用于候选高亮与拼音串着色",
-                            Kind::Swatches,
-                            s,
-                            true,
-                        ),
-                    ],
-                },
-                Group {
-                    title: "材质".into(),
-                    note: "模糊与圆角直接影响观感".into(),
-                    rows: vec![
-                        row(
-                            Id::Backdrop,
-                            "模糊类型",
-                            "液态玻璃沿边缘折射桌面并叠加柔和高光；纯色最省电",
-                            Kind::Seg(vec!["常规模糊", "亚克力", "纯色", "液态玻璃"]),
-                            s,
-                            true,
-                        ),
-                        row(
-                            Id::GlassBlur,
-                            "玻璃柔化",
-                            "保留背景纹理，同时降低折射后的杂色",
-                            Kind::Slider { min: 0, max: 16, step: 1, suffix: " px" },
-                            s,
-                            s.appearance.mode == BackdropMode::Refraction,
-                        ),
-                        row(
-                            Id::GlassRefraction,
-                            "折射强度",
-                            "边缘向内采样的距离；0 关闭折射",
-                            Kind::Slider { min: 0, max: 20, step: 1, suffix: " px" },
-                            s,
-                            s.appearance.mode == BackdropMode::Refraction,
-                        ),
-                        row(
-                            Id::GlassHighlight,
-                            "边缘高光",
-                            "上侧与左侧提亮，下侧与右侧压暗",
-                            Kind::Slider { min: 0, max: 100, step: 1, suffix: "%" },
-                            s,
-                            s.appearance.mode == BackdropMode::Refraction,
-                        ),
-                        row(
-                            Id::Opacity,
-                            "不透明度",
-                            "越低越透背景，文字可读性会下降",
-                            Kind::Slider {
-                                min: 40,
-                                max: 100,
-                                step: 1,
-                                suffix: "%",
-                            },
-                            s,
-                            true,
-                        ),
-                        row(
-                            Id::BlurRadius,
-                            "模糊半径",
-                            "取值越大越像毛玻璃，超过 32 在高分屏开销明显",
-                            Kind::Slider {
-                                min: 0,
-                                max: 48,
-                                step: 1,
-                                suffix: " px",
-                            },
-                            s,
-                            s.appearance.mode == BackdropMode::Blur,
-                        ),
-                        row(
-                            Id::Corner,
-                            "圆角",
-                            "0 为直角，与系统窗口圆角保持一致建议 8–12",
-                            Kind::Slider {
-                                min: 0,
-                                max: 24,
-                                step: 1,
-                                suffix: " px",
-                            },
-                            s,
-                            true,
-                        ),
-                        toggle(
-                            s,
-                            Id::Border,
-                            "外边框",
-                            "沿窗口边缘描一圈细线；浅色桌面上模糊边界会糊，描线才看得出窗口范围",
-                            true,
-                        ),
-                        toggle(
-                            s,
-                            Id::Separator,
-                            "候选分隔线",
-                            "相邻候选之间画一条浅色竖线，上下留白，不顶到边缘",
-                            true,
-                        ),
-                    ]
-                    .into_iter()
-                    .filter(|r| match r.id {
-                        Some(Id::BlurRadius) => s.appearance.mode == BackdropMode::Blur,
-                        Some(Id::GlassBlur | Id::GlassRefraction | Id::GlassHighlight) => {
-                            s.appearance.mode == BackdropMode::Refraction
-                        }
-                        _ => true,
-                    })
-                    .collect(),
-                },
-                Group {
-                    title: "字体与布局".into(),
-                    note: String::new(),
-                    rows: vec![
-                        row(
-                            Id::UiFamily,
-                            "全局字体",
-                            "设置窗、候选框、拼音条、粘贴面板都用它，默认 MiSans",
-                            Kind::Select(ui_font_options(s)),
-                            s,
-                            true,
-                        ),
-                        row(
-                            Id::FontFamily,
-                            "候选字体",
-                            "默认跟随全局字体，也可以单独指定",
-                            Kind::Select(candidate_font_options(s)),
-                            s,
-                            true,
-                        ),
-                        row(
-                            Id::FontSize,
-                            "字号",
-                            "候选文字大小，随系统 DPI 自动缩放",
-                            Kind::Spin {
-                                min: 10,
-                                max: 36,
-                                step: 1,
-                                suffix: " px",
-                            },
-                            s,
-                            true,
-                        ),
-                        toggle(
-                            s,
-                            Id::Horizontal,
-                            "横排候选",
-                            "关闭后改为竖排列表，适合长词与整句",
-                            true,
-                        ),
-                        toggle(
-                            s,
-                            Id::PageHint,
-                            "显示页码",
-                            "在候选窗右侧显示 1/3 这样的翻页提示",
-                            true,
-                        ),
-                        toggle(
-                            s,
-                            Id::Split,
-                            "拼音与候选分窗",
-                            "拼音串独立一行显示，不与候选挤在一起",
-                            true,
-                        ),
-                    ],
-                },
-            ],
-        },
-        Pane {
-            title: "词库与同步".into(),
-            desc: "本地词典与用户词库的位置、订阅与备份。".into(),
+    let input = Pane {
+        title: "输入与引擎".into(),
+        desc: "打字优先，其余都是可选项，随时可以关。".into(),
+        groups: vec![
+            Group {
+                title: "基本输入".into(),
+                note: "影响每一次敲键".into(),
+                rows: vec![
+                    row(
+                        Id::PageSize,
+                        "每页候选数",
+                        "候选窗一屏显示多少个字词，超出的翻页查看",
+                        Kind::Spin {
+                            min: 3,
+                            max: 15,
+                            step: 1,
+                            suffix: "个",
+                        },
+                        s,
+                        true,
+                    ),
+                    row(
+                        Id::IdleExit,
+                        "空闲退出引擎",
+                        "闲置超过该秒数后释放词库内存，下次按键自动重载；0 表示常驻",
+                        Kind::Spin {
+                            min: 0,
+                            max: 7200,
+                            step: 60,
+                            suffix: "秒",
+                        },
+                        s,
+                        true,
+                    ),
+                    toggle(
+                        s,
+                        Id::MixedEn,
+                        "中英混输",
+                        "候选尾部附原样英文，wx 直接出微信",
+                        true,
+                    ),
+                    toggle(
+                        s,
+                        Id::FullWidth,
+                        "默认全角",
+                        "按 Shift + Space 可临时切换半角（键位可在快捷键里改）",
+                        true,
+                    ),
+                    toggle(
+                        s,
+                        Id::HalfWidthDigits,
+                        "数字与符号保持半角",
+                        "全角模式下只把字母转成全角，数字和标点仍按半角输入",
+                        true,
+                    ),
+                    toggle(
+                        s,
+                        Id::Punct,
+                        "中文标点",
+                        "，。；：？自动转中文全角标点",
+                        true,
+                    ),
+                ],
+            },
+            Group {
+                title: "纠错与联想".into(),
+                note: "打错一点也能猜对".into(),
+                rows: vec![
+                    row(
+                        Id::Fuzzy,
+                        "模糊音",
+                        "平翘舌、前后鼻音不分的地区适用",
+                        Kind::Chips {
+                            items: s.engine.fuzzy.clone(),
+                            defaults: Settings::default().engine.fuzzy,
+                            reset: Action::ResetFuzzy,
+                            addable: true,
+                        },
+                        s,
+                        true,
+                    ),
+                    row(
+                        Id::Correction,
+                        "智能纠错",
+                        "打错一个字母也能猜对，如 gn → ng",
+                        Kind::Chips {
+                            items: s.engine.correction.clone(),
+                            defaults: Settings::default().engine.correction,
+                            reset: Action::ResetCorrection,
+                            addable: true,
+                        },
+                        s,
+                        true,
+                    ),
+                    toggle(
+                        s,
+                        Id::Learning,
+                        "词频学习",
+                        "记住你常选的字词，越用越准",
+                        true,
+                    ),
+                    toggle(
+                        s,
+                        Id::AutoPhrase,
+                        "自造词",
+                        "连续选过的字自动成词，下次进入候选",
+                        true,
+                    ),
+                ],
+            },
+            Group {
+                title: "候选排序".into(),
+                note: "决定谁排第一".into(),
+                rows: vec![
+                    toggle(
+                        s,
+                        Id::TimeAware,
+                        "时间感知排序",
+                        "早上先出「早上」，深夜先出「早点睡」",
+                        true,
+                    ),
+                    toggle(
+                        s,
+                        Id::AppAware,
+                        "应用感知排序",
+                        "在代码编辑器里优先英文标识符，在聊天里优先口语（引擎尚未接入）",
+                        true,
+                    ),
+                    toggle(
+                        s,
+                        Id::Grammar,
+                        "整句搭配",
+                        "用本地语言模型判断整句通顺度，不联网",
+                        true,
+                    ),
+                ],
+            },
+        ],
+    };
+    let appearance = Pane {
+        title: "候选窗外观".into(),
+        desc: "调整即时生效，下方预览会跟着变。".into(),
+        groups: vec![
+            Group {
+                title: "实时预览".into(),
+                note: "取色与透明度按当前设置渲染".into(),
+                rows: vec![Row {
+                    id: None,
+                    gate: None,
+                    title: String::new(),
+                    desc: String::new(),
+                    kind: Kind::Preview,
+                    enabled: true,
+                    value: Value::None,
+                    gate_value: Value::None,
+                }],
+            },
+            Group {
+                title: "主题".into(),
+                note: String::new(),
+                rows: vec![
+                    toggle(
+                        s,
+                        Id::FollowTheme,
+                        "跟随系统深浅色",
+                        "系统切换深色模式时候选窗自动跟随",
+                        true,
+                    ),
+                    row(
+                        Id::ManualTheme,
+                        "手动指定主题",
+                        "关闭跟随后，固定使用某一种深浅色",
+                        Kind::Seg(vec!["浅色", "深色"]),
+                        s,
+                        !follow,
+                    ),
+                    row(
+                        Id::Accent,
+                        "主题色",
+                        "用于候选高亮与拼音串着色",
+                        Kind::Swatches,
+                        s,
+                        true,
+                    ),
+                ],
+            },
+            Group {
+                title: "材质".into(),
+                note: "模糊与圆角直接影响观感".into(),
+                rows: vec![
+                    row(
+                        Id::Backdrop,
+                        "模糊类型",
+                        "液态玻璃沿边缘折射桌面并叠加柔和高光；纯色最省电",
+                        Kind::Seg(vec!["常规模糊", "亚克力", "纯色", "液态玻璃"]),
+                        s,
+                        true,
+                    ),
+                    row(
+                        Id::GlassBlur,
+                        "玻璃柔化",
+                        "保留背景纹理，同时降低折射后的杂色",
+                        Kind::Slider {
+                            min: 0,
+                            max: 16,
+                            step: 1,
+                            suffix: " px",
+                        },
+                        s,
+                        s.appearance.mode == BackdropMode::Refraction,
+                    ),
+                    row(
+                        Id::GlassRefraction,
+                        "折射强度",
+                        "边缘向内采样的距离；0 关闭折射",
+                        Kind::Slider {
+                            min: 0,
+                            max: 20,
+                            step: 1,
+                            suffix: " px",
+                        },
+                        s,
+                        s.appearance.mode == BackdropMode::Refraction,
+                    ),
+                    row(
+                        Id::GlassHighlight,
+                        "边缘高光",
+                        "上侧与左侧提亮，下侧与右侧压暗",
+                        Kind::Slider {
+                            min: 0,
+                            max: 100,
+                            step: 1,
+                            suffix: "%",
+                        },
+                        s,
+                        s.appearance.mode == BackdropMode::Refraction,
+                    ),
+                    row(
+                        Id::Opacity,
+                        "不透明度",
+                        "越低越透背景，文字可读性会下降",
+                        Kind::Slider {
+                            min: 40,
+                            max: 100,
+                            step: 1,
+                            suffix: "%",
+                        },
+                        s,
+                        true,
+                    ),
+                    row(
+                        Id::BlurRadius,
+                        "模糊半径",
+                        "取值越大越像毛玻璃，超过 32 在高分屏开销明显",
+                        Kind::Slider {
+                            min: 0,
+                            max: 48,
+                            step: 1,
+                            suffix: " px",
+                        },
+                        s,
+                        s.appearance.mode == BackdropMode::Blur,
+                    ),
+                    row(
+                        Id::Corner,
+                        "圆角",
+                        "0 为直角，与系统窗口圆角保持一致建议 8–12",
+                        Kind::Slider {
+                            min: 0,
+                            max: 24,
+                            step: 1,
+                            suffix: " px",
+                        },
+                        s,
+                        true,
+                    ),
+                    toggle(
+                        s,
+                        Id::Border,
+                        "外边框",
+                        "沿窗口边缘描一圈细线；浅色桌面上模糊边界会糊，描线才看得出窗口范围",
+                        true,
+                    ),
+                    toggle(
+                        s,
+                        Id::Separator,
+                        "候选分隔线",
+                        "相邻候选之间画一条浅色竖线，上下留白，不顶到边缘",
+                        true,
+                    ),
+                ]
+                .into_iter()
+                .filter(|r| match r.id {
+                    Some(Id::BlurRadius) => s.appearance.mode == BackdropMode::Blur,
+                    Some(Id::GlassBlur | Id::GlassRefraction | Id::GlassHighlight) => {
+                        s.appearance.mode == BackdropMode::Refraction
+                    }
+                    _ => true,
+                })
+                .collect(),
+            },
+            Group {
+                title: "字体与布局".into(),
+                note: String::new(),
+                rows: vec![
+                    row(
+                        Id::UiFamily,
+                        "全局字体",
+                        "设置窗、候选框、拼音条、粘贴面板都用它，默认 MiSans",
+                        Kind::Select(ui_font_options(s)),
+                        s,
+                        true,
+                    ),
+                    row(
+                        Id::FontFamily,
+                        "候选字体",
+                        "默认跟随全局字体，也可以单独指定",
+                        Kind::Select(candidate_font_options(s)),
+                        s,
+                        true,
+                    ),
+                    row(
+                        Id::FontSize,
+                        "字号",
+                        "候选文字大小，随系统 DPI 自动缩放",
+                        Kind::Spin {
+                            min: 10,
+                            max: 36,
+                            step: 1,
+                            suffix: " px",
+                        },
+                        s,
+                        true,
+                    ),
+                    toggle(
+                        s,
+                        Id::Horizontal,
+                        "横排候选",
+                        "关闭后改为竖排列表，适合长词与整句",
+                        true,
+                    ),
+                    toggle(
+                        s,
+                        Id::PageHint,
+                        "显示页码",
+                        "在候选窗右侧显示 1/3 这样的翻页提示",
+                        true,
+                    ),
+                    toggle(
+                        s,
+                        Id::Split,
+                        "拼音与候选分窗",
+                        "拼音串独立一行显示，不与候选挤在一起",
+                        true,
+                    ),
+                ],
+            },
+        ],
+    };
+    let dict = Pane {
+            title: "词库".into(),
+            desc: "本地词典、扩展词库与存储位置。".into(),
             groups: vec![
                 Group {
                     title: "存储位置".into(),
@@ -1499,7 +1513,6 @@ pub fn panes_with_draft(s: &Settings, rt: &Runtime, draft: Option<&Draft>) -> Ve
                 },
                 online_library_group(rt),
                 offline_library_group(rt),
-                sync_group(s, rt),
                 Group {
                     title: "搜狗词库".into(),
                     note: "只读本机数据，不上传".into(),
@@ -1512,233 +1525,207 @@ pub fn panes_with_draft(s: &Settings, rt: &Runtime, draft: Option<&Draft>) -> Ve
                     )],
                 },
             ],
-        },
-        extensions_pane(s, rt, draft),
-        Pane {
-            title: "云输入".into(),
-            desc: "默认完全离线。开启后仅在你敲键的那一刻请求云端候选。".into(),
-            groups: vec![Group {
-                title: "服务商".into(),
-                note: String::new(),
+    };
+    let extensions = extensions_pane(s, rt, draft);
+    let cloud = Pane {
+        title: "云输入".into(),
+        desc: "默认完全离线。开启后仅在你敲键的那一刻请求云端候选。".into(),
+        groups: vec![Group {
+            title: "服务商".into(),
+            note: String::new(),
+            rows: vec![
+                row(
+                    Id::CloudProvider,
+                    "云候选来源",
+                    "关闭时全部在本地完成，无任何网络请求",
+                    Kind::Select(vec!["不启用".into(), "搜狗云".into(), "本地模型".into()]),
+                    s,
+                    true,
+                ),
+                toggle(
+                    s,
+                    Id::CloudPinyin,
+                    "拼音串送云端",
+                    "输入内容会离开本机，公共网络慎用",
+                    cloud_on,
+                ),
+                toggle(
+                    s,
+                    Id::CloudNextWord,
+                    "云端联想下一词",
+                    "上屏后追加预测，超过超时时间就放弃",
+                    cloud_on,
+                ),
+                row(
+                    Id::CloudTimeout,
+                    "请求超时",
+                    "超过就直接回落本地候选",
+                    Kind::Slider {
+                        min: 50,
+                        max: 600,
+                        step: 10,
+                        suffix: " ms",
+                    },
+                    s,
+                    cloud_on,
+                ),
+                Row {
+                    id: None,
+                    gate: None,
+                    title: String::new(),
+                    desc: String::new(),
+                    kind: Kind::Note {
+                        text: "云端候选链路尚未接入；这些偏好先保存，接入后立即生效。".into(),
+                    },
+                    enabled: true,
+                    value: Value::None,
+                    gate_value: Value::None,
+                },
+            ],
+        }],
+    };
+    let hotkeys = Pane {
+        title: "快捷键".into(),
+        desc: "点击键位后直接按下新按键即可替换；Backspace 清空停用，Esc 取消。".into(),
+        groups: vec![
+            Group {
+                title: "全局".into(),
+                note: "在任何程序中都生效".into(),
+                rows: vec![hotkey_row(
+                    s,
+                    Id::PasteKey,
+                    "粘贴面板",
+                    "唤出剪贴板历史与常用短语，游戏里也能用",
+                    true,
+                    Some(Id::PasteEnabled),
+                )],
+            },
+            Group {
+                title: "内置键位".into(),
+                note: "点击键位后按下新按键即可替换；Backspace 清空即停用，Esc 取消录制".into(),
                 rows: vec![
-                    row(
-                        Id::CloudProvider,
-                        "云候选来源",
-                        "关闭时全部在本地完成，无任何网络请求",
-                        Kind::Select(vec!["不启用".into(), "搜狗云".into(), "本地模型".into()]),
+                    hotkey_row(
                         s,
+                        Id::HotkeyToggleLanguage,
+                        "切换中英文（组合键）",
+                        "默认 Ctrl + Shift + 空格，与 Shift 单击并行生效",
+                        false,
+                        None,
+                    ),
+                    hotkey_row(
+                        s,
+                        Id::HotkeyShiftLanguage,
+                        "Shift 单击切换中英文",
+                        "单按一次 Shift 切换；想改用组合键时把它清空",
+                        false,
+                        None,
+                    ),
+                    hotkey_row(
+                        s,
+                        Id::HotkeyToggleWidth,
+                        "切换全角 / 半角",
+                        "默认 Shift + 空格",
+                        false,
+                        None,
+                    ),
+                    hotkey_row(
+                        s,
+                        Id::HotkeyPagePrev,
+                        "上一页候选",
+                        "组字时翻到上一页，默认减号（-）",
+                        false,
+                        None,
+                    ),
+                    hotkey_row(
+                        s,
+                        Id::HotkeyPageNext,
+                        "下一页候选",
+                        "组字时翻到下一页，默认等号（=）",
+                        false,
+                        None,
+                    ),
+                    hotkey_row(
+                        s,
+                        Id::HotkeyDigitPick,
+                        "数字键选词",
+                        "组字时按 1–9 依次选第 1–9 个候选，1 后按 0 选第 10 个；清空后数字直接上屏",
+                        false,
+                        None,
+                    ),
+                    hotkey_row(
+                        s,
+                        Id::HotkeyCommitFirst,
+                        "首选上屏",
+                        "组字时直接上屏第一个候选，默认空格",
+                        false,
+                        None,
+                    ),
+                    hotkey_row(
+                        s,
+                        Id::HotkeyCommitRaw,
+                        "原样上屏拼音",
+                        "组字时把输入的拼音原样送出，默认回车",
+                        false,
+                        None,
+                    ),
+                    hotkey_row(
+                        s,
+                        Id::HotkeyCancelComposition,
+                        "取消组字",
+                        "放弃当前组字，默认 Esc",
+                        false,
+                        None,
+                    ),
+                ],
+            },
+        ],
+    };
+    let stats = Pane {
+        title: "统计".into(),
+        desc: "本地输入统计与多设备同步。".into(),
+        groups: vec![
+            Group {
+                title: "统计".into(),
+                note: "本地保存，可用自己的 git 仓库按设备合并".into(),
+                rows: vec![
+                    toggle(
+                        s,
+                        Id::Stats,
+                        "输入统计",
+                        "记录字数、选词与上屏时间，用于优化排序与仪表盘",
                         true,
                     ),
-                    toggle(
-                        s,
-                        Id::CloudPinyin,
-                        "拼音串送云端",
-                        "输入内容会离开本机，公共网络慎用",
-                        cloud_on,
-                    ),
-                    toggle(
-                        s,
-                        Id::CloudNextWord,
-                        "云端联想下一词",
-                        "上屏后追加预测，超过超时时间就放弃",
-                        cloud_on,
-                    ),
                     row(
-                        Id::CloudTimeout,
-                        "请求超时",
-                        "超过就直接回落本地候选",
-                        Kind::Slider {
-                            min: 50,
-                            max: 600,
-                            step: 10,
-                            suffix: " ms",
+                        Id::SyncDevice,
+                        "设备名称",
+                        "统计里标识这台电脑，默认取计算机名；改名会把已有记录一并迁移，不产生重复设备",
+                        Kind::Text {
+                            placeholder: "计算机名",
+                            secret: false,
                         },
                         s,
-                        cloud_on,
+                        true,
                     ),
                     Row {
                         id: None,
                         gate: None,
                         title: String::new(),
                         desc: String::new(),
-                        kind: Kind::Note {
-                            text: "云端候选链路尚未接入；这些偏好先保存，接入后立即生效。".into(),
-                        },
+                        kind: Kind::Dashboard,
                         enabled: true,
                         value: Value::None,
                         gate_value: Value::None,
                     },
                 ],
-            }],
-        },
-        Pane {
-            title: "快捷键".into(),
-            desc: "点击键位后直接按下新按键即可替换；Backspace 清空停用，Esc 取消。".into(),
-            groups: vec![
-                Group {
-                    title: "全局".into(),
-                    note: "在任何程序中都生效".into(),
-                    rows: vec![hotkey_row(
-                        s,
-                        Id::PasteKey,
-                        "粘贴面板",
-                        "唤出剪贴板历史与常用短语，游戏里也能用",
-                        true,
-                        Some(Id::PasteEnabled),
-                    )],
-                },
-                Group {
-                    title: "内置键位".into(),
-                    note: "点击键位后按下新按键即可替换；Backspace 清空即停用，Esc 取消录制".into(),
-                    rows: vec![
-                        hotkey_row(
-                            s,
-                            Id::HotkeyToggleLanguage,
-                            "切换中英文（组合键）",
-                            "默认 Ctrl + Shift + 空格，与 Shift 单击并行生效",
-                            false,
-                            None,
-                        ),
-                        hotkey_row(
-                            s,
-                            Id::HotkeyShiftLanguage,
-                            "Shift 单击切换中英文",
-                            "单按一次 Shift 切换；想改用组合键时把它清空",
-                            false,
-                            None,
-                        ),
-                        hotkey_row(
-                            s,
-                            Id::HotkeyToggleWidth,
-                            "切换全角 / 半角",
-                            "默认 Shift + 空格",
-                            false,
-                            None,
-                        ),
-                        hotkey_row(
-                            s,
-                            Id::HotkeyPagePrev,
-                            "上一页候选",
-                            "组字时翻到上一页，默认减号（-）",
-                            false,
-                            None,
-                        ),
-                        hotkey_row(
-                            s,
-                            Id::HotkeyPageNext,
-                            "下一页候选",
-                            "组字时翻到下一页，默认等号（=）",
-                            false,
-                            None,
-                        ),
-                        hotkey_row(
-                            s,
-                            Id::HotkeyDigitPick,
-                            "数字键选词",
-                            "组字时按 1–9 依次选第 1–9 个候选，1 后按 0 选第 10 个；清空后数字直接上屏",
-                            false,
-                            None,
-                        ),
-                        hotkey_row(
-                            s,
-                            Id::HotkeyCommitFirst,
-                            "首选上屏",
-                            "组字时直接上屏第一个候选，默认空格",
-                            false,
-                            None,
-                        ),
-                        hotkey_row(
-                            s,
-                            Id::HotkeyCommitRaw,
-                            "原样上屏拼音",
-                            "组字时把输入的拼音原样送出，默认回车",
-                            false,
-                            None,
-                        ),
-                        hotkey_row(
-                            s,
-                            Id::HotkeyCancelComposition,
-                            "取消组字",
-                            "放弃当前组字，默认 Esc",
-                            false,
-                            None,
-                        ),
-                    ],
-                },
-            ],
-        },
-        Pane {
-            title: "启动与统计".into(),
-            desc: "开机自启、托盘驻留与本地输入统计。".into(),
-            groups: vec![
-                Group {
-                    title: "统计".into(),
-                    note: "本地保存，可用自己的 git 仓库按设备合并".into(),
-                    rows: vec![
-                        toggle(
-                            s,
-                            Id::Stats,
-                            "输入统计",
-                            "记录字数、选词与上屏时间，用于优化排序与仪表盘",
-                            true,
-                        ),
-                        row(
-                            Id::SyncDevice,
-                            "设备名称",
-                            "统计里标识这台电脑，默认取计算机名；改名会把已有记录一并迁移，不产生重复设备",
-                            Kind::Text {
-                                placeholder: "计算机名",
-                                secret: false,
-                            },
-                            s,
-                            true,
-                        ),
-                        Row {
-                            id: None,
-                            gate: None,
-                            title: String::new(),
-                            desc: String::new(),
-                            kind: Kind::Dashboard,
-                            enabled: true,
-                            value: Value::None,
-                            gate_value: Value::None,
-                        },
-                    ],
-                },
-                Group {
-                    title: "启动".into(),
-                    note: String::new(),
-                    rows: vec![
-                        toggle(
-                            s,
-                            Id::Autostart,
-                            "开机自启",
-                            "登录后自动启动引擎、面板与托盘",
-                            true,
-                        ),
-                        toggle(
-                            s,
-                            Id::TrayIcon,
-                            "显示托盘图标",
-                            "隐藏后仍可右键候选窗 →「设置」找回",
-                            true,
-                        ),
-                        row(
-                            Id::LogLevel,
-                            "日志级别",
-                            "排查问题时调到 debug，日常用 info",
-                            Kind::Select(LOG_LEVELS.iter().map(|x| (*x).to_string()).collect()),
-                            s,
-                            true,
-                        ),
-                    ],
-                },
-            ],
-        },
-        Pane {
-            title: "关于".into(),
-            desc: String::new(),
-            groups: vec![Group {
+            },
+            sync_group(s, rt),
+        ],
+    };
+    let about = Pane {
+        title: "关于".into(),
+        desc: String::new(),
+        groups: vec![
+            Group {
                 title: String::new(),
                 note: String::new(),
                 rows: vec![
@@ -1746,7 +1733,8 @@ pub fn panes_with_draft(s: &Settings, rt: &Runtime, draft: Option<&Draft>) -> Ve
                         id: None,
                         gate: None,
                         title: "项目介绍".into(),
-                        desc: "本机优先的 Windows 中文输入法，支持用户词库与自有 Git 仓库同步。".into(),
+                        desc: "本机优先的 Windows 中文输入法，支持用户词库与自有 Git 仓库同步。"
+                            .into(),
                         kind: Kind::Path {
                             text: GITHUB_URL.into(),
                             buttons: vec![("打开 GitHub", Action::OpenGitHub)],
@@ -1814,8 +1802,40 @@ pub fn panes_with_draft(s: &Settings, rt: &Runtime, draft: Option<&Draft>) -> Ve
                         gate_value: Value::None,
                     },
                 ],
-            }],
-        },
+            },
+            Group {
+                title: "启动".into(),
+                note: String::new(),
+                rows: vec![
+                    toggle(
+                        s,
+                        Id::Autostart,
+                        "开机自启",
+                        "登录后自动启动引擎、面板与托盘",
+                        true,
+                    ),
+                    toggle(
+                        s,
+                        Id::TrayIcon,
+                        "显示托盘图标",
+                        "隐藏后仍可右键候选窗 →「设置」找回",
+                        true,
+                    ),
+                    row(
+                        Id::LogLevel,
+                        "日志级别",
+                        "排查问题时调到 debug，日常用 info",
+                        Kind::Select(LOG_LEVELS.iter().map(|x| (*x).to_string()).collect()),
+                        s,
+                        true,
+                    ),
+                ],
+            },
+        ],
+    };
+    // 设置分类顺序：统计置顶，其后依次是输入、外观、快捷键、词库、扩展、云输入，关于收尾。
+    vec![
+        stats, input, appearance, hotkeys, dict, extensions, cloud, about,
     ]
 }
 
@@ -2088,7 +2108,7 @@ fn phrase_group(rt: &Runtime, draft: Option<&Draft>) -> Group {
     }
 }
 
-/// 「词库与同步」页的联网词库组（目前只有雾凇拼音 rime-ice）：接入入口或更新/删除行。
+/// 「词库」页的联网词库组（目前只有雾凇拼音 rime-ice）：接入入口或更新/删除行。
 fn online_library_group(rt: &Runtime) -> Group {
     let mut rows = Vec::new();
     let has_rime = rt.libraries.iter().any(|m| m.updatable());
@@ -2121,7 +2141,7 @@ fn online_library_group(rt: &Runtime) -> Group {
     }
 }
 
-/// 「词库与同步」页的离线词库组：本地导入的词库（.scel / 文本 / KVD），
+/// 「词库」页的离线词库组：本地导入的词库（.scel / 文本 / KVD），
 /// 超过 [`OFFLINE_BOX_THRESHOLD`] 本时收进带独立滚动条的小框。
 fn offline_library_group(rt: &Runtime) -> Group {
     let entries: Vec<(usize, &srf_engine::libraries::LibraryMeta)> = rt
@@ -2197,7 +2217,7 @@ fn library_row(index: usize, lib: &srf_engine::libraries::LibraryMeta) -> Row {
     }
 }
 
-/// 「词库与同步」页的账号同步组（GitHub / Gitee / GitLab / Gitea）。
+/// 「统计」页的账号同步组（GitHub / Gitee / GitLab / Gitea）。
 fn sync_group(s: &Settings, rt: &Runtime) -> Group {
     let provider = s.sync.provider;
     let provider_name = provider.label();
@@ -2379,6 +2399,70 @@ mod tests {
     use super::*;
 
     #[test]
+    fn settings_categories_put_stats_first_and_move_startup_to_about() {
+        let s = Settings::default();
+        let rt = Runtime::default();
+        let panes = panes(&s, &rt);
+        let titles: Vec<&str> = panes.iter().map(|p| p.title.as_str()).collect();
+        assert_eq!(
+            titles,
+            [
+                "统计",
+                "输入与引擎",
+                "候选窗外观",
+                "快捷键",
+                "词库",
+                "短语与插件",
+                "云输入",
+                "关于"
+            ]
+        );
+        assert!(
+            titles
+                .iter()
+                .eq(crate::settings_window::paint::NAV_TITLES.iter()),
+            "左侧导航标题必须与页面顺序一致"
+        );
+
+        let stats = &panes[0];
+        assert_eq!(stats.groups[0].title, "统计");
+        assert!(
+            stats.groups[0].rows.iter().any(|r| r.id == Some(Id::Stats)),
+            "统计组应在统计页最上面"
+        );
+        let sync = stats
+            .groups
+            .iter()
+            .position(|g| g.title.ends_with("账号同步"))
+            .expect("统计页应有账号同步组");
+        assert_eq!(sync, 1, "账号同步应紧挨在统计组下面");
+        assert!(
+            stats.groups[sync]
+                .rows
+                .iter()
+                .any(|r| r.id == Some(Id::SyncEnabled))
+        );
+        let dict = &panes[4];
+        assert!(
+            dict.groups.iter().all(|g| !g.title.contains("账号同步")),
+            "词库页不再包含账号同步组"
+        );
+
+        let about = panes.last().unwrap();
+        let startup = about
+            .groups
+            .iter()
+            .find(|g| g.title == "启动")
+            .expect("关于页应有启动组");
+        for id in [Id::Autostart, Id::TrayIcon, Id::LogLevel] {
+            assert!(
+                startup.rows.iter().any(|r| r.id == Some(id)),
+                "{id:?} 应放在关于页的启动组"
+            );
+        }
+    }
+
+    #[test]
     fn about_pane_includes_project_introduction_and_repository_link() {
         let panes = panes(&Settings::default(), &Runtime::default());
         let about = panes.last().unwrap();
@@ -2492,7 +2576,7 @@ mod tests {
             }],
             ..Default::default()
         };
-        let pane = &panes(&s, &rt)[2];
+        let pane = &panes(&s, &rt)[4];
         let online = pane
             .groups
             .iter()
@@ -2519,7 +2603,7 @@ mod tests {
             libraries: Vec::new(),
             ..Default::default()
         };
-        let pane = &panes(&s, &rt)[2];
+        let pane = &panes(&s, &rt)[4];
         let online = pane.groups.iter().find(|g| g.title == "在线词库").unwrap();
         assert!(matches!(
             online.rows[0].kind,
@@ -2545,7 +2629,7 @@ mod tests {
                 .collect(),
             ..Default::default()
         };
-        let pane = &panes(&s, &make(OFFLINE_BOX_THRESHOLD))[2];
+        let pane = &panes(&s, &make(OFFLINE_BOX_THRESHOLD))[4];
         let offline = pane.groups.iter().find(|g| g.title == "离线词库").unwrap();
         assert_eq!(offline.rows.len(), OFFLINE_BOX_THRESHOLD);
         assert!(
@@ -2554,7 +2638,7 @@ mod tests {
                 .iter()
                 .all(|r| matches!(r.kind, Kind::Library { .. }))
         );
-        let pane = &panes(&s, &make(OFFLINE_BOX_THRESHOLD + 1))[2];
+        let pane = &panes(&s, &make(OFFLINE_BOX_THRESHOLD + 1))[4];
         let offline = pane.groups.iter().find(|g| g.title == "离线词库").unwrap();
         assert_eq!(offline.rows.len(), 1);
         match &offline.rows[0].kind {
@@ -2572,7 +2656,7 @@ mod tests {
     fn import_row_offers_single_file_and_folder_batch() {
         let s = Settings::default();
         let rt = Runtime::default();
-        let pane = &panes(&s, &rt)[2];
+        let pane = &panes(&s, &rt)[4];
         let row = pane
             .groups
             .iter()
@@ -2686,7 +2770,7 @@ mod tests {
             code: "mail".into(),
             weight: 5.0,
         }];
-        let pane = &panes(&s, &rt)[3];
+        let pane = &panes(&s, &rt)[5];
         assert_eq!(pane.title, "短语与插件");
         for id in [
             Id::EnablePhrases,
@@ -2727,7 +2811,7 @@ mod tests {
 
         // 打开插件草稿：列表让位给编辑表单，字段以 DraftText 出现
         let draft = Draft::Plugin(PluginDraft::from_plugin(&rt.date_plugins[0]));
-        let pane = &panes_with_draft(&s, &rt, Some(&draft))[3];
+        let pane = &panes_with_draft(&s, &rt, Some(&draft))[5];
         let rows = &pane.groups[1].rows;
         for field in [
             DraftField::PluginName,
@@ -2794,13 +2878,13 @@ mod tests {
         set(&mut s, Id::GlassBlur, Value::Int(4));
         set(&mut s, Id::GlassRefraction, Value::Int(12));
         set(&mut s, Id::GlassHighlight, Value::Int(70));
-        let rows = &panes(&s, &rt)[1].groups[2].rows;
+        let rows = &panes(&s, &rt)[2].groups[2].rows;
         assert!(rows.iter().any(|r| r.id == Some(Id::GlassRefraction)));
         assert!(!rows.iter().any(|r| r.id == Some(Id::BlurRadius)));
         set(&mut s, Id::Backdrop, Value::Index(0));
         assert_eq!(get(&s, Id::BlurRadius), Value::Int(37));
         assert_eq!(get(&s, Id::GlassRefraction), Value::Int(12));
-        let rows = &panes(&s, &rt)[1].groups[2].rows;
+        let rows = &panes(&s, &rt)[2].groups[2].rows;
         assert!(rows.iter().any(|r| r.id == Some(Id::BlurRadius)));
         assert!(!rows.iter().any(|r| r.id == Some(Id::GlassRefraction)));
     }

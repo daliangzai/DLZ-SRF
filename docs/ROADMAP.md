@@ -29,7 +29,7 @@
 | 自造词（打全拼选了词库外的新词，下次它就成了候选）| `srf-engine` `learn_phrase()`/`canonical_syllables()`、`Learning` 的 `u` 行、`srf-ipc` `Op::LearnPhrase` |
 | 输入统计（每日字数、上屏次数、打字速度）与按设备统计 `user\stats.json` | `crates/srf-stats`，`srf-cli` `serve` 收 `Op::Stats`，`srf stats` 查看 |
 | 粘贴板输入面板（全局热键，游戏用）| `srf-ui/src/panel.rs`、`panel_host.rs` |
-| 设置界面（页码、模糊、纠错、学习、标点、全角、语言模型、外观、自启、统计开关、快捷键改绑、启动与统计仪表盘与年度活跃热力图等）| `srf-ui/src/settings_window.rs` |
+| 设置界面（页码、模糊、纠错、学习、标点、全角、语言模型、外观、自启、统计开关、快捷键改绑、统计仪表盘与年度活跃热力图等）| `srf-ui/src/settings_window.rs` |
 | 隐藏托盘图标 + 右键候选窗菜单（「设置」「隐藏托盘图标」「关于」）| `settings_window.rs` `ID_TRAY`、`candidate_window.rs` `show_context_menu()` |
 | 全产品一套字体（候选窗、拼音条、面板、设置窗、托盘同族同色）| `srf-ui/src/fonts.rs`，各窗口统一走 `fonts::create()` |
 | 高分屏适配（按窗口 DPI 意识决定缩放比，175% 下字与圆角不再缩水或撑爆）| `srf-ui/src/dpi.rs` `scale()`；设置窗 `WM_DPICHANGED` 重建控件 |

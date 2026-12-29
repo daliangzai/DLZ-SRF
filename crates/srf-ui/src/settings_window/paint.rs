@@ -40,13 +40,13 @@ pub const MIN_W: f32 = 900.0;
 pub const MIN_H: f32 = 600.0;
 
 pub const NAV_TITLES: [&str; 8] = [
+    "统计",
     "输入与引擎",
     "候选窗外观",
-    "词库与同步",
+    "快捷键",
+    "词库",
     "短语与插件",
     "云输入",
-    "快捷键",
-    "启动与统计",
     "关于",
 ];
 
@@ -90,7 +90,7 @@ pub enum Hit {
     PhraseRemove(usize),
     /// 草稿编辑器里的单行文本框。
     DraftText(DraftField),
-    /// 「启动与统计」仪表盘：区间标签页与分享按钮。
+    /// 「统计」仪表盘：区间标签页与分享按钮。
     DashTab(usize),
     DashShare,
     Action(Action),
@@ -1991,8 +1991,18 @@ unsafe fn draw_nav_icon(pt: &Painter, index: usize, r: &RECT, color: Rgb) {
     let s = pt.p(1.3);
     unsafe {
         match index {
+            // 柱状图（统计）
+            0 => {
+                let base = y + pt.p(6.0);
+                pt.line(x - pt.p(7.0), base, x + pt.p(7.0), base, color, s);
+                pt.line(x - pt.p(7.0), base, x - pt.p(7.0), y - pt.p(6.0), color, s);
+                for (dx, h) in [(-4.0_f32, 4.0_f32), (0.0, 8.0), (4.0, 11.0)] {
+                    let bx = x + pt.p(dx);
+                    pt.line(bx, base - pt.p(1.0), bx, base - pt.p(h), color, s + 1);
+                }
+            }
             // 键盘（输入、快捷键）
-            0 | 4 => {
+            1 | 3 => {
                 pt.stroke(
                     &RECT {
                         left: x - pt.p(7.0),
@@ -2010,7 +2020,7 @@ unsafe fn draw_nav_icon(pt: &Painter, index: usize, r: &RECT, color: Rgb) {
                 }
             }
             // 显示器（外观）
-            1 => {
+            2 => {
                 pt.stroke(
                     &RECT {
                         left: x - pt.p(7.0),
@@ -2033,7 +2043,7 @@ unsafe fn draw_nav_icon(pt: &Painter, index: usize, r: &RECT, color: Rgb) {
                 );
             }
             // 书（词库）
-            2 => {
+            4 => {
                 pt.stroke(
                     &RECT {
                         left: x - pt.p(7.0),
@@ -2057,20 +2067,7 @@ unsafe fn draw_nav_icon(pt: &Painter, index: usize, r: &RECT, color: Rgb) {
                     s,
                 );
             }
-            // 云
-            3 => {
-                pt.ring(x - pt.p(2.0), y - pt.p(1.0), pt.p(4.0), color, s);
-                pt.ring(x + pt.p(3.0), y + pt.p(1.0), pt.p(3.0), color, s);
-                pt.line(
-                    x - pt.p(5.0),
-                    y + pt.p(4.0),
-                    x + pt.p(6.0),
-                    y + pt.p(4.0),
-                    color,
-                    s,
-                );
-            }
-            // 立方体（启动）
+            // 立方体（短语与插件）
             5 => {
                 let top = y - pt.p(6.0);
                 let bottom = y + pt.p(6.0);
@@ -2084,7 +2081,20 @@ unsafe fn draw_nav_icon(pt: &Painter, index: usize, r: &RECT, color: Rgb) {
                 pt.line(right, y + pt.p(3.0), x, bottom, color, s);
                 pt.line(x, bottom, x, y, color, s);
             }
-            // 信息圈
+            // 云（云输入）
+            6 => {
+                pt.ring(x - pt.p(2.0), y - pt.p(1.0), pt.p(4.0), color, s);
+                pt.ring(x + pt.p(3.0), y + pt.p(1.0), pt.p(3.0), color, s);
+                pt.line(
+                    x - pt.p(5.0),
+                    y + pt.p(4.0),
+                    x + pt.p(6.0),
+                    y + pt.p(4.0),
+                    color,
+                    s,
+                );
+            }
+            // 信息圈（关于）
             _ => {
                 pt.ring(x, y, pt.p(6.5), color, s);
                 pt.line(x, y - pt.p(2.0), x, y + pt.p(2.5), color, s);
@@ -4105,7 +4115,7 @@ mod tests {
     #[test]
     fn offline_library_box_shows_five_and_a_half_rows_and_scrolls() {
         let mut st = state(1.0);
-        st.pane = 2;
+        st.pane = 4;
         st.runtime = spec::Runtime {
             libraries: (0..12)
                 .map(|i| srf_engine::libraries::LibraryMeta {
@@ -4258,7 +4268,7 @@ mod tests {
     #[test]
     fn font_dropdown_lists_every_installed_family() {
         let mut st = state(1.0);
-        st.pane = 1; // 「候选窗外观」页才有字体那个下拉
+        st.pane = 2; // 「候选窗外观」页才有字体那个下拉
         let l = Layout::build_for(&st, canvas(1120.0, 768.0, 1.0));
         let anchor = l
             .part(Hit::Select(Id::FontFamily))
@@ -4301,7 +4311,7 @@ mod tests {
     #[test]
     fn ui_family_row_exists_and_is_its_own_field() {
         let mut st = state(1.0);
-        st.pane = 1;
+        st.pane = 2;
         let l = Layout::build_for(&st, canvas(1120.0, 768.0, 1.0));
         assert!(
             l.part(Hit::Select(Id::UiFamily)).is_some(),
