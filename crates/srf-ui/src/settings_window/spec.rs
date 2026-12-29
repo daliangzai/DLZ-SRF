@@ -1672,34 +1672,6 @@ pub fn panes_with_draft(s: &Settings, rt: &Runtime, draft: Option<&Draft>) -> Ve
             desc: "开机自启、托盘驻留与本地输入统计。".into(),
             groups: vec![
                 Group {
-                    title: "启动".into(),
-                    note: String::new(),
-                    rows: vec![
-                        toggle(
-                            s,
-                            Id::Autostart,
-                            "开机自启",
-                            "登录后自动启动引擎、面板与托盘",
-                            true,
-                        ),
-                        toggle(
-                            s,
-                            Id::TrayIcon,
-                            "显示托盘图标",
-                            "隐藏后仍可右键候选窗 →「设置」找回",
-                            true,
-                        ),
-                        row(
-                            Id::LogLevel,
-                            "日志级别",
-                            "排查问题时调到 debug，日常用 info",
-                            Kind::Select(LOG_LEVELS.iter().map(|x| (*x).to_string()).collect()),
-                            s,
-                            true,
-                        ),
-                    ],
-                },
-                Group {
                     title: "统计".into(),
                     note: "本地保存，可用自己的 git 仓库按设备合并".into(),
                     rows: vec![
@@ -1731,6 +1703,34 @@ pub fn panes_with_draft(s: &Settings, rt: &Runtime, draft: Option<&Draft>) -> Ve
                             value: Value::None,
                             gate_value: Value::None,
                         },
+                    ],
+                },
+                Group {
+                    title: "启动".into(),
+                    note: String::new(),
+                    rows: vec![
+                        toggle(
+                            s,
+                            Id::Autostart,
+                            "开机自启",
+                            "登录后自动启动引擎、面板与托盘",
+                            true,
+                        ),
+                        toggle(
+                            s,
+                            Id::TrayIcon,
+                            "显示托盘图标",
+                            "隐藏后仍可右键候选窗 →「设置」找回",
+                            true,
+                        ),
+                        row(
+                            Id::LogLevel,
+                            "日志级别",
+                            "排查问题时调到 debug，日常用 info",
+                            Kind::Select(LOG_LEVELS.iter().map(|x| (*x).to_string()).collect()),
+                            s,
+                            true,
+                        ),
                     ],
                 },
             ],
