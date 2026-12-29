@@ -1813,7 +1813,14 @@ impl Engine {
         let mut out = Vec::new();
         // (当前位置, 已选音节, 查询扣分, 实际纠错预算)
         let mut stack: Vec<(usize, Vec<Syl>, f32, f32)> = vec![(pos, Vec::new(), 0.0, 0.0)];
+        // 命中数量无法限制无结果的纠错分支；同时约束实际遍历工作量。
+        const MAX_SPAN_NODES: usize = 4096;
+        let mut nodes = 0;
         while let Some((at, syls, cost, repair)) = stack.pop() {
+            nodes += 1;
+            if nodes > MAX_SPAN_NODES || out.len() >= MAX_SPANS {
+                break;
+            }
             if out.len() >= MAX_SPANS || syls.len() >= MAX_WORD_SYLLABLES {
                 continue;
             }
@@ -1833,6 +1840,11 @@ impl Engine {
                     && self.table.lookup(slice) != Some(edge.syl)
                     && self.table.variants(slice).contains(&edge.syl);
                 let next_repair = repair + if fuzzy { 0.0 } else { edge.cost };
+                // 搜索阶段也拒绝这些路径，在枚举阶段就剪掉，防止连按字母
+                // 产生指数级无效路径并堵住共享引擎。
+                if next_repair > MAX_REPAIR {
+                    continue;
+                }
                 let ids = self.lexicon.by_syls(&next_syls);
                 if !ids.is_empty() {
                     out.push(Span {
@@ -1904,6 +1916,29 @@ fn srf_learning_step() -> f32 {
 mod tests {
     use super::*;
     use srf_config::Engine as EngineConfig;
+
+    #[test]
+    fn held_letter_queries_leave_engine_responsive() {
+        let config = EngineConfig::default();
+        let table =
+            SyllableTable::with_correction(&config.fuzzy_pairs(), &config.correction_pairs());
+        let mut lex = Lexicon::new();
+        lex.insert("你", &["ni"], 100.0, &table);
+        lex.insert("好", &["hao"], 100.0, &table);
+        lex.insert("你好", &["ni", "hao"], 100.0, &table);
+        let engine = Engine::new(table, lex, Bigram::new(), Learning::new(), config);
+        for n in 1..=MAX_INPUT {
+            let input = format!("c{}", "s".repeat(n - 1));
+            let started = std::time::Instant::now();
+            let _ = engine.candidates(&input, 27);
+            assert!(
+                started.elapsed() < std::time::Duration::from_millis(500),
+                "held letter length {n}: {:?}",
+                started.elapsed()
+            );
+        }
+        assert!(!engine.candidates("nihao", 9).is_empty());
+    }
 
     #[test]
     fn fuzzy_match_is_temporarily_penalized_but_keeps_learning_boost() {

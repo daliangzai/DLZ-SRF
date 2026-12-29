@@ -11,7 +11,8 @@ use srf_engine::syllable::SyllableTable;
 #[ignore]
 fn half_typed_with_real_dict() {
     let dict = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/lexicon.txt");
-    let table = SyllableTable::new(&[]);
+    let config = EngineConfig::default();
+    let table = SyllableTable::with_correction(&config.fuzzy_pairs(), &config.correction_pairs());
     let mut lex = Lexicon::new();
     let started = std::time::Instant::now();
     let (added, _) = lex.load_file(&dict, &table).expect("读词库");
@@ -24,6 +25,8 @@ fn half_typed_with_real_dict() {
         EngineConfig::default(),
     );
     let cases = [
+        ("cssssssss", "长按复现"),
+        ("cssssssssssssssssssssssss", "长按复现长串"),
         ("ni", "全拼单音节"),
         ("nihao", "全拼整词"),
         ("zhongguo", "全拼三字"),
