@@ -1660,6 +1660,42 @@ unsafe fn clipboard_text() -> Option<String> {
 
 fn run_action(st: &mut WindowState, action: Action) {
     match action {
+        Action::ResetCandidateColor => st.settings.appearance.candidate_color = None,
+        Action::EditCandidateColor => {
+            let a = &st.settings.appearance;
+            let color = a
+                .candidate_color
+                .or(a.theme(st.dark).foreground)
+                .unwrap_or(srf_config::Color::rgb(128, 128, 128));
+            open_draft(st, spec::Draft::Color(color.to_string()));
+        }
+        Action::PickCandidateColor => {
+            use windows::Win32::UI::Controls::Dialogs::{
+                CC_FULLOPEN, CC_RGBINIT, CHOOSECOLORW, ChooseColorW,
+            };
+            let a = &st.settings.appearance;
+            let color = a
+                .candidate_color
+                .or(a.theme(st.dark).foreground)
+                .unwrap_or(srf_config::Color::rgb(128, 128, 128));
+            let mut custom = [windows::Win32::Foundation::COLORREF(0); 16];
+            let mut dialog = CHOOSECOLORW {
+                lStructSize: std::mem::size_of::<CHOOSECOLORW>() as u32,
+                hwndOwner: st.hwnd,
+                rgbResult: crate::candidate_window::colorref(color),
+                lpCustColors: custom.as_mut_ptr(),
+                Flags: CC_FULLOPEN | CC_RGBINIT,
+                ..Default::default()
+            };
+            if unsafe { ChooseColorW(&mut dialog) }.as_bool() {
+                let c = dialog.rgbResult.0;
+                st.settings.appearance.candidate_color = Some(srf_config::Color::rgb(
+                    c as u8,
+                    (c >> 8) as u8,
+                    (c >> 16) as u8,
+                ));
+            }
+        }
         Action::OpenDictDir => open_path(&st.runtime.dict_dir),
         Action::OpenUserDir => open_path(&st.runtime.user_dir),
         Action::OpenConfig => open_path(&st.path),
@@ -1837,6 +1873,17 @@ fn save_draft(st: &mut WindowState) {
     };
     let user_dir = st.runtime.user_dir.clone();
     let result: std::result::Result<String, String> = match draft {
+        spec::Draft::Color(raw) => {
+            match raw.parse::<srf_config::Color>() {
+                Ok(c) => {
+                    st.settings.appearance.candidate_color = Some(c);
+                    st.draft = None;
+                    st.toast(format!("候选颜色已设为 {c}"));
+                }
+                Err(err) => st.toast(err),
+            }
+            return;
+        }
         spec::Draft::Plugin(p) => {
             let triggers = p.split_triggers();
             let template = p.template.trim().to_string();

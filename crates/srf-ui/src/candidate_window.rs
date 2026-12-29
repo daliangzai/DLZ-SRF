@@ -8,7 +8,7 @@
 //! 引入跨进程消息。UI 进程化时把回调换成 PostMessage 即可。
 //!
 //! 打字时每按一个键都要重排一次，所以这里所有能缓存的东西都缓存了：字体跟着
-//! (字号, 字体名) 建一次，圆角区域只在尺寸变化时重建，位置没变就不调
+//! (字号, 字体名) 建一次，绘制缓冲按尺寸复用，位置没变就不调
 //! `SetWindowPos`。一个键省下的几十微秒，落在手感上就是「跟不跟手」。
 
 use srf_config::BackdropMode;
@@ -18,11 +18,11 @@ use std::sync::{Mutex, OnceLock};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BeginPaint, CreateCompatibleDC, CreateDIBSection,
-    CreatePen, CreateRoundRectRgn, CreateSolidBrush, DIB_RGB_COLORS, DeleteDC, DeleteObject,
-    DrawTextW, EndPaint, FillRect, GetDC, GetMonitorInfoW, GetStockObject, GetTextExtentPoint32W,
-    HDC, HFONT, HGDIOBJ, InvalidateRect, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
-    NULL_BRUSH, PAINTSTRUCT, PS_SOLID, ReleaseDC, RoundRect, SelectObject, SetBkMode, SetTextColor,
-    SetWindowRgn, TRANSPARENT,
+    CreatePen, CreateSolidBrush, DIB_RGB_COLORS, DeleteDC, DeleteObject, DrawTextW, EndPaint,
+    FillRect, GetDC, GetMonitorInfoW, GetStockObject, GetTextExtentPoint32W, HDC, HFONT, HGDIOBJ,
+    InvalidateRect, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint, NULL_BRUSH,
+    PAINTSTRUCT, PS_SOLID, ReleaseDC, RoundRect, SelectObject, SetBkMode, SetTextColor,
+    TRANSPARENT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CS_HREDRAW, CS_VREDRAW, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
@@ -32,8 +32,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     RegisterClassW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
     SetWindowLongPtrW, SetWindowPos, ShowWindow, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu,
     WM_DPICHANGED, WM_ERASEBKGND, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCHITTEST,
-    WM_NULL, WM_PAINT, WM_PRINTCLIENT, WM_RBUTTONUP, WM_TIMER, WNDCLASSW, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    WM_NULL, WM_PAINT, WM_PRINTCLIENT, WM_RBUTTONUP, WM_TIMER, WNDCLASSW, WS_EX_LAYERED,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows::core::{PCWSTR, Result, w};
 
@@ -150,8 +150,6 @@ struct WindowState {
 
     /// 窗口此刻是否可见，避免每次都 ShowWindow
     visible: bool,
-    /// 圆角区域是按什么尺寸建的，尺寸没变就不重建
-    rgn_size: (i32, i32),
     /// 窗口当前矩形，位置没变就不调 SetWindowPos
     pos: RECT,
     /// 模糊层。位置/尺寸变了才重抓，其余帧直接复用。
@@ -220,7 +218,6 @@ impl CandidateWindow {
                 separator: true,
 
                 visible: false,
-                rgn_size: (0, 0),
                 pos: RECT::default(),
                 backdrop: Default::default(),
                 paint_buffer: Default::default(),
@@ -241,7 +238,7 @@ impl CandidateWindow {
             // 线程落在两个坐标空间里，SetWindowPos 会被系统再缩放一次，候选窗
             // 跑到离光标 1.75 倍远的地方去。
             let hwnd = CreateWindowExW(
-                WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
+                WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_LAYERED,
                 class,
                 w!(""),
                 WS_POPUP,
@@ -320,14 +317,26 @@ impl CandidateWindow {
             FillRect(dc, &rect, black);
             let _ = DeleteObject(HGDIOBJ(black.0));
 
-            paint_to(self.hwnd, dc);
+            paint_content(self.hwnd, dc, false);
+            let _ = windows::Win32::Graphics::Gdi::GdiFlush();
+            crate::backdrop::round_pixels(
+                std::slice::from_raw_parts_mut(bits as *mut u32, (width * height) as usize),
+                width,
+                height,
+                st.corner,
+                st.border.then(|| mix(st.fg, st.bg, 0.78)),
+            );
 
             let len = (width * height) as usize * 4;
             let pixels = std::slice::from_raw_parts_mut(bits as *mut u8, len);
-            // GDI 不维护 alpha 通道，画出来的像素 alpha 全是 0。直接当 PNG 看
-            // 会变成「透明」，看图工具都显示成白底。导出时补成不透明。
+            // 分层窗口使用预乘 alpha；导出转回普通 BGRA，便于 PNG 工具直接读取。
             for px in pixels.chunks_exact_mut(4) {
-                px[3] = 0xFF;
+                let alpha = px[3] as u32;
+                if alpha > 0 {
+                    for channel in &mut px[..3] {
+                        *channel = ((*channel as u32 * 255 + alpha / 2) / alpha).min(255) as u8;
+                    }
+                }
             }
             let mut ok = std::fs::write(path, &*pixels).is_ok();
             if ok {
@@ -393,6 +402,9 @@ impl CandidateWindow {
                 st.bg,
             );
             st.accent = crate::palette::accent(theme.accent, st.bg);
+            if let Some(color) = appearance.candidate_color {
+                st.fg = mix(st.bg, color, color.a);
+            }
             st.hint_color = crate::palette::hint(st.fg, st.bg, 0.35);
             st.border = appearance.border;
             st.separator = appearance.separator;
@@ -828,29 +840,6 @@ unsafe fn layout(hwnd: HWND) {
             st.width = (content_w + hint_w + pad * 2).max(st.font_size * 6);
             st.height = last_bottom + pad * 2;
         }
-        // 圆角形状在排版这里就定下来，不能等第一次绘制。
-        //
-        // `SetWindowRgn` 会把窗口重算成新形状并作废整窗；如果放在 `paint_to` 里，
-        // 第一次呼出时「正在画的那一帧」用的是旧裁剪区，画出来的东西会被新区域
-        // 截掉一块——表现就是首次呼出排版错位、再按一个键又正常。
-        apply_region(hwnd, st);
-    }
-}
-
-/// 按当前尺寸重建圆角形状。尺寸没变就不重建（`SetWindowRgn` 会让整窗重算形状）。
-unsafe fn apply_region(hwnd: HWND, st: &mut WindowState) {
-    unsafe {
-        if st.rgn_size == (st.width, st.height) {
-            return;
-        }
-        let r = st.corner.max(1);
-        let rgn = CreateRoundRectRgn(0, 0, st.width + 1, st.height + 1, r * 2, r * 2);
-        if !rgn.is_invalid() {
-            // `bRedraw = false`：这时还没显示，让下一帧按新形状整窗重画即可，
-            // 立刻重画只会多出一帧空窗。
-            SetWindowRgn(hwnd, Some(rgn), false);
-            st.rgn_size = (st.width, st.height);
-        }
     }
 }
 
@@ -946,7 +935,14 @@ unsafe fn paint(hwnd: HWND) {
             let st = &mut *state_of(hwnd);
             (st.width, st.height, std::mem::take(&mut st.paint_buffer))
         };
-        buffer.paint(hdc, width, height, |dc| paint_to(hwnd, dc));
+        let st = &*state_of(hwnd);
+        let corner = st.corner;
+        let border = st.border.then(|| mix(st.fg, st.bg, 0.78));
+        if !buffer.paint_layered(hwnd, width, height, corner, border, |dc| {
+            paint_content(hwnd, dc, false)
+        }) {
+            buffer.paint(hdc, width, height, |dc| paint_to(hwnd, dc));
+        }
         (*state_of(hwnd)).paint_buffer = buffer;
         let _ = EndPaint(hwnd, &ps);
     }
@@ -1085,15 +1081,14 @@ unsafe fn show_about(hwnd: HWND) {
     }
 }
 
-/// 把候选窗画到给定 DC 上。`WM_PAINT` 与 `WM_PRINTCLIENT` 共用这一份，
-/// 屏幕上看到的和离屏导出的就是同一张图。
+/// 给 WM_PRINTCLIENT 与资源不足时的普通 GDI 路径提供不透明画面。
 unsafe fn paint_to(hwnd: HWND, hdc: HDC) {
+    unsafe { paint_content(hwnd, hdc, true) }
+}
+
+unsafe fn paint_content(hwnd: HWND, hdc: HDC, gdi_border: bool) {
     unsafe {
         let st = &mut *state_of(hwnd);
-
-        // 圆角形状由 `layout()` 里的 `apply_region` 负责。这里补一次只是为了
-        // 离屏导出（`dump_render`）在没有排版的情况下也能拿到成品的形状。
-        apply_region(hwnd, st);
 
         let rect = RECT {
             left: 0,
@@ -1109,12 +1104,11 @@ unsafe fn paint_to(hwnd: HWND, hdc: HDC) {
         }
 
         // 外边框：模糊层在浅色桌面上边界会糊掉，描一圈细线界定窗口范围。
-        // 圆角窗口已经用 `SetWindowRgn` 裁过了，这里画的是同一个半径的框。
-        if st.border {
+        // 屏幕路径在 PaintBuffer 中合成平滑边框；普通 DC 路径使用 GDI 描边。
+        if st.border && gdi_border {
             let pen = CreatePen(PS_SOLID, 1, colorref(mix(st.fg, st.bg, 0.78)));
             let old_pen = SelectObject(hdc, HGDIOBJ(pen.0));
             let old_brush = SelectObject(hdc, GetStockObject(NULL_BRUSH));
-            // 圆角窗口已经用 `SetWindowRgn` 裁过了，这里画的是同一个半径的框。
             // 收进 1 像素：GDI 的线以坐标为中心，画到 `width` 上会被裁掉一半。
             let _ = RoundRect(
                 hdc,
@@ -1157,11 +1151,8 @@ unsafe fn paint_to(hwnd: HWND, hdc: HDC) {
 
         for (i, item) in st.items.iter().enumerate() {
             let Some(rc) = st.rects.get(i) else { continue };
-            // 高亮那个是空格会上的，给它强调色
-            SetTextColor(
-                hdc,
-                colorref(if i == st.highlight { st.accent } else { st.fg }),
-            );
+            // 保留方向键选词与空格上屏行为，所有候选统一着色。
+            SetTextColor(hdc, colorref(st.fg));
             let label = format!("{}.{}", i + 1, item);
             let mut wide: Vec<u16> = label.encode_utf16().collect();
             let mut r = *rc;
@@ -1289,6 +1280,28 @@ fn read_system_dark() -> bool {
 mod tests {
     use super::*;
     use windows::Win32::UI::WindowsAndMessaging::{GetMenuItemCount, GetMenuItemID};
+
+    #[test]
+    fn layered_candidate_presents_with_custom_color() {
+        let mut win = CandidateWindow::new().unwrap();
+        let mut appearance = Appearance::default();
+        appearance.enable_blur = false;
+        appearance.candidate_color = Some(Color::rgb(255, 128, 0));
+        win.update(&["中国".into(), "中文".into()], "1/2", 1, true, &appearance);
+        unsafe {
+            let st = &*win.state;
+            assert_eq!(st.fg, Color::rgb(255, 128, 0));
+            let mut buffer = crate::backdrop::PaintBuffer::default();
+            assert!(buffer.paint_layered(
+                win.hwnd,
+                st.width,
+                st.height,
+                st.corner,
+                Some(mix(st.fg, st.bg, 0.78)),
+                |dc| paint_content(win.hwnd, dc, false)
+            ));
+        }
+    }
 
     /// 把菜单读成「命令 ID 序列」，分隔符记作 -1。
     unsafe fn ids(menu: HMENU) -> Vec<i32> {

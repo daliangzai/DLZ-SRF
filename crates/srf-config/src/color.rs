@@ -121,10 +121,68 @@ impl FromStr for Color {
         {
             return parse_rgba(inner);
         }
+        if let Some(inner) = lower
+            .strip_prefix("hsl(")
+            .or_else(|| lower.strip_prefix("hsla("))
+            .and_then(|r| r.strip_suffix(')'))
+        {
+            return parse_hsl(inner);
+        }
         Err(format!(
-            "无法识别的颜色 `{s}`，支持 `#RRGGBB` / `#RRGGBBAA` / `rgba(r,g,b,a)`"
+            "无法识别的颜色 `{s}`，支持 HEX、rgb(r,g,b)、rgba(r,g,b,a)、hsl(h,s%,l%)"
         ))
     }
+}
+
+fn parse_hsl(inner: &str) -> Result<Color, String> {
+    let parts: Vec<_> = inner
+        .split([',', '/', ' '])
+        .filter(|s| !s.is_empty())
+        .collect();
+    if !(3..=4).contains(&parts.len()) {
+        return Err("hsl() 需要色相、饱和度、亮度，可选 alpha".into());
+    }
+    let number = |s: &str| -> Result<f32, String> {
+        s.parse::<f32>()
+            .ok()
+            .filter(|v| v.is_finite())
+            .ok_or_else(|| format!("颜色分量 `{s}` 应为有限数字"))
+    };
+    let percent = |s: &str| -> Result<f32, String> {
+        let v = number(s.strip_suffix('%').ok_or("饱和度和亮度需要 %")?)?;
+        if !(0.0..=100.0).contains(&v) {
+            return Err("百分比超出 0–100%".into());
+        }
+        Ok(v / 100.0)
+    };
+    let h = number(parts[0].trim_end_matches("deg"))?.rem_euclid(360.0) / 60.0;
+    let s = percent(parts[1])?;
+    let l = percent(parts[2])?;
+    let a = if parts.len() == 4 {
+        let v = if parts[3].ends_with('%') {
+            percent(parts[3])?
+        } else {
+            number(parts[3])?
+        };
+        if !(0.0..=1.0).contains(&v) {
+            return Err("alpha 超出 0–1".into());
+        }
+        v
+    } else {
+        1.0
+    };
+    let c = (1.0 - (2.0 * l - 1.0).abs()) * s;
+    let x = c * (1.0 - (h % 2.0 - 1.0).abs());
+    let (r, g, b) = match h as u8 {
+        0 => (c, x, 0.0),
+        1 => (x, c, 0.0),
+        2 => (0.0, c, x),
+        3 => (0.0, x, c),
+        4 => (x, 0.0, c),
+        _ => (c, 0.0, x),
+    };
+    let ch = |v: f32| ((v + l - c * 0.5) * 255.0).round() as u8;
+    Ok(Color::rgba(ch(r), ch(g), ch(b), a))
 }
 
 fn parse_hex(hex: &str) -> Result<Color, String> {
@@ -541,6 +599,31 @@ mod tests {
         assert_eq!((c.r, c.g, c.b), (28, 28, 30));
         assert!((c.a - 0.85).abs() < 1e-6);
         assert_eq!("rgb(1,2,3)".parse::<Color>().unwrap(), Color::rgb(1, 2, 3));
+    }
+
+    #[test]
+    fn hsl_colors_and_validation() {
+        for (raw, expected) in [
+            ("hsl(0, 100%, 50%)", Color::rgb(255, 0, 0)),
+            ("HSL(120, 100%, 50%)", Color::rgb(0, 255, 0)),
+            ("hsl(-120deg 100% 50%)", Color::rgb(0, 0, 255)),
+            ("hsl(720, 0%, 50%)", Color::rgb(128, 128, 128)),
+        ] {
+            assert_eq!(raw.parse::<Color>().unwrap(), expected, "{raw}");
+        }
+        assert_eq!(
+            "hsla(30,100%,50%,0.5)".parse::<Color>().unwrap(),
+            Color::rgba(255, 128, 0, 0.5)
+        );
+        for raw in [
+            "hsl(NaN,50%,50%)",
+            "hsl(0,101%,50%)",
+            "hsl(0,50,50%)",
+            "hsl(0,0%,0%,2)",
+            "hsl(0,0%)",
+        ] {
+            assert!(raw.parse::<Color>().is_err(), "{raw}");
+        }
     }
 
     #[test]

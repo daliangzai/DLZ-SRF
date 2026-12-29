@@ -266,7 +266,10 @@ fn apply_theme(hwnd: HWND, st: &mut PanelState, appearance: &Appearance) {
         st.bg,
     );
     st.dim = crate::palette::hint(st.fg, st.bg, 0.35);
-    // 面板上的拼音、高亮候选和光标都用主题色，和候选窗一样按底色校正对比度
+    // 拼音和光标保留主题色；候选区统一使用候选文字颜色。
+    if let Some(color) = appearance.candidate_color {
+        st.fg = crate::palette::mix(st.bg, color, color.a);
+    }
     st.accent = crate::palette::accent(theme.accent, st.bg);
 
     let dpi_scale = crate::dpi::scale(hwnd);
@@ -753,7 +756,6 @@ unsafe fn paint(hwnd: HWND) {
         // 候选区：位置在 `layout` 里算好，这里只管按格画。高亮那个用强调色，
         // 序号跟着一起变色
         let row_y = st.text_top + st.row_gap;
-        let highlight = st.session.highlight();
         for (i, c) in st.session.page_candidates().iter().enumerate() {
             let Some(&(x, row, w)) = st.cells.get(i) else {
                 continue;
@@ -766,10 +768,7 @@ unsafe fn paint(hwnd: HWND) {
                 right: x + w,
                 bottom: top + st.row_gap,
             };
-            SetTextColor(
-                hdc,
-                colorref(if i == highlight { st.accent } else { st.fg }),
-            );
+            SetTextColor(hdc, colorref(st.fg));
             DrawTextW(
                 hdc,
                 &mut wide,

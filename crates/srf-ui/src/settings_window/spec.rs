@@ -82,10 +82,11 @@ pub enum Id {
     EnableDatePlugin,
     EnablePhrases,
     EnableEnDict,
+    CandidateColor,
 }
 
 impl Id {
-    pub const ALL: [Id; 67] = [
+    pub const ALL: [Id; 68] = [
         Id::PageSize,
         Id::IdleExit,
         Id::MixedEn,
@@ -153,6 +154,7 @@ impl Id {
         Id::EnableDatePlugin,
         Id::EnablePhrases,
         Id::EnableEnDict,
+        Id::CandidateColor,
     ];
 }
 
@@ -189,6 +191,7 @@ pub enum DraftField {
     PhraseText,
     PhraseCode,
     PhraseWeight,
+    Color,
 }
 
 impl DraftField {
@@ -202,6 +205,7 @@ impl DraftField {
             DraftField::PhraseText => 120,
             DraftField::PhraseCode => 80,
             DraftField::PhraseWeight => 12,
+            DraftField::Color => 120,
         }
     }
 
@@ -312,6 +316,7 @@ impl PhraseDraft {
 /// 设置窗里的草稿编辑器内容。
 #[derive(Clone, Debug)]
 pub enum Draft {
+    Color(String),
     Plugin(PluginDraft),
     Phrase(PhraseDraft),
 }
@@ -319,6 +324,7 @@ pub enum Draft {
 impl Draft {
     pub fn value(&self, field: DraftField) -> String {
         match (self, field) {
+            (Draft::Color(c), DraftField::Color) => c.clone(),
             (Draft::Plugin(p), DraftField::PluginName) => p.name.clone(),
             (Draft::Plugin(p), DraftField::PluginTriggers) => p.triggers.clone(),
             (Draft::Plugin(p), DraftField::PluginTemplate) => p.template.clone(),
@@ -332,6 +338,7 @@ impl Draft {
 
     pub fn set_value(&mut self, field: DraftField, value: String) {
         match (self, field) {
+            (Draft::Color(c), DraftField::Color) => *c = value,
             (Draft::Plugin(p), DraftField::PluginName) => p.name = value,
             (Draft::Plugin(p), DraftField::PluginTriggers) => p.triggers = value,
             (Draft::Plugin(p), DraftField::PluginTemplate) => p.template = value,
@@ -444,6 +451,9 @@ pub enum Kind {
 /// 会立刻执行、不经过「保存」的动作。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Action {
+    PickCandidateColor,
+    EditCandidateColor,
+    ResetCandidateColor,
     OpenDictDir,
     OpenUserDir,
     OpenConfig,
@@ -771,6 +781,12 @@ pub fn get(s: &Settings, id: Id) -> Value {
         Id::FollowTheme => Bool(s.appearance.follow_system_theme),
         Id::ManualTheme => Index(usize::from(s.appearance.fixed_dark.unwrap_or(true))),
         Id::Accent => Index(accent_index(s.appearance.light.accent)),
+        Id::CandidateColor => Text(
+            s.appearance
+                .candidate_color
+                .map(|c| c.to_string())
+                .unwrap_or_default(),
+        ),
         Id::Backdrop => Index(
             if !s.appearance.enable_blur || s.appearance.mode == BackdropMode::Solid {
                 2
@@ -879,6 +895,13 @@ pub fn set(s: &mut Settings, id: Id, value: Value) {
         (Id::Grammar, Bool(v)) => s.engine.grammar_weight = if v { 1.0 } else { 0.0 },
         (Id::FollowTheme, Bool(v)) => s.appearance.follow_system_theme = v,
         (Id::ManualTheme, Index(v)) => s.appearance.fixed_dark = Some(v == 1),
+        (Id::CandidateColor, Text(v)) => {
+            if v.trim().is_empty() {
+                s.appearance.candidate_color = Option::None;
+            } else if let Ok(c) = v.parse() {
+                s.appearance.candidate_color = Some(c);
+            }
+        }
         (Id::Accent, Index(v)) => {
             let c = swatch_color(v);
             let rgb = srf_config::Color::rgb(c.0, c.1, c.2);
@@ -1220,7 +1243,7 @@ pub fn panes_with_draft(s: &Settings, rt: &Runtime, draft: Option<&Draft>) -> Ve
             },
         ],
     };
-    let appearance = Pane {
+    let mut appearance = Pane {
         title: "候选窗外观".into(),
         desc: "调整即时生效，下方预览会跟着变。".into(),
         groups: vec![
@@ -1260,8 +1283,20 @@ pub fn panes_with_draft(s: &Settings, rt: &Runtime, draft: Option<&Draft>) -> Ve
                     row(
                         Id::Accent,
                         "主题色",
-                        "用于候选高亮与拼音串着色",
+                        "用于拼音串及设置界面的强调色",
                         Kind::Swatches,
+                        s,
+                        true,
+                    ),
+                    row(
+                        Id::CandidateColor,
+                        "全体候选颜色",
+                        &format!("当前：{} · 统一候选文字与编号", s.appearance.candidate_color.map(|c| c.to_string()).unwrap_or_else(|| "跟随主题".into())),
+                        Kind::Buttons { buttons: vec![
+                            ("调色盘…", Action::PickCandidateColor),
+                            ("HEX / RGB / HSL…", Action::EditCandidateColor),
+                            ("跟随主题", Action::ResetCandidateColor),
+                        ] },
                         s,
                         true,
                     ),
@@ -1472,6 +1507,9 @@ pub fn panes_with_draft(s: &Settings, rt: &Runtime, draft: Option<&Draft>) -> Ve
             },
         ],
     };
+    if matches!(draft, Some(Draft::Color(_))) {
+        appearance.groups.insert(2, candidate_color_group(draft));
+    }
     let dict = Pane {
             title: "词库".into(),
             desc: "本地词典、扩展词库与存储位置。".into(),
@@ -1958,6 +1996,34 @@ fn note_row(text: &str) -> Row {
         enabled: true,
         value: Value::None,
         gate_value: Value::None,
+    }
+}
+
+fn candidate_color_group(draft: Option<&Draft>) -> Group {
+    let rows = if let Some(d @ Draft::Color(_)) = draft {
+        vec![
+            draft_text_row(
+                DraftField::Color,
+                "候选文字颜色",
+                "支持 #RRGGBB、rgb(255, 128, 0)、hsl(30, 100%, 50%)；应用后实时预览",
+                "#ECECF1",
+                d,
+            ),
+            button_row(
+                "应用颜色",
+                "输入不合法时保留原颜色并提示原因",
+                "应用",
+                Action::SaveDraft,
+            ),
+            button_row("取消编辑", "保留当前候选颜色", "取消", Action::CancelDraft),
+        ]
+    } else {
+        Vec::new()
+    };
+    Group {
+        title: "自定义候选颜色".into(),
+        note: String::new(),
+        rows,
     }
 }
 
@@ -2774,6 +2840,30 @@ mod tests {
             set(&mut s, Id::Accent, Value::Index(i));
             assert_eq!(get(&s, Id::Accent), Value::Index(i));
         }
+    }
+
+    #[test]
+    fn candidate_color_supports_formats_reset_and_dirty_tracking() {
+        let saved = Settings::default();
+        let mut s = saved.clone();
+        for raw in ["#FF8000", "rgb(255,128,0)", "hsl(30,100%,50%)"] {
+            set(&mut s, Id::CandidateColor, Value::Text(raw.into()));
+            assert_eq!(
+                s.appearance.candidate_color,
+                Some(srf_config::Color::rgb(255, 128, 0))
+            );
+            assert_eq!(dirty_count(&s, &saved), 1);
+        }
+        set(&mut s, Id::CandidateColor, Value::Text("bad color".into()));
+        assert_eq!(get(&s, Id::CandidateColor), Value::Text("#FF8000".into()));
+        let raw = toml::to_string(&s).unwrap();
+        let restored: Settings = toml::from_str(&raw).unwrap();
+        assert_eq!(
+            restored.appearance.candidate_color,
+            s.appearance.candidate_color
+        );
+        set(&mut s, Id::CandidateColor, Value::Text(String::new()));
+        assert_eq!(dirty_count(&s, &saved), 0);
     }
 
     #[test]

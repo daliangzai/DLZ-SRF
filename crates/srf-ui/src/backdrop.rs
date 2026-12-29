@@ -350,6 +350,57 @@ pub(crate) struct PaintBuffer {
 }
 
 impl PaintBuffer {
+    /// 原尺寸绘制文字，再给轮廓覆盖率和边框做逐像素合成，避免低 DPI 圆角硬裁切。
+    pub(crate) fn paint_layered(
+        &mut self,
+        hwnd: HWND,
+        width: i32,
+        height: i32,
+        radius: i32,
+        border: Option<Color>,
+        draw: impl FnOnce(HDC),
+    ) -> bool {
+        use windows::Win32::Foundation::{POINT, SIZE};
+        use windows::Win32::Graphics::Gdi::{AC_SRC_ALPHA, AC_SRC_OVER, BLENDFUNCTION};
+        use windows::Win32::UI::WindowsAndMessaging::{ULW_ALPHA, UpdateLayeredWindow};
+        if !self
+            .surface
+            .as_ref()
+            .is_some_and(|s| s.width == width && s.height == height)
+        {
+            self.surface = Surface::new(width, height);
+        }
+        let Some(surface) = self.surface.as_ref() else {
+            return false;
+        };
+        draw(surface.dc);
+        unsafe {
+            let _ = GdiFlush();
+            let pixels = std::slice::from_raw_parts_mut(surface.pixels as *mut u32, surface.len());
+            round_pixels(pixels, width, height, radius, border);
+            UpdateLayeredWindow(
+                hwnd,
+                None,
+                None,
+                Some(&SIZE {
+                    cx: width,
+                    cy: height,
+                }),
+                Some(surface.dc),
+                Some(&POINT::default()),
+                windows::Win32::Foundation::COLORREF(0),
+                Some(&BLENDFUNCTION {
+                    BlendOp: AC_SRC_OVER as u8,
+                    BlendFlags: 0,
+                    SourceConstantAlpha: 255,
+                    AlphaFormat: AC_SRC_ALPHA as u8,
+                }),
+                ULW_ALPHA,
+            )
+            .is_ok()
+        }
+    }
+
     pub(crate) fn paint(&mut self, target: HDC, width: i32, height: i32, draw: impl FnOnce(HDC)) {
         if width <= 0 || height <= 0 {
             return;
@@ -372,6 +423,96 @@ impl PaintBuffer {
             // 交付完整帧，也让下一次复用缓冲前本线程的 GDI 操作全部结束。
             let _ = GdiFlush();
         }
+    }
+}
+
+/// 像素中心到圆角矩形的有符号距离；半径 0 保留完整矩形。
+fn rounded_distance(x: f32, y: f32, width: f32, height: f32, radius: f32) -> f32 {
+    let r = radius.clamp(0.0, width.min(height) * 0.5);
+    let qx = (x - width * 0.5).abs() - (width * 0.5 - r);
+    let qy = (y - height * 0.5).abs() - (height * 0.5 - r);
+    qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - r
+}
+
+pub(crate) fn round_pixels(
+    pixels: &mut [u32],
+    width: i32,
+    height: i32,
+    radius: i32,
+    border: Option<Color>,
+) {
+    for y in 0..height {
+        for x in 0..width {
+            let p = &mut pixels[(y * width + x) as usize];
+            let r = radius.max(0).min(width.min(height) / 2);
+            // 只有圆角和一像素边框需要距离计算，文字区域直接保留原像素。
+            if x > 0
+                && y > 0
+                && x < width - 1
+                && y < height - 1
+                && ((x >= r && x < width - r) || (y >= r && y < height - r))
+            {
+                *p |= 0xFF000000;
+                continue;
+            }
+            let d = rounded_distance(
+                x as f32 + 0.5,
+                y as f32 + 0.5,
+                width as f32,
+                height as f32,
+                radius as f32,
+            );
+            let coverage = (0.5 - d).clamp(0.0, 1.0);
+            let stroke = if border.is_some() {
+                (d + 1.5).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let c = border.unwrap_or(Color::rgb(0, 0, 0));
+            let channel = |shift: u32, ink: u8| {
+                let raw = ((*p >> shift) & 255_u32) as f32;
+                ((raw + (ink as f32 - raw) * stroke) * coverage).round() as u32
+            };
+            *p = ((coverage * 255.0).round() as u32) << 24
+                | channel(16, c.r) << 16
+                | channel(8, c.g) << 8
+                | channel(0, c.b);
+        }
+    }
+}
+
+#[cfg(test)]
+mod rounded_tests {
+    use super::*;
+
+    #[test]
+    fn rounded_alpha_is_symmetric_premultiplied_and_preserves_text_interior() {
+        let (w, h) = (100, 40);
+        let mut pixels = vec![0x00F08040; (w * h) as usize];
+        round_pixels(&mut pixels, w, h, 10, Some(Color::rgb(100, 110, 120)));
+        assert_eq!(pixels[0], 0);
+        assert_eq!(pixels[(20 * w + 50) as usize], 0xFFF08040);
+        assert!(pixels.iter().any(|p| (1..255).contains(&(p >> 24))));
+        for y in 0..h {
+            for x in 0..w {
+                let p = pixels[(y * w + x) as usize];
+                assert_eq!(p, pixels[(y * w + w - 1 - x) as usize]);
+                assert_eq!(p, pixels[((h - 1 - y) * w + x) as usize]);
+                let alpha = p >> 24;
+                assert!(
+                    (p & 255) <= alpha && ((p >> 8) & 255) <= alpha && ((p >> 16) & 255) <= alpha
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn zero_radius_and_oversized_radius_are_supported() {
+        let mut pixels = vec![0x00123456; 16];
+        round_pixels(&mut pixels, 4, 4, 0, None);
+        assert!(pixels.iter().all(|p| *p == 0xFF123456));
+        round_pixels(&mut pixels, 4, 4, 100, None);
+        assert!(pixels.iter().any(|p| p >> 24 < 255));
     }
 }
 

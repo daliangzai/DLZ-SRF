@@ -173,6 +173,8 @@ pub struct Appearance {
     /// 高级效果：候选窗显示期间动态重算背景的档位，默认关（静态计算）。
     pub advanced_effect: AdvancedEffect,
     pub corner_radius: f32,
+    /// 所有候选统一使用的文字颜色；未指定时跟随主题前景色。
+    pub candidate_color: Option<Color>,
     /// 候选框里候选文字的字体。空串表示**跟随全局字体**，这是默认状态——
     /// 改了全局字体，候选框跟着一起变，用户不必两处各设一遍。
     pub font_family: String,
@@ -226,6 +228,7 @@ impl Default for Appearance {
             enable_refraction: false,
             advanced_effect: AdvancedEffect::Off,
             corner_radius: 10.0,
+            candidate_color: None,
             font_family: String::new(),
             ui_family: default_ui_family(),
             font_size: 18.0,

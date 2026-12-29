@@ -3557,16 +3557,16 @@ unsafe fn draw_preview(pt: &Painter, st: &WindowState, row: &RowBox) {
             srf_config::Color::rgb(27, 27, 27)
         });
         let bg = a.background(dark);
-        let accent = theme.accent;
         let solid_bg =
             crate::candidate_window::blend_over(bg, if theme.is_dark() { 18 } else { 246 });
         let bg_c = Rgb(solid_bg.r, solid_bg.g, solid_bg.b);
         // 与真实候选窗同一套可读性校正：自定义底色或非默认主题色下文字同样清晰
-        let fg = crate::palette::foreground(fg, solid_bg);
-        let accent = crate::palette::accent(accent, solid_bg);
+        let fg = a
+            .candidate_color
+            .map(|c| crate::palette::mix(solid_bg, c, c.a))
+            .unwrap_or_else(|| crate::palette::foreground(fg, solid_bg));
         let hint = crate::palette::hint(fg, solid_bg, 0.35);
         let fg_c = Rgb(fg.r, fg.g, fg.b);
-        let accent_c = Rgb(accent.r, accent.g, accent.b);
         let hint_c = Rgb(hint.r, hint.g, hint.b);
 
         let size = (a.font_size.clamp(10.0, 48.0) * st.scale).round() as i32;
@@ -3636,13 +3636,7 @@ unsafe fn draw_preview(pt: &Painter, st: &WindowState, row: &RowBox) {
         let saved = pt.clip_card(&bar, radius.max(1));
         let mut x = bar.left + pad;
         for (i, word) in words.iter().take(visible).enumerate() {
-            pt.text(
-                &format!("{}.{}", i + 1, word),
-                x,
-                bar.top + pad,
-                font,
-                if i == 0 { accent_c } else { fg_c },
-            );
+            pt.text(&format!("{}.{}", i + 1, word), x, bar.top + pad, font, fg_c);
             x += slots[i];
         }
         pt.text(
