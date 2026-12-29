@@ -6,7 +6,7 @@
 
 use std::path::PathBuf;
 
-use srf_config::{BackdropMode, CloudProvider, Hotkey, Settings};
+use srf_config::{AdvancedEffect, BackdropMode, CloudProvider, Hotkey, Settings};
 
 use crate::settings_window::theme::{ACCENT_SWATCHES, Rgb};
 
@@ -31,6 +31,7 @@ pub enum Id {
     ManualTheme,
     Accent,
     Backdrop,
+    AdvancedEffect,
     Opacity,
     BlurRadius,
     GlassBlur,
@@ -84,7 +85,7 @@ pub enum Id {
 }
 
 impl Id {
-    pub const ALL: [Id; 66] = [
+    pub const ALL: [Id; 67] = [
         Id::PageSize,
         Id::IdleExit,
         Id::MixedEn,
@@ -101,6 +102,7 @@ impl Id {
         Id::ManualTheme,
         Id::Accent,
         Id::Backdrop,
+        Id::AdvancedEffect,
         Id::Opacity,
         Id::BlurRadius,
         Id::GlassBlur,
@@ -721,6 +723,22 @@ pub fn candidate_font_options(s: &Settings) -> Vec<String> {
 
 pub const LOG_LEVELS: [&str; 5] = ["error", "warn", "info", "debug", "trace"];
 
+/// 「高级效果」四挡的显示名，下标与配置枚举一一对应。
+pub const ADVANCED_EFFECT_LABELS: [&str; 4] = ["关", "低", "高", "极致"];
+/// 「极致」在 `ADVANCED_EFFECT_LABELS` 里的下标，选择它需要二次确认。
+pub const ADVANCED_EFFECT_ULTRA: usize = 3;
+/// 确认切换到「极致」时弹窗的说明文字。
+pub const ADVANCED_EFFECT_CONFIRM: &str = "极致模式会在候选窗显示期间每秒重算背景约 180 次，明显增加 CPU 占用与耗电，低配设备可能出现卡顿。\n\n确定选择「极致」吗？";
+
+fn advanced_effect_index(effect: AdvancedEffect) -> usize {
+    match effect {
+        AdvancedEffect::Off => 0,
+        AdvancedEffect::Low => 1,
+        AdvancedEffect::High => 2,
+        AdvancedEffect::Ultra => 3,
+    }
+}
+
 fn accent_index(c: srf_config::Color) -> usize {
     ACCENT_SWATCHES
         .iter()
@@ -764,6 +782,7 @@ pub fn get(s: &Settings, id: Id) -> Value {
                 0
             },
         ),
+        Id::AdvancedEffect => Index(advanced_effect_index(s.appearance.advanced_effect)),
         Id::Opacity => Int((s.appearance.opacity * 100.0).round() as i64),
         Id::BlurRadius => Int(s.appearance.blur_radius.round() as i64),
         Id::GlassBlur => Int(s.appearance.glass_blur_radius.round() as i64),
@@ -875,6 +894,14 @@ pub fn set(s: &mut Settings, id: Id, value: Value) {
             };
             s.appearance.enable_blur = v != 2;
             s.appearance.enable_refraction = v == 3;
+        }
+        (Id::AdvancedEffect, Index(v)) => {
+            s.appearance.advanced_effect = match v {
+                1 => AdvancedEffect::Low,
+                2 => AdvancedEffect::High,
+                3 => AdvancedEffect::Ultra,
+                _ => AdvancedEffect::Off,
+            };
         }
         (Id::Opacity, Int(v)) => s.appearance.opacity = v.clamp(40, 100) as f32 / 100.0,
         (Id::BlurRadius, Int(v)) => s.appearance.blur_radius = v.clamp(0, 48) as f32,
@@ -1317,6 +1344,26 @@ pub fn panes_with_draft(s: &Settings, rt: &Runtime, draft: Option<&Draft>) -> Ve
                         s,
                         s.appearance.mode == BackdropMode::Blur,
                     ),
+                    row(
+                        Id::AdvancedEffect,
+                        "高级效果",
+                        "关仅呼出时计算一次；低 30 次/秒；高 60 次/秒；极致 180 次/秒",
+                        Kind::Seg(ADVANCED_EFFECT_LABELS.to_vec()),
+                        s,
+                        s.appearance.mode != BackdropMode::Solid,
+                    ),
+                    Row {
+                        id: None,
+                        gate: None,
+                        title: String::new(),
+                        desc: String::new(),
+                        kind: Kind::Note {
+                            text: "动态背景会在候选窗显示期间持续抓取并模糊背后的桌面画面，让背景随内容实时更新。档位越高越流畅，CPU 占用与耗电也越高；选择「极致」时会再次确认。".into(),
+                        },
+                        enabled: true,
+                        value: Value::None,
+                        gate_value: Value::None,
+                    },
                     row(
                         Id::Corner,
                         "圆角",
@@ -2887,5 +2934,54 @@ mod tests {
         let rows = &panes(&s, &rt)[2].groups[2].rows;
         assert!(rows.iter().any(|r| r.id == Some(Id::BlurRadius)));
         assert!(!rows.iter().any(|r| r.id == Some(Id::GlassRefraction)));
+    }
+
+    #[test]
+    fn advanced_effect_has_four_steps_and_a_small_note() {
+        let mut s = Settings::default();
+        let rt = Runtime::default();
+        let rows = &panes(&s, &rt)[2].groups[2].rows;
+        let idx = rows
+            .iter()
+            .position(|r| r.id == Some(Id::AdvancedEffect))
+            .expect("材质组应有高级效果");
+        match &rows[idx].kind {
+            Kind::Seg(labels) => assert_eq!(*labels, ["关", "低", "高", "极致"]),
+            _ => panic!("高级效果应为四挡分段控件"),
+        }
+        assert!(rows[idx].desc.contains("30") && rows[idx].desc.contains("180"));
+        assert!(
+            matches!(rows.get(idx + 1).map(|r| &r.kind), Some(Kind::Note { text }) if text.contains("再次确认")),
+            "高级效果下方应有一行小字说明"
+        );
+        assert_eq!(get(&s, Id::AdvancedEffect), Value::Index(0));
+        for (index, effect) in [
+            (0, AdvancedEffect::Off),
+            (1, AdvancedEffect::Low),
+            (2, AdvancedEffect::High),
+            (3, AdvancedEffect::Ultra),
+        ] {
+            set(&mut s, Id::AdvancedEffect, Value::Index(index));
+            assert_eq!(s.appearance.advanced_effect, effect);
+            assert_eq!(get(&s, Id::AdvancedEffect), Value::Index(index));
+        }
+        assert_eq!(ADVANCED_EFFECT_ULTRA, 3);
+        assert!(!ADVANCED_EFFECT_CONFIRM.is_empty());
+
+        // 纯色模式没有背景可算，高级效果置灰但仍显示当前档位。
+        set(&mut s, Id::Backdrop, Value::Index(2));
+        let rows = &panes(&s, &rt)[2].groups[2].rows;
+        let advanced = rows
+            .iter()
+            .find(|r| r.id == Some(Id::AdvancedEffect))
+            .unwrap();
+        assert!(!advanced.enabled);
+        set(&mut s, Id::Backdrop, Value::Index(0));
+        let rows = &panes(&s, &rt)[2].groups[2].rows;
+        let advanced = rows
+            .iter()
+            .find(|r| r.id == Some(Id::AdvancedEffect))
+            .unwrap();
+        assert!(advanced.enabled);
     }
 }

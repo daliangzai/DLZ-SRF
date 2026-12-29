@@ -22,6 +22,7 @@
 | 通知区托盘图标（右键「设置」/「退出」，可在设置里关掉）| `srf-ui/src/tray.rs`、`srf-cli` `tray` |
 | 拼音与候选分窗显示（拼音走独立小窗，拿不到光标时退回同窗）| `srf-ui/src/composition_window.rs`、`srf-tip` `state.rs` |
 | 候选窗背景模糊（抓屏 + 三遍盒式模糊，跟着不透明度走）| `srf-ui/src/backdrop.rs`，设置界面「背景模糊」「模糊半径」|
+| 高级效果：候选窗与拼音条背景动态重算（关 / 低 30 次每秒 / 高 60 次每秒 / 极致 180 次每秒，极致需二次确认，画面没变自动跳过） | `srf-ui/src/backdrop.rs`、`candidate_window.rs`、`composition_window.rs`，设置界面材质组「高级效果」|
 | 候选横排 / 竖排（竖排一行一词，点整行都选中）| `srf-ui/src/candidate_window.rs` `layout()`，`examples/candidates.rs` 可单独预览 |
 | 中英混输开关（关掉后候选里不再附原样英文）| `srf-engine` `candidates()`，设置界面「中英混输」|
 | 右键候选窗打开设置/关于前撤销组字（文档不留已打拼音）| `candidate_window.rs` `set_dismiss_handler()`、`srf-tip` `discard_composition()` |

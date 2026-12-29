@@ -11,9 +11,9 @@
 //! (字号, 字体名) 建一次，圆角区域只在尺寸变化时重建，位置没变就不调
 //! `SetWindowPos`。一个键省下的几十微秒，落在手感上就是「跟不跟手」。
 
-use srf_config::Appearance;
 use srf_config::BackdropMode;
 use srf_config::color::Color;
+use srf_config::{AdvancedEffect, Appearance};
 use std::sync::{Mutex, OnceLock};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows::Win32::Graphics::Gdi::{
@@ -32,8 +32,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     RegisterClassW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
     SetWindowLongPtrW, SetWindowPos, ShowWindow, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu,
     WM_DPICHANGED, WM_ERASEBKGND, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCHITTEST,
-    WM_NULL, WM_PAINT, WM_PRINTCLIENT, WM_RBUTTONUP, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_POPUP,
+    WM_NULL, WM_PAINT, WM_PRINTCLIENT, WM_RBUTTONUP, WM_TIMER, WNDCLASSW, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows::core::{PCWSTR, Result, w};
 
@@ -167,6 +167,12 @@ struct WindowState {
     blur_allowed: bool,
     /// 蒙在模糊层上的底色，alpha 就是不透明度
     tint: Color,
+    /// 「高级效果」档位：关为静态，其余档位在可见期间按定时器重算背景
+    dynamic: AdvancedEffect,
+    /// 当前动态背景定时器的间隔（毫秒），0 表示定时器未启动
+    timer_ms: u32,
+    /// 下一次允许重算背景的时刻，按「高级效果」目标帧率节拍
+    dynamic_due: Option<std::time::Instant>,
 }
 
 impl CandidateWindow {
@@ -222,6 +228,9 @@ impl CandidateWindow {
                 glass: (3, 8, 50),
                 blur_allowed: false,
                 tint: Color::rgba(28, 28, 30, 0.9),
+                dynamic: AdvancedEffect::Off,
+                timer_ms: 0,
+                dynamic_due: None,
             }));
 
             // DPI 意识**跟随宿主**：宿主感知 DPI 时窗口也感知（字清、坐标就是
@@ -410,7 +419,9 @@ impl CandidateWindow {
                 (appearance.glass_refraction * dpi_scale).round() as i32,
                 appearance.glass_highlight.round() as i32,
             );
+            st.dynamic = appearance.advanced_effect;
             layout(self.hwnd);
+            sync_backdrop_timer(self.hwnd, st);
         }
     }
 
@@ -541,6 +552,7 @@ impl CandidateWindow {
             }
             // 位置没变时检查实际重叠的遮挡窗口，避免被无关窗口反复拉到顶层。
             ensure_topmost(self.hwnd);
+            sync_backdrop_timer(self.hwnd, st);
             let _ = InvalidateRect(Some(self.hwnd), None, false);
         }
     }
@@ -554,8 +566,23 @@ impl CandidateWindow {
                 // 藏起来之后这张快照没用了：一个候选窗宽几百、高一两百，
                 // 留着就是几百 KB 白占着。下次显示会重抓。
                 st.backdrop.release();
+                sync_backdrop_timer(self.hwnd, st);
             }
         }
+    }
+}
+
+/// 按当前可见状态与「高级效果」档位启动、停止或调整动态背景定时器。
+fn sync_backdrop_timer(hwnd: HWND, st: &mut WindowState) {
+    let want = if st.visible && st.blur_wanted {
+        st.dynamic.interval_ms()
+    } else {
+        0
+    };
+    let before = st.timer_ms;
+    crate::backdrop::sync_dynamic_timer(hwnd, &mut st.timer_ms, want);
+    if st.timer_ms != before {
+        st.dynamic_due = None;
     }
 }
 
@@ -651,6 +678,9 @@ fn clamp_to_work_area(x: i32, y: i32, width: i32, height: i32, work: &RECT) -> (
 impl Drop for CandidateWindow {
     fn drop(&mut self) {
         unsafe {
+            if !self.state.is_null() {
+                crate::backdrop::sync_dynamic_timer(self.hwnd, &mut (*self.state).timer_ms, 0);
+            }
             let _ = DestroyWindow(self.hwnd);
             if !self.state.is_null() {
                 let st = Box::from_raw(self.state);
@@ -827,6 +857,26 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         match msg {
             WM_PAINT => {
                 paint(hwnd);
+                LRESULT(0)
+            }
+            // 动态背景：按「高级效果」档位重算当前区域背后的画面并重绘。
+            WM_TIMER if wparam.0 == crate::backdrop::DYNAMIC_TIMER_ID => {
+                let st = &mut *state_of(hwnd);
+                if st.visible
+                    && st.blur_wanted
+                    && crate::backdrop::dynamic_due(&mut st.dynamic_due, st.dynamic.fps())
+                {
+                    let rect = st.pos;
+                    if st.backdrop.refresh_forced(
+                        &rect,
+                        st.blur_radius,
+                        st.tint,
+                        st.backdrop_mode,
+                        st.glass,
+                    ) {
+                        let _ = InvalidateRect(Some(hwnd), None, false);
+                    }
+                }
                 LRESULT(0)
             }
             // 点候选窗不抢焦点，否则正在打字的窗口会断输入

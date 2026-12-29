@@ -6,9 +6,9 @@
 //!
 //! 画法与候选窗共用一套：GDI、圆角区域、同一份配色、同一个字体缓存策略。
 
-use srf_config::Appearance;
 use srf_config::BackdropMode;
 use srf_config::color::Color;
+use srf_config::{AdvancedEffect, Appearance};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, SIZE, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, CreatePen, CreateRoundRectRgn, CreateSolidBrush, DeleteObject, DrawTextW, EndPaint,
@@ -20,8 +20,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA,
     GetWindowLongPtrW, HWND_TOPMOST, MA_NOACTIVATE, RegisterClassW, SW_HIDE, SW_SHOWNOACTIVATE,
     SWP_NOACTIVATE, SetWindowLongPtrW, SetWindowPos, ShowWindow, WM_ERASEBKGND, WM_MOUSEACTIVATE,
-    WM_PAINT, WM_PRINTCLIENT, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_POPUP,
+    WM_PAINT, WM_PRINTCLIENT, WM_TIMER, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_POPUP,
 };
 use windows::core::{Result, w};
 
@@ -67,6 +67,12 @@ struct WindowState {
     blur_allowed: bool,
     /// 蒙在模糊层上的底色，alpha 就是不透明度
     tint: Color,
+    /// 「高级效果」档位：关为静态，其余档位在可见期间按定时器重算背景
+    dynamic: AdvancedEffect,
+    /// 当前动态背景定时器的间隔（毫秒），0 表示未启动
+    timer_ms: u32,
+    /// 下一次允许重算背景的时刻，按「高级效果」目标帧率节拍
+    dynamic_due: Option<std::time::Instant>,
 }
 
 impl CompositionWindow {
@@ -112,6 +118,9 @@ impl CompositionWindow {
                 glass: (3, 8, 50),
                 blur_allowed: false,
                 tint: Color::rgba(28, 28, 30, 0.9),
+                dynamic: AdvancedEffect::Off,
+                timer_ms: 0,
+                dynamic_due: None,
             }));
 
             // DPI 意识跟随宿主，理由见 `candidate_window.rs` 建窗处那段注释
@@ -205,7 +214,9 @@ impl CompositionWindow {
                 (appearance.glass_refraction * dpi_scale).round() as i32,
                 appearance.glass_highlight.round() as i32,
             );
+            st.dynamic = appearance.advanced_effect;
             layout(self.hwnd);
+            sync_backdrop_timer(self.hwnd, st);
         }
     }
 
@@ -258,6 +269,7 @@ impl CompositionWindow {
             }
             // 候选窗在它下面，但其他置顶窗可能插到两者之间；和候选窗一样复查 z 序
             ensure_topmost(self.hwnd);
+            sync_backdrop_timer(self.hwnd, st);
             let _ = InvalidateRect(Some(self.hwnd), None, false);
         }
     }
@@ -270,14 +282,32 @@ impl CompositionWindow {
                 st.visible = false;
                 // 藏起来后快照没用了，和候选窗一样释放
                 st.backdrop.release();
+                sync_backdrop_timer(self.hwnd, st);
             }
         }
+    }
+}
+
+/// 按当前可见状态与「高级效果」档位启动、停止或调整动态背景定时器。
+fn sync_backdrop_timer(hwnd: HWND, st: &mut WindowState) {
+    let want = if st.visible && st.blur_wanted {
+        st.dynamic.interval_ms()
+    } else {
+        0
+    };
+    let before = st.timer_ms;
+    crate::backdrop::sync_dynamic_timer(hwnd, &mut st.timer_ms, want);
+    if st.timer_ms != before {
+        st.dynamic_due = None;
     }
 }
 
 impl Drop for CompositionWindow {
     fn drop(&mut self) {
         unsafe {
+            if !self.state.is_null() {
+                crate::backdrop::sync_dynamic_timer(self.hwnd, &mut (*self.state).timer_ms, 0);
+            }
             let _ = DestroyWindow(self.hwnd);
             if !self.state.is_null() {
                 let st = Box::from_raw(self.state);
@@ -338,6 +368,26 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         match msg {
             WM_PAINT => {
                 paint(hwnd);
+                LRESULT(0)
+            }
+            // 动态背景：与候选窗共用「高级效果」档位，按定时器重算拼音条背后的画面。
+            WM_TIMER if wparam.0 == crate::backdrop::DYNAMIC_TIMER_ID => {
+                let st = &mut *state_of(hwnd);
+                if st.visible
+                    && st.blur_wanted
+                    && crate::backdrop::dynamic_due(&mut st.dynamic_due, st.dynamic.fps())
+                {
+                    let rect = st.pos;
+                    if st.backdrop.refresh_forced(
+                        &rect,
+                        st.blur_radius,
+                        st.tint,
+                        st.backdrop_mode,
+                        st.glass,
+                    ) {
+                        let _ = InvalidateRect(Some(hwnd), None, false);
+                    }
+                }
                 LRESULT(0)
             }
             // 离屏渲染：排版自检、截图工具和任务栏预览都走这条

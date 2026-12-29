@@ -10,10 +10,14 @@
 //! - 自己 BitBlt 一次再软模糊：候选窗就几百像素宽，一兆像素都不到，抓屏几十微秒，
 //!   三遍盒式模糊几百微秒，全在 CPU 上，不碰显卡。
 //!
-//! 这里走第三条。快照只在位置、尺寸、半径、底色变化时重抓——光标跟着字往后挪，
+//! 这里走第三条。默认快照只在位置、尺寸、半径、底色变化时重抓——光标跟着字往后挪，
 //! 也就是每按一个键抓一次，代价仍然可以忽略。代价是快照是静态的：窗口显示着的
 //! 这段时间里背后的画面变了（视频、滚动），模糊层里看到的还是旧画面。候选窗每次
 //! 按键都会重抓，实际感知不到。
+//!
+//! 设置里的「高级效果」打开后，候选窗和拼音条在可见期间按 30 / 60 / 180 次每秒的
+//! 节拍重新抓屏并模糊，背后的画面就会实时透出来。抓到的原始帧与上一帧完全相同时
+//! 直接跳过模糊和重绘；抓屏缓冲、显示缓冲与临时缓冲都按尺寸复用，不随帧率反复分配。
 //!
 //! 抓屏前必须把自己从截图里排除掉，否则抓到的是上一帧的自己，一层层糊下去会糊成
 //! 一团黑影。`WDA_EXCLUDEFROMCAPTURE` 就是干这个的（Win10 2004+）。拿不到这个
@@ -21,21 +25,97 @@
 
 use srf_config::BackdropMode;
 use srf_config::color::Color;
+use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CreateCompatibleDC, CreateDIBSection,
     DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, HBITMAP, HDC, HGDIOBJ, ReleaseDC, SRCCOPY,
     SelectObject,
 };
-use windows::Win32::UI::WindowsAndMessaging::{SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE};
+use windows::Win32::Media::{timeBeginPeriod, timeEndPeriod};
+use windows::Win32::UI::WindowsAndMessaging::{
+    KillTimer, SetTimer, SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE,
+};
 
 /// 三遍盒式模糊接近高斯：一遍是方框，三遍叠起来在视觉上已经分不出和真高斯的差别。
 const PASSES: usize = 3;
+
+/// 候选窗与拼音条动态重算背景用的定时器 ID（定时器按窗口区分，互不冲突）。
+pub(crate) const DYNAMIC_TIMER_ID: usize = 0x5352;
+/// 动态重算要求 1 毫秒定时器精度，否则 `SetTimer` 实际只有约 15.6 毫秒。
+const TIMER_PERIOD_MS: u32 = 1;
+
+/// 动态背景节拍器：按目标帧率决定这一拍要不要真的重算背景。
+///
+/// 定时器间隔取略高于目标频率的整数毫秒（例如极致 5 ms 对应 200 次/秒），
+/// 这里再按「每秒 fps 次」累计到期时间，跳过额外的那几拍，平均帧率就是配置
+/// 写明的 30 / 60 / 180 次/秒。界面忙碌时会丢掉已经错过的帧，不追赶补算。
+pub(crate) fn dynamic_due(due: &mut Option<Instant>, fps: u32) -> bool {
+    if fps == 0 {
+        return false;
+    }
+    let now = Instant::now();
+    let period = Duration::from_nanos(1_000_000_000 / u64::from(fps));
+    let slack = Duration::from_millis(1);
+    match due {
+        None => {
+            *due = Some(now + period - slack.min(period));
+            false
+        }
+        Some(target) if now < *target => false,
+        Some(target) => {
+            let mut next = *target + period;
+            // 界面卡顿时只跳过已经错过的节拍，保持长期平均帧率不变
+            let mut guard = 0;
+            while next <= now && guard < 1000 {
+                next += period;
+                guard += 1;
+            }
+            if next <= now {
+                next = now + period;
+            }
+            *due = Some(next);
+            true
+        }
+    }
+}
+
+/// 按需启动、停止或调整本窗口的动态背景定时器。
+///
+/// `want_ms == 0` 表示静态背景，停掉定时器；动态档位下用 `timeBeginPeriod(1)`
+/// 把系统定时器精度提到 1 毫秒，否则高刷档位会被系统压到约 64 次/秒。
+/// 每个窗口自己记录当前间隔，保证 `timeBeginPeriod` 与 `timeEndPeriod` 成对调用。
+pub(crate) fn sync_dynamic_timer(hwnd: HWND, timer_ms: &mut u32, want_ms: u32) {
+    if *timer_ms == want_ms {
+        return;
+    }
+    unsafe {
+        if *timer_ms != 0 {
+            let _ = KillTimer(Some(hwnd), DYNAMIC_TIMER_ID);
+            let _ = timeEndPeriod(TIMER_PERIOD_MS);
+            *timer_ms = 0;
+        }
+        if want_ms != 0 {
+            let _ = timeBeginPeriod(TIMER_PERIOD_MS);
+            if SetTimer(Some(hwnd), DYNAMIC_TIMER_ID, want_ms, None) != 0 {
+                *timer_ms = want_ms;
+            } else {
+                let _ = timeEndPeriod(TIMER_PERIOD_MS);
+            }
+        }
+    }
+}
 
 /// 一个窗口的模糊层。位置没变的重复调用是空操作。
 #[derive(Default)]
 pub struct Backdrop {
     shot: Option<Shot>,
+    /// 抓原始桌面帧的复用缓冲。动态刷新时同一块 DIB 反复用，不再每帧新建。
+    frame: Option<Surface>,
+    /// 上一帧参与处理的原始像素，画面没变时直接跳过模糊与重绘。
+    last_raw: Vec<u32>,
+    /// 三遍盒式模糊与折射共用的临时缓冲。
+    scratch: Vec<u32>,
     /// 这台机器上抓屏不可用（远程桌面、截图被策略禁掉）。试过一次就不再试。
     unavailable: bool,
 }
@@ -71,30 +151,139 @@ impl Backdrop {
         mode: BackdropMode,
         glass: (i32, i32, i32),
     ) -> bool {
-        if self.unavailable {
+        self.refresh_impl(rect, radius, tint, mode, glass, false)
+    }
+
+    /// 强制重新抓屏并计算，跳过「位置与参数都没变」的复用判断。
+    ///
+    /// 动态背景档位用它在定时器里逐帧刷新，让候选窗背后的画面实时更新。
+    /// 返回 `true` 表示这一帧有变化、调用方需要重绘；抓到的画面与上一帧
+    /// 完全一致时返回 `false`，省掉一次模糊和重绘。
+    pub fn refresh_forced(
+        &mut self,
+        rect: &RECT,
+        radius: i32,
+        tint: Color,
+        mode: BackdropMode,
+        glass: (i32, i32, i32),
+    ) -> bool {
+        self.refresh_impl(rect, radius, tint, mode, glass, true)
+    }
+
+    fn refresh_impl(
+        &mut self,
+        rect: &RECT,
+        radius: i32,
+        tint: Color,
+        mode: BackdropMode,
+        glass: (i32, i32, i32),
+        force: bool,
+    ) -> bool {
+        let Backdrop {
+            shot,
+            frame,
+            last_raw,
+            scratch,
+            unavailable,
+        } = self;
+        if *unavailable {
             return false;
         }
-        if let Some(shot) = &self.shot
-            && shot.rect == *rect
-            && shot.radius == radius
-            && shot.tint == tint
-            && shot.mode == mode
-            && shot.glass == glass
-        {
+        let params_same = shot.as_ref().is_some_and(|s| {
+            s.rect == *rect
+                && s.radius == radius
+                && s.tint == tint
+                && s.mode == mode
+                && s.glass == glass
+        });
+        // 静态路径：位置、尺寸、参数都没变时连抓屏都省掉，沿用上一张。
+        if !force && params_same {
             return true;
         }
-        // 先清掉旧图：抓失败时不能留着上一张还在别的位置的图
-        self.shot = None;
-        match Shot::grab(rect, radius, tint, mode, glass) {
-            Some(shot) => {
-                self.shot = Some(shot);
-                true
-            }
-            None => {
-                self.unavailable = true;
-                false
-            }
+        let width = rect.right - rect.left;
+        let height = rect.bottom - rect.top;
+        if width <= 0 || height <= 0 {
+            return false;
         }
+        // 抓屏缓冲按尺寸复用，抓到的原始桌面先放到这里。
+        let frame_ready = match frame.as_ref() {
+            Some(f) if f.width == width && f.height == height => true,
+            _ => {
+                *frame = Surface::new(width, height);
+                frame.is_some()
+            }
+        };
+        if !frame_ready {
+            if !force {
+                *shot = None;
+                *unavailable = true;
+            }
+            return false;
+        }
+        let frame_ref = frame.as_ref().expect("frame 刚刚确认存在");
+        let captured = frame_ref.capture(rect);
+        if !captured {
+            // 动态刷新失败多半是锁屏、切桌面这类瞬时情况：留着上一帧继续显示，
+            // 下一拍再试，不把整台机器标成「抓屏不可用」。
+            if !force {
+                *shot = None;
+                *unavailable = true;
+            }
+            return false;
+        }
+        // SAFETY: frame 在本函数返回前不会被释放，像素只读。
+        let raw = unsafe { frame_ref.pixels() };
+        let n = raw.len();
+        if force && params_same && last_raw.len() == n && last_raw.as_slice() == raw {
+            // 背后画面没变：不动模糊层，也不让调用方重绘。
+            return false;
+        }
+        // 显示缓冲同样按尺寸复用，只有换尺寸时才重建 DIB。
+        let reuse = matches!(
+            shot.as_ref(),
+            Some(s) if s.surface.width == width && s.surface.height == height
+        );
+        if !reuse {
+            let Some(surface) = Surface::new(width, height) else {
+                if !force {
+                    *shot = None;
+                    *unavailable = true;
+                }
+                return false;
+            };
+            *shot = Some(Shot {
+                rect: *rect,
+                radius,
+                tint,
+                mode,
+                glass,
+                surface,
+            });
+        }
+        let s = shot.as_mut().expect("shot 刚刚确认存在");
+        s.rect = *rect;
+        s.radius = radius;
+        s.tint = tint;
+        s.mode = mode;
+        s.glass = glass;
+        last_raw.clear();
+        last_raw.extend_from_slice(raw);
+        // SAFETY: 显示缓冲不和 frame 共用内存；本函数内不会再读它的旧内容。
+        let pixels = unsafe { s.surface.pixels_mut() };
+        pixels.copy_from_slice(raw);
+        // 半径不能超过窗口短边的三分之一，否则糊得只剩一个平色，看不出是背景
+        let r = radius.clamp(0, width.min(height) / 3);
+        process_pixels_with(
+            pixels,
+            width as usize,
+            height as usize,
+            r,
+            tint,
+            mode,
+            glass,
+            scratch,
+        );
+        true
     }
 
     /// 把模糊层画到 `hdc` 的左上角。没有快照时返回 `false`。
@@ -110,9 +299,9 @@ impl Backdrop {
                 hdc,
                 0,
                 0,
-                shot.width,
-                shot.height,
-                Some(shot.dc),
+                shot.surface.width,
+                shot.surface.height,
+                Some(shot.surface.dc),
                 0,
                 0,
                 SRCCOPY,
@@ -124,6 +313,9 @@ impl Backdrop {
     /// 丢掉快照。窗口藏起来之后没必要留着几兆像素的位图。
     pub fn release(&mut self) {
         self.shot = None;
+        self.frame = None;
+        self.last_raw = Vec::new();
+        self.scratch = Vec::new();
     }
 
     /// 把快照的像素原样写出去（32 位 BGRA，无文件头），给 `examples/candidates`
@@ -132,12 +324,13 @@ impl Backdrop {
         let Some(shot) = &self.shot else {
             return false;
         };
-        let len = (shot.width * shot.height) as usize * 4;
+        let surface = &shot.surface;
+        let len = surface.width as usize * surface.height as usize * 4;
         // 快照自己握着 DIB 的位指针，这里直接从它那块内存读
-        let bytes = unsafe { std::slice::from_raw_parts(shot.pixels, len) };
+        let bytes = unsafe { std::slice::from_raw_parts(surface.pixels, len) };
         if std::fs::write(path, bytes).is_ok() {
             // 顺手记一下尺寸，读的一方好还原
-            let meta = format!("{} {}\n", shot.width, shot.height);
+            let meta = format!("{} {}\n", surface.width, surface.height);
             let _ = std::fs::write(path.with_extension("size"), meta);
             true
         } else {
@@ -146,31 +339,20 @@ impl Backdrop {
     }
 }
 
-/// 一张抓下来的桌面快照，已经糊好、底色也蒙好了，尺寸与抓取区域一致。
-struct Shot {
-    rect: RECT,
-    radius: i32,
-    tint: Color,
-    mode: BackdropMode,
-    glass: (i32, i32, i32),
+/// 一块与屏幕兼容的 32 位 DIB 及其内存 DC。抓原始帧和保存模糊结果都用它。
+///
+/// 尺寸不变的刷新复用同一块缓冲，避免动态档位每秒上百次新建、删除 DIB。
+struct Surface {
     dc: HDC,
     bmp: HBITMAP,
     old: HGDIOBJ,
-    pixels: *const u8,
+    pixels: *mut u8,
     width: i32,
     height: i32,
 }
 
-impl Shot {
-    fn grab(
-        rect: &RECT,
-        radius: i32,
-        tint: Color,
-        mode: BackdropMode,
-        glass: (i32, i32, i32),
-    ) -> Option<Self> {
-        let width = rect.right - rect.left;
-        let height = rect.bottom - rect.top;
+impl Surface {
+    fn new(width: i32, height: i32) -> Option<Self> {
         if width <= 0 || height <= 0 {
             return None;
         }
@@ -201,13 +383,41 @@ impl Shot {
                 };
             let dc = CreateCompatibleDC(Some(screen));
             let old = SelectObject(dc, HGDIOBJ(bmp.0));
-            // 源坐标是屏幕物理像素；窗口坐标与它同一坐标系，不用再换算
-            let copied = BitBlt(
+            let _ = ReleaseDC(None, screen);
+            if bits.is_null() {
+                let _ = SelectObject(dc, old);
+                let _ = DeleteObject(HGDIOBJ(bmp.0));
+                let _ = DeleteDC(dc);
+                return None;
+            }
+            Some(Self {
                 dc,
-                0,
-                0,
+                bmp,
+                old,
+                pixels: bits as *mut u8,
                 width,
                 height,
+            })
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.width as usize * self.height as usize
+    }
+
+    /// 把屏幕 `rect` 区域拷进本缓冲区。源坐标是屏幕物理像素，和窗口坐标同一坐标系。
+    fn capture(&self, rect: &RECT) -> bool {
+        unsafe {
+            let screen = GetDC(None);
+            if screen.is_invalid() {
+                return false;
+            }
+            let copied = BitBlt(
+                self.dc,
+                0,
+                0,
+                self.width,
+                self.height,
                 Some(screen),
                 rect.left,
                 rect.top,
@@ -215,40 +425,43 @@ impl Shot {
             )
             .is_ok();
             let _ = ReleaseDC(None, screen);
-            if !copied || bits.is_null() {
-                let _ = SelectObject(dc, old);
-                let _ = DeleteObject(HGDIOBJ(bmp.0));
-                let _ = DeleteDC(dc);
-                return None;
-            }
-            let pixels =
-                std::slice::from_raw_parts_mut(bits as *mut u32, (width * height) as usize);
-            // 半径不能超过窗口短边的三分之一，否则糊得只剩一个平色，看不出是背景
-            let r = radius.clamp(0, width.min(height) / 3);
-            process_pixels(
-                pixels,
-                width as usize,
-                height as usize,
-                r,
-                tint,
-                mode,
-                glass,
-            );
-            Some(Self {
-                rect: *rect,
-                radius,
-                tint,
-                mode,
-                glass,
-                dc,
-                bmp,
-                old,
-                pixels: bits as *const u8,
-                width,
-                height,
-            })
+            copied
         }
     }
+
+    /// 读取 DIB 内的像素（`0xAARRGGBB`）。
+    ///
+    /// # Safety
+    /// 调用期间这块缓冲不能被重新分配或释放，并且不能同时存在可写别名。
+    unsafe fn pixels(&self) -> &[u32] {
+        unsafe { std::slice::from_raw_parts(self.pixels as *const u32, self.len()) }
+    }
+
+    /// # Safety
+    /// 调用方保证没有别的引用同时指向这块内存。
+    unsafe fn pixels_mut(&mut self) -> &mut [u32] {
+        unsafe { std::slice::from_raw_parts_mut(self.pixels as *mut u32, self.len()) }
+    }
+}
+
+impl Drop for Surface {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = SelectObject(self.dc, self.old);
+            let _ = DeleteObject(HGDIOBJ(self.bmp.0));
+            let _ = DeleteDC(self.dc);
+        }
+    }
+}
+
+/// 一张抓下来的桌面快照，已经糊好、底色也蒙好了，尺寸与抓取区域一致。
+struct Shot {
+    rect: RECT,
+    radius: i32,
+    tint: Color,
+    mode: BackdropMode,
+    glass: (i32, i32, i32),
+    surface: Surface,
 }
 
 /// 候选窗和设置页预览共用一套材质处理。
@@ -261,14 +474,29 @@ pub(crate) fn process_pixels(
     mode: BackdropMode,
     glass: (i32, i32, i32),
 ) {
+    let mut scratch = Vec::new();
+    process_pixels_with(pixels, w, h, radius, tint, mode, glass, &mut scratch);
+}
+
+/// 同 [`process_pixels`]，额外接收一块可复用的临时缓冲，动态刷新时免去每帧分配。
+fn process_pixels_with(
+    pixels: &mut [u32],
+    w: usize,
+    h: usize,
+    radius: i32,
+    tint: Color,
+    mode: BackdropMode,
+    glass: (i32, i32, i32),
+    scratch: &mut Vec<u32>,
+) {
     let blur_radius = if mode == BackdropMode::Refraction {
         glass.0.clamp(0, 16)
     } else {
         radius.max(0)
     };
-    blur(pixels, w, h, blur_radius as usize);
+    blur(pixels, w, h, blur_radius as usize, scratch);
     if mode == BackdropMode::Refraction {
-        refract(pixels, w, h, glass.1.clamp(0, 40) as usize);
+        refract(pixels, w, h, glass.1.clamp(0, 40) as usize, scratch);
     }
     tint_over(pixels, tint);
     if mode == BackdropMode::Refraction {
@@ -277,11 +505,13 @@ pub(crate) fn process_pixels(
 }
 
 /// 玻璃边缘的法线产生向内的背景位移，窗口中央保持原图。
-fn refract(px: &mut [u32], w: usize, h: usize, strength: usize) {
+fn refract(px: &mut [u32], w: usize, h: usize, strength: usize, scratch: &mut Vec<u32>) {
     if w < 3 || h < 3 {
         return;
     }
-    let original = px.to_vec();
+    scratch.clear();
+    scratch.extend_from_slice(px);
+    let original = &scratch[..px.len()];
     let band = (w.min(h) / 3).clamp(4, 28);
     let strength = strength.min(40);
     for y in 0..h {
@@ -327,16 +557,6 @@ fn glass_highlight(px: &mut [u32], w: usize, h: usize, amount: usize) {
     }
 }
 
-impl Drop for Shot {
-    fn drop(&mut self) {
-        unsafe {
-            let _ = SelectObject(self.dc, self.old);
-            let _ = DeleteObject(HGDIOBJ(self.bmp.0));
-            let _ = DeleteDC(self.dc);
-        }
-    }
-}
-
 /// 把底色 `tint` 按它自己的 alpha 蒙到已经糊好的像素上。
 ///
 /// 整块铺一次比在绘制时用 `AlphaBlend` 拉伸 1×1 位图可靠：后者在部分驱动上
@@ -361,7 +581,7 @@ fn tint_over(px: &mut [u32], tint: Color) {
 }
 
 /// 三遍盒式模糊，横竖交替。像素是 `0xAARRGGBB`。
-fn blur(px: &mut [u32], w: usize, h: usize, r: usize) {
+fn blur(px: &mut [u32], w: usize, h: usize, r: usize, scratch: &mut Vec<u32>) {
     if w == 0 || h == 0 {
         return;
     }
@@ -373,10 +593,11 @@ fn blur(px: &mut [u32], w: usize, h: usize, r: usize) {
     if r == 0 {
         return;
     }
-    let mut scratch = vec![0u32; px.len()];
+    scratch.resize(px.len(), 0);
+    let temp = &mut scratch[..px.len()];
     for _ in 0..PASSES {
-        box_h(px, &mut scratch, w, h, r);
-        box_v(&scratch, px, w, h, r);
+        box_h(px, temp, w, h, r);
+        box_v(temp, px, w, h, r);
     }
 }
 
@@ -465,11 +686,26 @@ mod tests {
     }
 
     #[test]
+    fn dynamic_due_respects_fps_and_first_tick() {
+        let mut due = None;
+        assert!(!dynamic_due(&mut due, 0), "关档不触发重算");
+        assert!(due.is_none());
+        // 第一次只是定节拍基准，展示时那一帧已经算过了
+        assert!(!dynamic_due(&mut due, 180));
+        assert!(due.is_some());
+        // 等到节拍点之后才会放行下一帧
+        let mut due = Some(Instant::now() - Duration::from_millis(1));
+        assert!(dynamic_due(&mut due, 30));
+        let next = due.unwrap();
+        assert!(next > Instant::now(), "下一拍应排在未来");
+    }
+
+    #[test]
     fn blur_spreads_a_hard_edge() {
         // 半径 2 的模糊：边界两侧各 2 个像素被平均，第 0 列不该还是纯黑
         let (w, h) = (16, 4);
         let mut px = stripes(w, h, 8);
-        blur(&mut px, w, h, 2);
+        blur(&mut px, w, h, 2, &mut Vec::new());
         assert!(
             r_of(px[6]) > 0,
             "边界左边 2 像素内应被提亮: {}",
@@ -489,7 +725,7 @@ mod tests {
     fn blur_keeps_everything_opaque() {
         let (w, h) = (8, 8);
         let mut px = stripes(w, h, 4);
-        blur(&mut px, w, h, 3);
+        blur(&mut px, w, h, 3, &mut Vec::new());
         assert!(
             px.iter().all(|p| p >> 24 == 0xFF),
             "模糊后 alpha 必须全是 255，否则合成出来是全透"
@@ -501,7 +737,7 @@ mod tests {
         let (w, h) = (4, 4);
         let original = stripes(w, h, 2);
         let mut px = original.clone();
-        blur(&mut px, w, h, 0);
+        blur(&mut px, w, h, 0, &mut Vec::new());
         assert_eq!(px, original, "半径 0 不该改动像素");
     }
 
@@ -511,7 +747,7 @@ mod tests {
         // 盒式滤波的累加量算错（无符号下溢）时这里会第一个炸
         let (w, h) = (12, 6);
         let mut px = vec![0xFF40_3020u32; w * h];
-        blur(&mut px, w, h, 4);
+        blur(&mut px, w, h, 4, &mut Vec::new());
         assert!(px.iter().all(|p| *p == 0xFF40_3020));
     }
 
@@ -522,7 +758,7 @@ mod tests {
             .map(|idx| 0xFF00_0000 | ((idx % w) as u32) << 16 | ((idx / w) as u32) << 8)
             .collect();
         let mut refracted = original.clone();
-        refract(&mut refracted, w, h, 24);
+        refract(&mut refracted, w, h, 24, &mut Vec::new());
         assert_ne!(refracted[20 * w + 1], original[20 * w + 1]);
         assert_ne!(refracted[w + 30], original[w + 30]);
         assert_eq!(refracted[20 * w + 30], original[20 * w + 30]);

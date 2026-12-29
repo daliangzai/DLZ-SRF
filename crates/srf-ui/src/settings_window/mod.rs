@@ -44,14 +44,14 @@ use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow,
     DispatchMessageW, FindWindowW, GWLP_USERDATA, GetMessageW, GetWindowLongPtrW, GetWindowRect,
-    HTCLIENT, IDC_ARROW, IsZoomed, KillTimer, LoadCursorW, MB_YESNO, MSG, MessageBoxW,
-    PostQuitMessage, RegisterClassW, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL,
-    SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow, SetTimer, SetWindowLongPtrW,
-    SetWindowPos, ShowWindow, TranslateMessage, WINDOW_STYLE, WM_CHAR, WM_CLOSE, WM_CREATE,
-    WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST, WM_PAINT, WM_PRINTCLIENT,
-    WM_SETTINGCHANGE, WM_SIZE, WM_THEMECHANGED, WM_TIMER, WNDCLASSW, WS_EX_APPWINDOW,
-    WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
+    HTCLIENT, IDC_ARROW, IsZoomed, KillTimer, LoadCursorW, MB_ICONWARNING, MB_YESNO, MSG,
+    MessageBoxW, PostQuitMessage, RegisterClassW, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW,
+    SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow, SetTimer,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, WINDOW_STYLE, WM_CHAR, WM_CLOSE,
+    WM_CREATE, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST, WM_PAINT,
+    WM_PRINTCLIENT, WM_SETTINGCHANGE, WM_SIZE, WM_THEMECHANGED, WM_TIMER, WNDCLASSW,
+    WS_EX_APPWINDOW, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
 };
 use windows::core::{PCWSTR, Result, w};
 
@@ -997,6 +997,23 @@ fn lib_scroll_for_y(b: &paint::LibBoxLayout, y: i32) -> i32 {
     (frac * b.max_scroll as f32).round() as i32
 }
 
+/// 选择「高级效果 → 极致」前的二次确认。返回 `true` 表示用户确认继续。
+fn confirm_advanced_effect(hwnd: HWND) -> bool {
+    let text: Vec<u16> = spec::ADVANCED_EFFECT_CONFIRM
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let answer = unsafe {
+        MessageBoxW(
+            Some(hwnd),
+            PCWSTR(text.as_ptr()),
+            w!("DLZ-SRF"),
+            MB_YESNO | MB_ICONWARNING,
+        )
+    };
+    answer == windows::Win32::UI::WindowsAndMessaging::IDYES
+}
+
 unsafe fn on_click(hwnd: HWND, pt: POINT) {
     unsafe {
         let Some(st) = state_of(hwnd) else {
@@ -1095,6 +1112,13 @@ unsafe fn on_click(hwnd: HWND, pt: POINT) {
             }
             paint::Hit::Switch(id) => toggle(st, id),
             paint::Hit::Seg(id, index) | paint::Hit::Swatch(id, index) => {
+                if id == Id::AdvancedEffect
+                    && index == spec::ADVANCED_EFFECT_ULTRA
+                    && spec::get(&st.settings, id) != Value::Index(index)
+                    && !confirm_advanced_effect(hwnd)
+                {
+                    return;
+                }
                 spec::set(&mut st.settings, id, Value::Index(index));
             }
             paint::Hit::Step(id, delta) => bump(st, id, delta),

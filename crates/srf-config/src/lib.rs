@@ -50,6 +50,51 @@ pub enum CloudProvider {
     Local,
 }
 
+/// 候选窗高级效果：背景动态重算的频率档位。
+///
+/// `Off` 保持静态背景，只在候选窗呼出或尺寸变化时计算一次；其余档位在候选窗
+/// 显示期间按对应帧率重新抓屏并模糊，让背后的桌面内容实时透出来。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum AdvancedEffect {
+    /// 关：仅触发候选框时计算一次。
+    #[default]
+    Off,
+    /// 低：每秒 30 次。
+    Low,
+    /// 高：每秒 60 次。
+    High,
+    /// 极致：每秒 180 次（需二次确认）。
+    Ultra,
+}
+
+impl AdvancedEffect {
+    /// 每秒重算次数；`Off` 返回 0。
+    pub const fn fps(self) -> u32 {
+        match self {
+            Self::Off => 0,
+            Self::Low => 30,
+            Self::High => 60,
+            Self::Ultra => 180,
+        }
+    }
+
+    /// 定时器间隔（毫秒）；`Off` 返回 0 表示不启动定时器。
+    pub const fn interval_ms(self) -> u32 {
+        match self {
+            Self::Off => 0,
+            Self::Low => 33,
+            Self::High => 16,
+            Self::Ultra => 5,
+        }
+    }
+
+    /// 是否需要在候选窗显示期间持续重算背景。
+    pub const fn is_dynamic(self) -> bool {
+        !matches!(self, Self::Off)
+    }
+}
+
 /// 一份主题配色。深色与浅色各一份，跟随系统时按注册表切换。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -125,6 +170,8 @@ pub struct Appearance {
     pub enable_blur: bool,
     /// 液态玻璃折射效果开关。
     pub enable_refraction: bool,
+    /// 高级效果：候选窗显示期间动态重算背景的档位，默认关（静态计算）。
+    pub advanced_effect: AdvancedEffect,
     pub corner_radius: f32,
     /// 候选框里候选文字的字体。空串表示**跟随全局字体**，这是默认状态——
     /// 改了全局字体，候选框跟着一起变，用户不必两处各设一遍。
@@ -177,6 +224,7 @@ impl Default for Appearance {
             glass_highlight: default_glass_highlight(),
             enable_blur: true,
             enable_refraction: false,
+            advanced_effect: AdvancedEffect::Off,
             corner_radius: 10.0,
             font_family: String::new(),
             ui_family: default_ui_family(),
@@ -1382,6 +1430,29 @@ mod tests {
         assert_eq!(restored.appearance.glass_blur_radius, 5.0);
         assert_eq!(restored.appearance.glass_refraction, 12.0);
         assert_eq!(restored.appearance.glass_highlight, 72.0);
+    }
+
+    #[test]
+    fn advanced_effect_defaults_to_off_and_maps_to_rates() {
+        let old: Settings = toml::from_str("[appearance]\nblur_radius = 20.0\n").unwrap();
+        assert_eq!(old.appearance.advanced_effect, AdvancedEffect::Off);
+        assert_eq!(AdvancedEffect::Off.fps(), 0);
+        assert_eq!(AdvancedEffect::Off.interval_ms(), 0);
+        assert!(!AdvancedEffect::Off.is_dynamic());
+        assert_eq!(AdvancedEffect::Low.fps(), 30);
+        assert_eq!(AdvancedEffect::High.fps(), 60);
+        assert_eq!(AdvancedEffect::Ultra.fps(), 180);
+        assert_eq!(AdvancedEffect::Low.interval_ms(), 33);
+        assert_eq!(AdvancedEffect::High.interval_ms(), 16);
+        assert_eq!(AdvancedEffect::Ultra.interval_ms(), 5);
+        assert!(AdvancedEffect::Ultra.is_dynamic());
+
+        let mut configured = old;
+        configured.appearance.advanced_effect = AdvancedEffect::Ultra;
+        let text = toml::to_string(&configured).unwrap();
+        assert!(text.contains("advanced_effect = \"ultra\""));
+        let restored: Settings = toml::from_str(&text).unwrap();
+        assert_eq!(restored.appearance.advanced_effect, AdvancedEffect::Ultra);
     }
 
     #[test]
