@@ -29,8 +29,8 @@ use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CreateCompatibleDC, CreateDIBSection,
-    DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, HBITMAP, HDC, HGDIOBJ, ReleaseDC, SRCCOPY,
-    SelectObject,
+    DIB_RGB_COLORS, DeleteDC, DeleteObject, GdiFlush, GetDC, HBITMAP, HDC, HGDIOBJ, ReleaseDC,
+    SRCCOPY, SelectObject,
 };
 use windows::Win32::Media::{timeBeginPeriod, timeEndPeriod};
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -342,6 +342,39 @@ impl Backdrop {
     }
 }
 
+/// 完整画面先在内存里合成，最后一次拷到目标 DC，避免背景已铺上、文字尚未画完。
+/// 按尺寸复用，动态刷新时不会每帧申请 GDI 对象。
+#[derive(Default)]
+pub(crate) struct PaintBuffer {
+    surface: Option<Surface>,
+}
+
+impl PaintBuffer {
+    pub(crate) fn paint(&mut self, target: HDC, width: i32, height: i32, draw: impl FnOnce(HDC)) {
+        if width <= 0 || height <= 0 {
+            return;
+        }
+        if !self
+            .surface
+            .as_ref()
+            .is_some_and(|s| s.width == width && s.height == height)
+        {
+            self.surface = Surface::new(width, height);
+        }
+        let Some(surface) = self.surface.as_ref() else {
+            // 资源不足时继续保留可用的直接绘制路径。
+            draw(target);
+            return;
+        };
+        draw(surface.dc);
+        unsafe {
+            let _ = BitBlt(target, 0, 0, width, height, Some(surface.dc), 0, 0, SRCCOPY);
+            // 交付完整帧，也让下一次复用缓冲前本线程的 GDI 操作全部结束。
+            let _ = GdiFlush();
+        }
+    }
+}
+
 /// 一块与屏幕兼容的 32 位 DIB 及其内存 DC。抓原始帧和保存模糊结果都用它。
 ///
 /// 尺寸不变的刷新复用同一块缓冲，避免动态档位每秒上百次新建、删除 DIB。
@@ -427,8 +460,11 @@ impl Surface {
                 SRCCOPY,
             )
             .is_ok();
+            // GDI 批处理可能尚未把 BitBlt 写入 DIB；CPU 读取像素前必须同步。
+            // 同时结束上一帧从显示 DIB 读取像素的绘制，避免 CPU 改写仍在使用的位图。
+            let flushed = GdiFlush().as_bool();
             let _ = ReleaseDC(None, screen);
-            copied
+            copied && flushed
         }
     }
 
@@ -670,6 +706,43 @@ fn box_v(src: &[u32], dst: &mut [u32], w: usize, h: usize, r: usize) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn paint_buffer_presents_only_the_completed_frame_and_reuses_surface() {
+        use windows::Win32::Foundation::COLORREF;
+        use windows::Win32::Graphics::Gdi::{CreateSolidBrush, FillRect};
+        let target = Surface::new(32, 16).expect("目标位图");
+        let mut buffer = PaintBuffer::default();
+        let rect = RECT {
+            left: 0,
+            top: 0,
+            right: 32,
+            bottom: 16,
+        };
+        unsafe {
+            let brush = CreateSolidBrush(COLORREF(0x000000ff));
+            FillRect(target.dc, &rect, brush);
+            let _ = GdiFlush();
+            let _ = DeleteObject(HGDIOBJ(brush.0));
+        }
+        let before = unsafe { target.pixels()[0] };
+        for frame in 0..2 {
+            buffer.paint(target.dc, 32, 16, |dc| unsafe {
+                assert_ne!(dc, target.dc, "绘制必须发生在离屏 DC");
+                let brush = CreateSolidBrush(COLORREF(0x0000ff00));
+                FillRect(dc, &rect, brush);
+                let _ = GdiFlush();
+                let _ = DeleteObject(HGDIOBJ(brush.0));
+                if frame == 0 {
+                    assert_eq!(target.pixels()[0], before, "提交前目标保留旧帧");
+                }
+            });
+            assert_eq!(unsafe { target.pixels()[0] } & 0x00ffffff, 0x0000ff00);
+        }
+        let dc = buffer.surface.as_ref().unwrap().dc;
+        buffer.paint(target.dc, 32, 16, |_| {});
+        assert_eq!(buffer.surface.as_ref().unwrap().dc, dc);
+    }
+
     use super::*;
 
     /// 造一张横条图：左半黑、右半白，边界在第 `edge` 列。

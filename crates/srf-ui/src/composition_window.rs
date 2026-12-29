@@ -60,6 +60,7 @@ struct WindowState {
     /// 与候选窗同一套背景效果：模糊 / 亚克力 / 液态玻璃。
     border: bool,
     backdrop: crate::backdrop::Backdrop,
+    paint_buffer: crate::backdrop::PaintBuffer,
     blur_wanted: bool,
     blur_radius: i32,
     backdrop_mode: BackdropMode,
@@ -112,6 +113,7 @@ impl CompositionWindow {
                 pos: RECT::default(),
                 border: true,
                 backdrop: Default::default(),
+                paint_buffer: Default::default(),
                 blur_wanted: false,
                 blur_radius: 0,
                 backdrop_mode: BackdropMode::Solid,
@@ -407,7 +409,12 @@ unsafe fn paint(hwnd: HWND) {
     unsafe {
         let mut ps = PAINTSTRUCT::default();
         let hdc = BeginPaint(hwnd, &mut ps);
-        paint_to(hwnd, hdc);
+        let (width, height, mut buffer) = {
+            let st = &mut *state_of(hwnd);
+            (st.width, st.height, std::mem::take(&mut st.paint_buffer))
+        };
+        buffer.paint(hdc, width, height, |dc| paint_to(hwnd, dc));
+        (*state_of(hwnd)).paint_buffer = buffer;
         let _ = EndPaint(hwnd, &ps);
     }
 }

@@ -156,6 +156,7 @@ struct WindowState {
     pos: RECT,
     /// 模糊层。位置/尺寸变了才重抓，其余帧直接复用。
     backdrop: crate::backdrop::Backdrop,
+    paint_buffer: crate::backdrop::PaintBuffer,
     /// 这台机器上能不能用模糊：配置开着 + 窗口能把自己排除出截图。
     /// 两个条件缺一个就老老实实刷实色。
     blur_wanted: bool,
@@ -222,6 +223,7 @@ impl CandidateWindow {
                 rgn_size: (0, 0),
                 pos: RECT::default(),
                 backdrop: Default::default(),
+                paint_buffer: Default::default(),
                 blur_wanted: false,
                 blur_radius: 0,
                 backdrop_mode: BackdropMode::Solid,
@@ -939,7 +941,13 @@ unsafe fn paint(hwnd: HWND) {
     unsafe {
         let mut ps = PAINTSTRUCT::default();
         let hdc = BeginPaint(hwnd, &mut ps);
-        paint_to(hwnd, hdc);
+        // 暂时移出缓冲，paint_to 会重新访问窗口状态，避免持有重叠的可变引用。
+        let (width, height, mut buffer) = {
+            let st = &mut *state_of(hwnd);
+            (st.width, st.height, std::mem::take(&mut st.paint_buffer))
+        };
+        buffer.paint(hdc, width, height, |dc| paint_to(hwnd, dc));
+        (*state_of(hwnd)).paint_buffer = buffer;
         let _ = EndPaint(hwnd, &ps);
     }
 }
