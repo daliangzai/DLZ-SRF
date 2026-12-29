@@ -1066,6 +1066,35 @@ fn measure_row(
             };
             put!(Hit::Text(row.id.unwrap()), ctl);
         }
+        Kind::Color => {
+            height = p(132.0);
+            let left = card_left + p(ROW_PAD);
+            let y = top + p(66.0);
+            ctl = RECT {
+                left,
+                top: y,
+                right,
+                bottom: y + p(38.0),
+            };
+            put!(
+                Hit::Text(Id::CandidateColor),
+                RECT {
+                    left: left + p(124.0),
+                    top: y,
+                    right: right - p(96.0),
+                    bottom: y + p(36.0),
+                }
+            );
+            put!(
+                Hit::Action(Action::ResetCandidateColor),
+                RECT {
+                    left: right - p(86.0),
+                    top: y,
+                    right,
+                    bottom: y + p(36.0),
+                }
+            );
+        }
         Kind::DraftText { field, .. } => {
             let w = p(320.0);
             let h = p(30.0);
@@ -1783,7 +1812,7 @@ unsafe fn draw_title(pt: &Painter, st: &WindowState, l: &Layout) {
                 pt.f.value,
                 pal.txt3,
             );
-        } else {
+        } else if !super::text_input::visible(st, super::text_input::Target::Search) {
             let text = &st.query;
             pt.text(
                 text,
@@ -1793,7 +1822,7 @@ unsafe fn draw_title(pt: &Painter, st: &WindowState, l: &Layout) {
                 pal.txt1,
             );
         }
-        if st.search_focus {
+        if st.search_focus && !super::text_input::visible(st, super::text_input::Target::Search) {
             let tw = pt.text_width(&st.query, pt.f.value);
             let caret = (text_left + tw + pt.p(1.0)).min(s.right - pt.p(8.0));
             pt.line(
@@ -2276,7 +2305,9 @@ unsafe fn draw_row(pt: &Painter, st: &WindowState, row: &RowBox) {
             let color = if row.row.enabled { pal.txt1 } else { pal.txt3 };
             // 控件可能在右，也可能压根没有控件（路径、按钮、说明这类行）。
             // 没有控件时描述可以铺到整行宽度，别按 0 宽度算，否则会被截成一个词。
-            let limit = if row.ctl.right > row.ctl.left {
+            let limit = if matches!(row.row.kind, Kind::Color) {
+                r.right - pt.p(ROW_PAD)
+            } else if row.ctl.right > row.ctl.left {
                 row.ctl.left - pt.p(ROW_PAD)
             } else {
                 r.right - pt.p(ROW_PAD)
@@ -2464,11 +2495,12 @@ unsafe fn draw_control(pt: &Painter, st: &WindowState, row: &RowBox) {
             } else {
                 (raw.to_string(), if disabled { pal.txt3 } else { pal.txt1 })
             };
-            let mut text = shown;
-            if focused {
-                text.push('|');
+            if !super::text_input::visible(
+                st,
+                super::text_input::Target::Field(super::TextField::Id(id)),
+            ) {
+                pt.text_in(&shown, ctl, pt.f.value, color, pt.p(10.0), Align::Left);
             }
-            pt.text_in(&text, ctl, pt.f.value, color, pt.p(10.0), Align::Left);
         },
         Kind::DraftText { field, placeholder } => unsafe {
             let focused = st.text_edit == Some(super::TextField::Draft(*field));
@@ -2487,11 +2519,103 @@ unsafe fn draw_control(pt: &Painter, st: &WindowState, row: &RowBox) {
             } else {
                 (raw.to_string(), pal.txt1)
             };
-            let mut text = shown;
-            if focused {
-                text.push('|');
+            if !super::text_input::visible(
+                st,
+                super::text_input::Target::Field(super::TextField::Draft(*field)),
+            ) {
+                pt.text_in(&shown, ctl, pt.f.value, color, pt.p(10.0), Align::Left);
             }
-            pt.text_in(&text, ctl, pt.f.value, color, pt.p(10.0), Align::Left);
+        },
+        Kind::Color => unsafe {
+            let raw = super::text_input::color_value(st);
+            let valid = raw.trim().is_empty() || raw.parse::<srf_config::Color>().is_ok();
+            let a = &st.settings.appearance;
+            let bg = crate::candidate_window::blend_over(
+                a.background(st.dark),
+                if a.theme(st.dark).is_dark() { 18 } else { 246 },
+            );
+            let color = crate::palette::candidate(a, st.dark, bg);
+            let chip = RECT {
+                right: ctl.left + pt.p(40.0),
+                bottom: ctl.top + pt.p(36.0),
+                ..*ctl
+            };
+            let rgb = Rgb(color.r, color.g, color.b).mix(pal.card, 1.0 - color.a);
+            pt.panel(&chip, pt.p(7.0), rgb, pal.ctl_border);
+            let format = RECT {
+                left: chip.right + pt.p(8.0),
+                right: ctl.left + pt.p(116.0),
+                bottom: chip.bottom,
+                ..chip
+            };
+            pt.text_in(
+                super::text_input::color_format(&raw),
+                &format,
+                pt.f.small,
+                pal.txt2,
+                0,
+                Align::Center,
+            );
+            if let Some((_, input)) = row
+                .parts
+                .iter()
+                .find(|(h, _)| *h == Hit::Text(Id::CandidateColor))
+            {
+                let focused = st.text_edit == Some(super::TextField::Id(Id::CandidateColor));
+                pt.panel(
+                    input,
+                    pt.p(7.0),
+                    if focused { pal.hover } else { pal.ctl },
+                    if !valid {
+                        pal.danger
+                    } else if focused {
+                        pal.accent
+                    } else {
+                        pal.ctl_border
+                    },
+                );
+                if !super::text_input::visible(
+                    st,
+                    super::text_input::Target::Field(super::TextField::Id(Id::CandidateColor)),
+                ) {
+                    pt.text_in(
+                        if raw.is_empty() { "跟随主题" } else { &raw },
+                        input,
+                        pt.f.value,
+                        if raw.is_empty() { pal.txt3 } else { pal.txt1 },
+                        pt.p(10.0),
+                        Align::Left,
+                    );
+                }
+                pt.text(
+                    if valid {
+                        "自动识别格式 · 输入后实时预览"
+                    } else {
+                        "颜色格式不完整，预览保留上次有效颜色"
+                    },
+                    input.left,
+                    input.bottom + pt.p(5.0),
+                    pt.f.small,
+                    if valid { pal.txt3 } else { pal.danger },
+                );
+            }
+            if let Some((_, reset)) = row
+                .parts
+                .iter()
+                .find(|(h, _)| *h == Hit::Action(Action::ResetCandidateColor))
+            {
+                pt.panel(
+                    reset,
+                    pt.p(7.0),
+                    if color.a > 0.0 && a.candidate_color.is_none() {
+                        pal.accent_soft
+                    } else {
+                        pal.ctl
+                    },
+                    pal.ctl_border,
+                );
+                pt.text_in("跟随主题", reset, pt.f.button, pal.accent, 0, Align::Center);
+            }
         },
         Kind::Hotkey { .. } => unsafe {
             if let Some(gate) = row.row.gate {
@@ -2582,7 +2706,9 @@ unsafe fn draw_control(pt: &Painter, st: &WindowState, row: &RowBox) {
                 let editing = st.chip_edit.as_ref().filter(|e| e.id == id);
                 if let Some(edit) = editing {
                     pt.panel(&rect, pt.p(6.0), pal.ctl, pal.accent);
-                    if edit.text.is_empty() {
+                    if super::text_input::visible(st, super::text_input::Target::Chip(id)) {
+                        // 原生 EDIT 绘制文本和选区。
+                    } else if edit.text.is_empty() {
                         pt.text_in(
                             "如 zh=z，回车确认",
                             &rect,
@@ -2592,7 +2718,7 @@ unsafe fn draw_control(pt: &Painter, st: &WindowState, row: &RowBox) {
                             Align::Left,
                         );
                     } else {
-                        let shown = format!("{}|", edit.text);
+                        let shown = edit.text.clone();
                         pt.text_in(&shown, &rect, pt.f.value, pal.txt1, pt.p(9.0), Align::Left);
                     }
                 } else {
@@ -3551,20 +3677,12 @@ unsafe fn draw_preview(pt: &Painter, st: &WindowState, row: &RowBox) {
         // 必须跟着变，否则深色界面里嵌一条白候选条。
         let dark = st.dark;
         let theme = a.theme(dark);
-        let fg = theme.foreground.unwrap_or(if dark {
-            srf_config::Color::rgb(242, 242, 242)
-        } else {
-            srf_config::Color::rgb(27, 27, 27)
-        });
         let bg = a.background(dark);
         let solid_bg =
             crate::candidate_window::blend_over(bg, if theme.is_dark() { 18 } else { 246 });
         let bg_c = Rgb(solid_bg.r, solid_bg.g, solid_bg.b);
         // 与真实候选窗同一套可读性校正：自定义底色或非默认主题色下文字同样清晰
-        let fg = a
-            .candidate_color
-            .map(|c| crate::palette::mix(solid_bg, c, c.a))
-            .unwrap_or_else(|| crate::palette::foreground(fg, solid_bg));
+        let fg = crate::palette::candidate(a, dark, solid_bg);
         let hint = crate::palette::hint(fg, solid_bg, 0.35);
         let fg_c = Rgb(fg.r, fg.g, fg.b);
         let hint_c = Rgb(hint.r, hint.g, hint.b);
@@ -4129,7 +4247,97 @@ mod tests {
             draft: None,
             ui_family,
             dash_tab: 0,
+            input: None,
+            color_text: None,
         }
+    }
+
+    #[test]
+    fn color_edit_tracks_format_invalid_input_reset_and_theme() {
+        use super::super::TextField;
+        use super::super::text_input::{self, Target};
+        let mut st = state(1.0);
+        let target = Target::Field(TextField::Id(Id::CandidateColor));
+        for (raw, format) in [
+            ("#FF8000", "HEX"),
+            ("rgb(255, 128, 0)", "RGB"),
+            ("hsl(30, 100%, 50%)", "HSL"),
+        ] {
+            text_input::apply(&mut st, target, raw.into());
+            assert_eq!(text_input::color_format(raw), format);
+            assert_eq!(
+                st.settings.appearance.candidate_color,
+                Some(srf_config::Color::rgb(255, 128, 0))
+            );
+        }
+        let previous = st.settings.appearance.candidate_color;
+        text_input::apply(&mut st, target, "#F".into());
+        assert_eq!(st.settings.appearance.candidate_color, previous);
+        assert_eq!(text_input::color_value(&st), "#F");
+        super::super::run_action(&mut st, Action::ResetCandidateColor);
+        assert!(st.settings.appearance.candidate_color.is_none());
+        assert_eq!(text_input::color_value(&st), "");
+    }
+
+    #[test]
+    fn native_input_supports_unicode_selection_replacement_and_undo() {
+        use windows::Win32::Foundation::{LPARAM, WPARAM};
+        use windows::Win32::UI::Controls::EM_SETSEL;
+        use windows::Win32::UI::WindowsAndMessaging::*;
+        let mut st = state(1.0);
+        st.search_focus = true;
+        st.query = "测试ABC".into();
+        unsafe {
+            let parent = CreateWindowExW(
+                WINDOW_EX_STYLE::default(),
+                windows::core::w!("STATIC"),
+                windows::core::w!(""),
+                WS_OVERLAPPEDWINDOW,
+                0,
+                0,
+                1120,
+                768,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            st.hwnd = parent;
+            SetWindowLongPtrW(parent, GWLP_USERDATA, &mut st as *mut WindowState as isize);
+            super::super::text_input::sync(&mut st);
+            let input = st.input.as_ref().unwrap().hwnd;
+            SendMessageW(input, EM_SETSEL, Some(WPARAM(0)), Some(LPARAM(-1)));
+            SendMessageW(input, WM_CHAR, Some(WPARAM('新' as usize)), Some(LPARAM(0)));
+            let mut text = [0u16; 64];
+            let n = GetWindowTextW(input, &mut text);
+            assert_eq!(String::from_utf16_lossy(&text[..n as usize]), "新");
+            SendMessageW(input, WM_UNDO, None, None);
+            let n = GetWindowTextW(input, &mut text);
+            assert_eq!(String::from_utf16_lossy(&text[..n as usize]), "测试ABC");
+            drop(st.input.take());
+            SetWindowLongPtrW(parent, GWLP_USERDATA, 0);
+            DestroyWindow(parent).unwrap();
+        }
+    }
+
+    #[test]
+    fn opening_editor_preserves_scroll_and_color_layout_has_inline_input() {
+        let mut st = state(1.0);
+        st.scroll = 240;
+        super::super::open_draft(&mut st, spec::Draft::Color("#FF8000".into()));
+        assert_eq!(st.scroll, 240);
+        st.draft = None;
+        st.scroll = 0;
+        st.pane = 1;
+        let layout = Layout::build_for(&st, canvas(1120.0, 768.0, 1.0));
+        let input = layout.part(Hit::Text(Id::CandidateColor)).unwrap();
+        let reset = layout
+            .part(Hit::Action(Action::ResetCandidateColor))
+            .unwrap();
+        assert!(input.right < reset.left);
+        assert_eq!(input.top, reset.top);
+        assert!(input.right - input.left >= 200);
     }
 
     #[test]

@@ -402,9 +402,7 @@ impl CandidateWindow {
                 st.bg,
             );
             st.accent = crate::palette::accent(theme.accent, st.bg);
-            if let Some(color) = appearance.candidate_color {
-                st.fg = mix(st.bg, color, color.a);
-            }
+            st.fg = crate::palette::candidate(appearance, dark, st.bg);
             st.hint_color = crate::palette::hint(st.fg, st.bg, 0.35);
             st.border = appearance.border;
             st.separator = appearance.separator;

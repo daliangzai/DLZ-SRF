@@ -7,6 +7,14 @@
 
 use srf_config::color::Color;
 
+/// 候选统一取色：显式输入保留原色，跟随主题时使用可读性校正后的强调色。
+pub fn candidate(appearance: &srf_config::Appearance, dark: bool, bg: Color) -> Color {
+    appearance
+        .candidate_color
+        .map(|c| mix(bg, c, c.a))
+        .unwrap_or_else(|| accent(appearance.theme(dark).accent, bg))
+}
+
 /// 正文文字与底色的最低对比度（WCAG AA 正文）。
 pub const TEXT_CONTRAST: f32 = 4.5;
 /// 高亮候选、拼音串、光标等强调色与底色的最低对比度。
@@ -39,6 +47,21 @@ pub fn mix(a: Color, b: Color, t: f32) -> Color {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn candidate_follows_theme_accent_and_custom_color_can_be_cleared() {
+        let mut a = srf_config::Appearance::default();
+        let bg = Color::rgb(28, 28, 30);
+        a.follow_system_theme = true;
+        a.dark.accent = Color::rgb(255, 128, 0);
+        a.light.accent = Color::rgb(0, 122, 255);
+        assert_eq!(candidate(&a, true, bg), accent(a.dark.accent, bg));
+        assert_eq!(candidate(&a, false, bg), accent(a.light.accent, bg));
+        a.candidate_color = Some(Color::rgb(200, 90, 30));
+        assert_eq!(candidate(&a, true, bg), a.candidate_color.unwrap());
+        a.candidate_color = None;
+        assert_eq!(candidate(&a, true, bg), accent(a.dark.accent, bg));
+    }
 
     #[test]
     fn text_and_hint_stay_readable_on_custom_backgrounds() {

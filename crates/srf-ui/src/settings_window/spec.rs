@@ -428,6 +428,7 @@ pub enum Kind {
         placeholder: &'static str,
         secret: bool,
     },
+    Color,
     /// 草稿编辑器里的单行文本输入：值存在 `Row.value` 里，由窗口状态里的草稿接住输入。
     DraftText {
         field: DraftField,
@@ -451,8 +452,6 @@ pub enum Kind {
 /// 会立刻执行、不经过「保存」的动作。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Action {
-    PickCandidateColor,
-    EditCandidateColor,
     ResetCandidateColor,
     OpenDictDir,
     OpenUserDir,
@@ -1243,7 +1242,7 @@ pub fn panes_with_draft(s: &Settings, rt: &Runtime, draft: Option<&Draft>) -> Ve
             },
         ],
     };
-    let mut appearance = Pane {
+    let appearance = Pane {
         title: "候选窗外观".into(),
         desc: "调整即时生效，下方预览会跟着变。".into(),
         groups: vec![
@@ -1291,12 +1290,8 @@ pub fn panes_with_draft(s: &Settings, rt: &Runtime, draft: Option<&Draft>) -> Ve
                     row(
                         Id::CandidateColor,
                         "全体候选颜色",
-                        &format!("当前：{} · 统一候选文字与编号", s.appearance.candidate_color.map(|c| c.to_string()).unwrap_or_else(|| "跟随主题".into())),
-                        Kind::Buttons { buttons: vec![
-                            ("调色盘…", Action::PickCandidateColor),
-                            ("HEX / RGB / HSL…", Action::EditCandidateColor),
-                            ("跟随主题", Action::ResetCandidateColor),
-                        ] },
+                        "HEX、RGB、HSL 自动识别并实时预览；跟随主题时使用主题强调色",
+                        Kind::Color,
                         s,
                         true,
                     ),
@@ -1507,9 +1502,6 @@ pub fn panes_with_draft(s: &Settings, rt: &Runtime, draft: Option<&Draft>) -> Ve
             },
         ],
     };
-    if matches!(draft, Some(Draft::Color(_))) {
-        appearance.groups.insert(2, candidate_color_group(draft));
-    }
     let dict = Pane {
             title: "词库".into(),
             desc: "本地词典、扩展词库与存储位置。".into(),
@@ -1996,34 +1988,6 @@ fn note_row(text: &str) -> Row {
         enabled: true,
         value: Value::None,
         gate_value: Value::None,
-    }
-}
-
-fn candidate_color_group(draft: Option<&Draft>) -> Group {
-    let rows = if let Some(d @ Draft::Color(_)) = draft {
-        vec![
-            draft_text_row(
-                DraftField::Color,
-                "候选文字颜色",
-                "支持 #RRGGBB、rgb(255, 128, 0)、hsl(30, 100%, 50%)；应用后实时预览",
-                "#ECECF1",
-                d,
-            ),
-            button_row(
-                "应用颜色",
-                "输入不合法时保留原颜色并提示原因",
-                "应用",
-                Action::SaveDraft,
-            ),
-            button_row("取消编辑", "保留当前候选颜色", "取消", Action::CancelDraft),
-        ]
-    } else {
-        Vec::new()
-    };
-    Group {
-        title: "自定义候选颜色".into(),
-        note: String::new(),
-        rows,
     }
 }
 

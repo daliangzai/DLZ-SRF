@@ -267,9 +267,7 @@ fn apply_theme(hwnd: HWND, st: &mut PanelState, appearance: &Appearance) {
     );
     st.dim = crate::palette::hint(st.fg, st.bg, 0.35);
     // 拼音和光标保留主题色；候选区统一使用候选文字颜色。
-    if let Some(color) = appearance.candidate_color {
-        st.fg = crate::palette::mix(st.bg, color, color.a);
-    }
+    st.fg = crate::palette::candidate(appearance, dark, st.bg);
     st.accent = crate::palette::accent(theme.accent, st.bg);
 
     let dpi_scale = crate::dpi::scale(hwnd);

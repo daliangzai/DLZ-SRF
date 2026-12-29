@@ -3,7 +3,8 @@
 //! 为什么自绘：设置页要的是「左侧导航 + 卡片 + 开关/滑块/分段」这种层级，原生控件
 //! 做不到圆角卡片与统一配色，深色模式下还得为每个控件单独调 `WM_CTLCOLOR*`。
 //! 自绘之后整窗外加一个 `Fonts` 与一套 `Palette` 就够，标题栏也能和系统那圈圆角
-//! 连成一体。窗口里没有一个子窗口，命中测试、键盘输入、滚动全部自己处理。
+//! 连成一体。布局、命中测试和滚动自绘处理；聚焦的输入框内嵌原生 EDIT，
+//! 由系统提供文本选区、剪贴板、撤销和 IME 支持。
 //!
 //! 与运行中的输入法怎么同步：保存时写 `config.toml`，再给引擎发退出事件。TIP 每秒
 //! 最多 stat 一次配置，发现变了整份换掉（字号、每页候选数、中文标点立刻生效）；
@@ -15,6 +16,7 @@
 
 pub mod paint;
 pub mod spec;
+mod text_input;
 pub mod theme;
 
 use std::path::PathBuf;
@@ -226,6 +228,8 @@ pub struct WindowState {
     pub ui_family: String,
     /// 「统计」仪表盘选中的区间标签页（0..4）。
     pub dash_tab: usize,
+    input: Option<text_input::NativeInput>,
+    pub(crate) color_text: Option<String>,
 }
 
 /// 规则输入框的内容：改哪个字段、已经敲了什么。
@@ -429,6 +433,8 @@ pub fn show() -> Result<()> {
             draft: None,
             ui_family,
             dash_tab: 0,
+            input: None,
+            color_text: None,
         };
         state.recompute_dark();
         let state = Box::into_raw(Box::new(state));
@@ -512,6 +518,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                 let mut ps = PAINTSTRUCT::default();
                 let hdc = BeginPaint(hwnd, &mut ps);
                 if let Some(st) = state_of(hwnd) {
+                    text_input::sync(st);
                     paint::paint(hdc, st);
                 }
                 let _ = EndPaint(hwnd, &ps);
@@ -525,6 +532,14 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                 LRESULT(0)
             }
             WM_ERASEBKGND => LRESULT(1),
+            windows::Win32::UI::WindowsAndMessaging::WM_COMMAND => {
+                text_input::changed(hwnd, wparam, lparam);
+                LRESULT(0)
+            }
+            windows::Win32::UI::WindowsAndMessaging::WM_CTLCOLOREDIT => {
+                text_input::color(hwnd, wparam, lparam)
+                    .unwrap_or_else(|| DefWindowProcW(hwnd, msg, wparam, lparam))
+            }
             WM_SETTINGCHANGE | WM_THEMECHANGED => {
                 if let Some(st) = state_of(hwnd) {
                     if st.refresh_system_theme() {
@@ -1017,6 +1032,7 @@ fn confirm_advanced_effect(hwnd: HWND) -> bool {
 
 unsafe fn on_click(hwnd: HWND, pt: POINT) {
     unsafe {
+        let _ = windows::Win32::UI::Input::KeyboardAndMouse::SetFocus(Some(hwnd));
         let Some(st) = state_of(hwnd) else {
             return;
         };
@@ -1166,6 +1182,9 @@ unsafe fn on_click(hwnd: HWND, pt: POINT) {
             }
             paint::Hit::Revert(id) => {
                 spec::set(&mut st.settings, id, spec::get(&st.saved, id));
+                if id == Id::CandidateColor {
+                    st.color_text = None;
+                }
             }
             paint::Hit::Chip(id, index) => {
                 if let Value::List(mut items) = spec::get(&st.settings, id) {
@@ -1205,6 +1224,7 @@ unsafe fn on_click(hwnd: HWND, pt: POINT) {
                 return;
             }
             paint::Hit::ResetAll => {
+                st.color_text = None;
                 let defaults = Settings::default();
                 for id in Id::ALL {
                     spec::set(&mut st.settings, id, spec::get(&defaults, id));
@@ -1660,41 +1680,10 @@ unsafe fn clipboard_text() -> Option<String> {
 
 fn run_action(st: &mut WindowState, action: Action) {
     match action {
-        Action::ResetCandidateColor => st.settings.appearance.candidate_color = None,
-        Action::EditCandidateColor => {
-            let a = &st.settings.appearance;
-            let color = a
-                .candidate_color
-                .or(a.theme(st.dark).foreground)
-                .unwrap_or(srf_config::Color::rgb(128, 128, 128));
-            open_draft(st, spec::Draft::Color(color.to_string()));
-        }
-        Action::PickCandidateColor => {
-            use windows::Win32::UI::Controls::Dialogs::{
-                CC_FULLOPEN, CC_RGBINIT, CHOOSECOLORW, ChooseColorW,
-            };
-            let a = &st.settings.appearance;
-            let color = a
-                .candidate_color
-                .or(a.theme(st.dark).foreground)
-                .unwrap_or(srf_config::Color::rgb(128, 128, 128));
-            let mut custom = [windows::Win32::Foundation::COLORREF(0); 16];
-            let mut dialog = CHOOSECOLORW {
-                lStructSize: std::mem::size_of::<CHOOSECOLORW>() as u32,
-                hwndOwner: st.hwnd,
-                rgbResult: crate::candidate_window::colorref(color),
-                lpCustColors: custom.as_mut_ptr(),
-                Flags: CC_FULLOPEN | CC_RGBINIT,
-                ..Default::default()
-            };
-            if unsafe { ChooseColorW(&mut dialog) }.as_bool() {
-                let c = dialog.rgbResult.0;
-                st.settings.appearance.candidate_color = Some(srf_config::Color::rgb(
-                    c as u8,
-                    (c >> 8) as u8,
-                    (c >> 16) as u8,
-                ));
-            }
+        Action::ResetCandidateColor => {
+            st.settings.appearance.candidate_color = None;
+            st.color_text = None;
+            st.text_edit = None;
         }
         Action::OpenDictDir => open_path(&st.runtime.dict_dir),
         Action::OpenUserDir => open_path(&st.runtime.user_dir),
@@ -1749,7 +1738,6 @@ fn open_draft(st: &mut WindowState, draft: spec::Draft) {
     st.text_edit = None;
     st.chip_edit = None;
     st.search_focus = false;
-    st.scroll = 0;
 }
 
 fn toggle_plugin(st: &mut WindowState, index: usize) {
@@ -2841,6 +2829,14 @@ unsafe fn request_close(hwnd: HWND) {
 
 fn save(hwnd: HWND, st: &mut WindowState) {
     if !ensure_idle(st) {
+        return;
+    }
+    if st
+        .color_text
+        .as_ref()
+        .is_some_and(|raw| !raw.trim().is_empty() && raw.parse::<srf_config::Color>().is_err())
+    {
+        st.toast("请填写有效的 HEX、RGB 或 HSL 颜色，或点击跟随主题");
         return;
     }
     // 规则输入框里可能还留着没按回车的规则，保存前先收下。
