@@ -278,7 +278,7 @@ fn punct_table(vk: u32, shift: bool) -> Option<(&'static str, &'static str)> {
         (0xBC, true) => ("《", "《"),
         (0xBE, false) => ("。", "。"),
         (0xBE, true) => ("》", "》"),
-        (0xBF, false) => ("、", "、"),
+        (0xBF, false) => ("/", "/"),
         (0xBF, true) => ("？", "？"),
         _ => return None,
     })
@@ -408,6 +408,26 @@ mod tests {
             full_width_char(0x1B, false, false),
             None,
             "Esc 不该被全角化"
+        );
+    }
+
+    #[test]
+    fn slash_stays_ascii_in_chinese_mode() {
+        for composing in [false, true] {
+            for full_width in [false, true] {
+                assert_eq!(
+                    chinese_punct(0xBF, false, composing, full_width),
+                    Some(Chinese::Text("/"))
+                );
+                assert_eq!(
+                    chinese_punct(0xBF, true, composing, full_width),
+                    Some(Chinese::Text("？"))
+                );
+            }
+        }
+        assert_eq!(
+            chinese_punct(0xDC, false, false, false),
+            Some(Chinese::Text("、"))
         );
     }
 

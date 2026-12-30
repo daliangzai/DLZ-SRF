@@ -27,6 +27,11 @@ fn half_typed_with_real_dict() {
     let cases = [
         ("cssssssss", "长按复现"),
         ("cssssssssssssssssssssssss", "长按复现长串"),
+        ("cssssssssssssge", "无效称谓前缀"),
+        ("wangge", "动态称谓"),
+        ("xiaomingzong", "动态姓名称谓"),
+        ("sanbaiwushiwei", "数值人数"),
+        ("sandianwugongli", "小数距离"),
         ("ni", "全拼单音节"),
         ("nihao", "全拼整词"),
         ("zhongguo", "全拼三字"),

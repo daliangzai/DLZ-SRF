@@ -23,6 +23,7 @@ pub mod radical;
 pub mod rime_ice;
 pub mod scel;
 pub mod session;
+mod smart;
 pub mod syllable;
 
 use crate::learning::Learning;
@@ -682,25 +683,15 @@ impl Engine {
             }
             out.sort_by(|a, b| b.score.total_cmp(&a.score));
         }
-        // 段落候选：按音节切出一段前缀的候选，选中它只上屏这一段，剩下的继续组字。
-        // 三个音节以上的输入才把第一个音节的单字插到前面——两个字时（`nihao`）
-        // 直接打两段更快，插进来只会把整句候选挤下去；三字词不在词库时才真的需要
-        // 「先只上屏第一个字」这个入口。
+        // 先收集段落候选，完整输入的各条生成路径结束后再合并。
+        let mut prefixes = Vec::new();
         if lattice.complete {
             let cuts = self.syllable_cuts(&normalized, &lattice);
             let top: Option<String> = out.first().map(|c| c.text.clone());
             let (front, back) = self.prefix_candidates(&normalized, &cuts, top.as_deref());
-            if !front.is_empty() {
-                const KEEP_TOP: usize = 3;
-                if out.len() > KEEP_TOP {
-                    let tail = out.split_off(KEEP_TOP);
-                    append_unique(&mut out, front);
-                    append_unique(&mut out, tail);
-                } else {
-                    append_unique(&mut out, front);
-                }
-            }
-            append_unique(&mut out, back);
+            append_unique(&mut prefixes, back);
+            append_unique(&mut prefixes, front);
+            prefixes.sort_by(|a, b| b.consumed.cmp(&a.consumed));
         }
         if !lattice.complete {
             // 整个输入就是半个音节（`w`、`zh`、`zhon`）：先给这批音节的字。
@@ -810,6 +801,10 @@ impl Engine {
         // 学习层自造词可能用全拼、简拼或任意混拼打出；按实际缩写数算分补进候选，
         // 覆盖混拼索引/枚举因全拼优先剪枝或音节数上限漏掉的形态。
         self.merge_self_made_phrases(&normalized, &mut out);
+        self.merge_smart_candidates(&normalized, &mut out);
+        append_unique(&mut out, prefixes);
+        // 完整候选在先；段落候选按消费长度递减，同组保留权重顺序。
+        out.sort_by(|a, b| b.consumed.cmp(&a.consumed));
         // 插件候选：自定义短语置顶，日期固定第 3 位（都受 limit 约束）
         self.apply_plugins(&normalized, &mut out, limit);
         // 英文候选和中文候选一起参与学习升权，但只能从第 4 位（下标 3）开始出现。
@@ -863,7 +858,7 @@ impl Engine {
         }
     }
 
-    /// 英文候选：已学英文词、英文词库补全、原样字母，统一按学习分从高到低排。
+    /// 英文候选：已学英文词、英文词库补全、原样字母，按词频基础分与学习分排序。
     ///
     /// 选中次数与右键调权都经 `learning.boost` 进入 `score`，英文候选因此和
     /// 中文候选一样可以被顶到前面；具体能出现在哪些位置由 [`place_english`] 约束。
@@ -872,49 +867,50 @@ impl Engine {
             return Vec::new();
         }
         let consumed = input.len();
-        let mut out = Vec::new();
+        let mut out: Vec<Candidate> = Vec::new();
+        let ln_total = self.lexicon.ln_total_weight();
         if self.config.enable_en_dict {
-            let words: Vec<String> = self
+            let words: Vec<(String, u32)> = self
                 .learning
                 .english_prefix(input, 3)
                 .into_iter()
-                .chain(en_dict::prefix_candidates(input, 3))
+                .map(|word| (word, 1))
+                .chain(en_dict::weighted_prefix_candidates(input, 3))
                 .collect();
-            let mut seen = std::collections::HashSet::new();
-            for word in words {
-                if !seen.insert(word.to_ascii_lowercase()) {
+            for (word, weight) in words {
+                let score = ln_prob(weight as f32, ln_total) + self.learning.boost(&word);
+                if let Some(old) = out.iter_mut().find(|c| c.text.eq_ignore_ascii_case(&word)) {
+                    old.score = old.score.max(score);
                     continue;
                 }
-                let score = self.learning.boost(&word);
                 out.push(Candidate {
                     text: word,
                     score,
                     kind: CandidateKind::English,
                     consumed,
                 });
-                if out.len() >= 3 {
-                    break;
-                }
             }
+            out.sort_by(|a, b| b.score.total_cmp(&a.score));
+            out.truncate(3);
         }
         // 中文输入里也给一个原样字母候选，想直接打出这串英文时选它即可。
         // 中英混输关掉时这条去掉。
         if self.config.enable_mixed_en && !out.iter().any(|c| c.text == input) {
             out.push(Candidate {
                 text: input.to_string(),
-                score: self.learning.boost(input),
+                score: ln_prob(1.0, ln_total) + self.learning.boost(input),
                 kind: CandidateKind::English,
                 consumed,
             });
         }
-        // 学习分高的排前面；同分保持原顺序（已学词/词库词在前，原样字母在后）
+        // 总分高的排前面；同分保持原顺序（已学词/词库词在前，原样字母在后）
         out.sort_by(|a, b| b.score.total_cmp(&a.score));
         out
     }
 
     /// 把英文候选放进总候选表：英文只能出现在第 4 位及以后（下标 ≥ 3）。
     ///
-    /// 前三位凑满非英文候选时，英文候选从下标 3 开始插入，其余中文候选顺延；
+    /// 保留中文自身的分组顺序；英文按分数寻找插入点，最早为下标 3。
     /// 不足三位时没有合法的英文位置，就不列英文（原样字母仍可用回车直接上屏）。
     /// 一个非英文候选都没有（纯英文或乱码）时直接透传英文候选，原样字母排第一。
     fn place_english(
@@ -951,9 +947,15 @@ impl Engine {
             out.truncate(limit);
             return;
         }
-        let tail = out.split_off(ENGLISH_MIN_INDEX);
-        out.extend(english);
-        out.extend(tail);
+        for candidate in english {
+            let at = out
+                .iter()
+                .enumerate()
+                .skip(ENGLISH_MIN_INDEX)
+                .find(|(_, old)| old.score < candidate.score)
+                .map_or(out.len(), |(i, _)| i);
+            out.insert(at, candidate);
+        }
         out.truncate(limit);
     }
 
@@ -1013,8 +1015,8 @@ impl Engine {
     /// 选中哪一组就只上屏那一组，后面的继续组字。三字词不在词库里时，
     /// 这是唯一能逐字挑出一条新词组的路子。
     ///
-    /// 返回两组：`front` 是第一个音节的候选（单字，插在整句候选之后），
-    /// `back` 是更长前缀的候选（放在末尾）。
+    /// 返回两组：`front` 是第一个音节的候选，`back` 是更长前缀的候选。
+    /// 调用方统一按消费长度排序，放到所有完整候选之后。
     ///
     /// `top` 是整句首选，第一个音节里跟它同头的那张字会被提到最前面：
     /// `beijingdaxue` 首选「北京大学」，那「北」就该排在「被」「备」之前——
@@ -1031,10 +1033,9 @@ impl Engine {
         let n = input.len();
         let mut front = Vec::new();
         let mut back = Vec::new();
-        // 升序：最短前缀先给。三个音节以上时第一个音节必须能单独挑出来，
-        // 否则三字词不在词库时用户第一步就卡住。
-        for (i, &cut) in cuts.iter().enumerate() {
-            if cut == 0 || cut >= n {
+        // 降序收集较长前缀，使预算优先用于最长可选段落；第一音节单独保留。
+        for (i, &cut) in cuts.iter().enumerate().rev() {
+            if cut == 0 || cut >= n || (i > 0 && back.len() >= 12) {
                 continue;
             }
             // 切点可能正好落在用户手打的分隔符后面（`zhe'|geci`）
@@ -1052,7 +1053,7 @@ impl Engine {
                 cand.consumed = consumed;
             }
             if i == 0 {
-                // 第一音节保留常用的 16 个字，保证像 `tuozhu` 里的「拓」
+                // 第一音节保留最多 128 个字，保证像 `tuozhu` 里的「拓」
                 // 能从整句候选中选出来；其他切点仍只取少量以控制长句候选规模。
                 if let Some(c) = head_char
                     && let Some(pos) = cands
@@ -1067,9 +1068,6 @@ impl Engine {
             } else {
                 cands.truncate(PER_CUT);
                 append_unique(&mut back, cands);
-                if back.len() >= 12 {
-                    break;
-                }
             }
         }
         (front, back)
@@ -2048,7 +2046,8 @@ mod tests {
         );
         let single = engine.candidates("tuo", 128);
         assert!(single.iter().any(|c| c.text == "拓"));
-        let combined = engine.candidates("tuozhu", 64);
+        // 完整双字候选全部列完，才轮到单字；拓仍应能翻页选到。
+        let combined = engine.candidates("tuozhu", 256);
         let candidates: Vec<_> = combined
             .iter()
             .enumerate()
@@ -2069,7 +2068,7 @@ mod tests {
             session.handle(crate::session::Key::Char(ch), &mut engine);
         }
         let mut found = false;
-        for _ in 0..8 {
+        for _ in 0..32 {
             if let Some(idx) = session
                 .page_candidates()
                 .iter()
@@ -2814,7 +2813,7 @@ mod tests {
             .find(|x| x.text == "nihao")
             .expect("原样字母要在候选表里");
         assert_eq!(raw.kind, CandidateKind::English);
-        assert_eq!(raw.score, 0.0);
+        assert_eq!(raw.score, ln_prob(1.0, e.lexicon.ln_total_weight()));
         assert!(
             c.iter().position(|x| x.text == "nihao").unwrap() >= 3,
             "原样字母只能在第 4 位及以后: {c:?}"
@@ -2939,6 +2938,161 @@ mod tests {
     }
 
     #[test]
+    fn english_weights_interleave_without_displacing_top_three() {
+        let e = build();
+        let candidate = |text: &str, score, kind| Candidate {
+            text: text.into(),
+            score,
+            kind,
+            consumed: 2,
+        };
+        let mut out: Vec<_> = [100.0, 90.0, 80.0, 70.0, 50.0, 30.0]
+            .into_iter()
+            .enumerate()
+            .map(|(i, score)| candidate(&format!("中文{i}"), score, CandidateKind::Word))
+            .collect();
+        let english = vec![
+            candidate("high", 200.0, CandidateKind::English),
+            candidate("middle", 60.0, CandidateKind::English),
+            candidate("low", 10.0, CandidateKind::English),
+        ];
+        e.place_english("xx", &mut out, english, 20);
+        let texts: Vec<_> = out.iter().map(|c| c.text.as_str()).collect();
+        assert_eq!(
+            texts,
+            [
+                "中文0", "中文1", "中文2", "high", "中文3", "middle", "中文4", "中文5", "low"
+            ]
+        );
+    }
+
+    #[test]
+    fn unlearned_english_keeps_its_base_weight_below_frequent_chinese() {
+        let table = SyllableTable::new(&[]);
+        let mut lex = Lexicon::new();
+        for text in ["你", "尼", "泥", "拟", "逆", "倪"] {
+            lex.insert(text, &["ni"], 1000.0, &table);
+        }
+        let mut e = Engine::new(
+            table,
+            lex,
+            Bigram::new(),
+            Learning::new(),
+            EngineConfig::default(),
+        );
+        let before = e.candidates("ni", 32);
+        assert!(
+            before[..6].iter().all(|c| c.kind != CandidateKind::English),
+            "{before:?}"
+        );
+        for _ in 0..20 {
+            e.adjust_weight("ni", true);
+        }
+        let after = e.candidates("ni", 32);
+        assert_eq!(after[3].text, "ni", "{after:?}");
+        assert!(
+            after[..3].iter().all(|c| c.kind != CandidateKind::English),
+            "{after:?}"
+        );
+    }
+
+    #[test]
+    fn complete_candidates_then_longest_prefixes() {
+        let e = build();
+        let c = e.candidates("dajiahao", 256);
+        let chinese: Vec<_> = c
+            .iter()
+            .filter(|c| c.kind != CandidateKind::English)
+            .collect();
+        assert!(chinese.iter().any(|c| c.consumed == 2), "{c:?}");
+        assert!(chinese.iter().any(|c| c.consumed == 5), "{c:?}");
+        assert!(
+            chinese.windows(2).all(|w| w[0].consumed >= w[1].consumed),
+            "{c:?}"
+        );
+    }
+
+    #[test]
+    fn prefix_budget_keeps_longest_segments_and_single_char_choices() {
+        let e = build();
+        let input = "da".repeat(10);
+        let cuts: Vec<_> = (1..10).map(|n| n * 2).collect();
+        let (front, back) = e.prefix_candidates(&input, &cuts, None);
+        assert!(front.iter().any(|c| c.text == "大" && c.consumed == 2));
+        assert_eq!(back.first().map(|c| c.consumed), Some(18));
+        assert!(back.len() <= 12);
+        assert!(back.windows(2).all(|w| w[0].consumed >= w[1].consumed));
+    }
+
+    #[test]
+    fn smart_titles_and_numeric_units_are_full_candidates() {
+        let table = SyllableTable::new(&[]);
+        let mut lex = Lexicon::new();
+        lex.insert("王", &["wang"], 1000.0, &table);
+        lex.insert("小明", &["xiao", "ming"], 1000.0, &table);
+        let e = Engine::new(
+            table,
+            lex,
+            Bigram::new(),
+            Learning::new(),
+            EngineConfig::default(),
+        );
+        for (input, expected) in [
+            ("wangge", "王哥"),
+            ("wangjie", "王姐"),
+            ("xiaomingzong", "小明总"),
+            ("sanbaiwushiwei", "350位"),
+            ("sanbaiwushiwei", "三百五十位"),
+            ("liangqianmi", "2000米"),
+            ("sandianwugongli", "3.5公里"),
+        ] {
+            let c = e.candidates(input, 64);
+            assert!(
+                c.iter()
+                    .any(|c| c.text == expected && c.consumed == input.len()),
+                "{input}: {c:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn smart_candidate_commits_on_selection_and_learns_weight() {
+        let mut e = build();
+        let mut s = session::Session::new(9);
+        for ch in "sanbaiwushiwei".chars() {
+            assert_eq!(
+                s.handle(session::Key::Char(ch), &mut e),
+                session::Outcome::Updated
+            );
+        }
+        assert_eq!(s.input(), "sanbaiwushiwei");
+        let index = s
+            .page_candidates()
+            .iter()
+            .position(|c| c.text == "350位")
+            .unwrap();
+        assert_eq!(
+            s.commit_candidate(index, &mut e),
+            session::Outcome::Commit("350位".into())
+        );
+        assert!(s.input().is_empty());
+        let before = e
+            .candidates("sanbaiwushiwei", 64)
+            .into_iter()
+            .find(|c| c.text == "350位")
+            .unwrap()
+            .score;
+        e.adjust_weight("350位", true);
+        let after = e
+            .candidates("sanbaiwushiwei", 64)
+            .into_iter()
+            .find(|c| c.text == "350位")
+            .unwrap()
+            .score;
+        assert!(after > before);
+    }
+
+    #[test]
     fn english_candidates_never_occupy_the_first_three_slots() {
         let mut e = build();
         // 用 aban 这类英文前缀：词库补全与原样字母都只能从第 4 位开始
@@ -2993,7 +3147,10 @@ mod tests {
             .expect("应有英文候选");
         assert!(first_english >= 3, "{c:?}");
         assert_eq!(c[first_english].text, "abandoned", "{c:?}");
-        assert!(c[first_english].score > 0.0, "{c:?}");
+        assert!(
+            c[first_english].score > ln_prob(1.0, e.lexicon.ln_total_weight()),
+            "{c:?}"
+        );
 
         // 连续选中原样字母「aban」后，它的学习分反超被调过权的词库词
         for _ in 0..40 {

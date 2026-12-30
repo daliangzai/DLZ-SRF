@@ -103,6 +103,14 @@ pub fn load_user_words(source: &str) {
 
 /// 输入前缀命中的英文单词，按词表原顺序（越靠前越常用）返回。
 pub fn prefix_candidates(input: &str, limit: usize) -> Vec<String> {
+    weighted_prefix_candidates(input, limit)
+        .into_iter()
+        .map(|(word, _)| word)
+        .collect()
+}
+
+/// 保留词库权重，供中英文候选使用同一对数分数尺度。
+pub fn weighted_prefix_candidates(input: &str, limit: usize) -> Vec<(String, u32)> {
     if limit == 0 {
         return Vec::new();
     }
@@ -112,19 +120,28 @@ pub fn prefix_candidates(input: &str, limit: usize) -> Vec<String> {
     }
     let d = dict();
     let user = USER.get_or_init(|| RwLock::new(empty_dict()));
+    let user = user.read().expect("英文词库锁中毒");
+    prefix_from_dicts(&key, limit, d, &user)
+}
+
+fn prefix_from_dicts(
+    key: &str,
+    limit: usize,
+    d: &EnDict<'_>,
+    user: &EnDict<'_>,
+) -> Vec<(String, u32)> {
     let mut hits: Vec<(u32, usize, &str)> = Vec::new();
-    let start = Cow::Borrowed(key.as_str());
+    let start = Cow::Borrowed(key);
     for (lower, variants) in d.by_lower.range(start.clone()..) {
-        if !lower.starts_with(&key) {
+        if !lower.starts_with(key) {
             break;
         }
         for (rank, word, weight) in variants {
             hits.push((*weight, *rank, word.as_ref()));
         }
     }
-    let user = user.read().expect("英文词库锁中毒");
     for (lower, variants) in user.by_lower.range(start..) {
-        if !lower.starts_with(&key) {
+        if !lower.starts_with(key) {
             break;
         }
         for (rank, word, weight) in variants {
@@ -135,10 +152,10 @@ pub fn prefix_candidates(input: &str, limit: usize) -> Vec<String> {
     // 同一小写形式的变体只保留第一个，避免 AA/aa 之类重复占满候选
     let mut seen = std::collections::HashSet::new();
     let mut out = Vec::new();
-    for (_, _, word) in hits {
+    for (weight, _, word) in hits {
         let lower = word.to_ascii_lowercase();
         if seen.insert(lower) {
-            out.push(word.to_string());
+            out.push((word.to_string(), weight));
             if out.len() >= limit {
                 break;
             }
@@ -150,9 +167,6 @@ pub fn prefix_candidates(input: &str, limit: usize) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Mutex;
-
-    static USER_TEST_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
     fn prefix_matches_common_words() {
@@ -167,12 +181,14 @@ mod tests {
 
     #[test]
     fn weighted_user_words_rank_above_lower_weight_words() {
-        let _guard = USER_TEST_LOCK.lock().unwrap();
-        load_user_words("zzqalpha\t3\nzzqbeta\t1\nzzqgamma\t5");
+        let user = parse_owned("zzqalpha\t3\nzzqbeta\t1\nzzqgamma\t5");
         assert_eq!(
-            prefix_candidates("zzq", 10),
-            ["zzqgamma", "zzqalpha", "zzqbeta"]
+            prefix_from_dicts("zzq", 10, &empty_dict(), &user),
+            [
+                ("zzqgamma".into(), 5),
+                ("zzqalpha".into(), 3),
+                ("zzqbeta".into(), 1)
+            ]
         );
-        load_user_words("");
     }
 }
